@@ -103,12 +103,40 @@ interface TableData {
   gsiStores: Map<string, SortedMap>;
 }
 
+/**
+ * Observer hook for write events. Used by TTLSweeper to maintain a
+ * sorted-by-expiry index without paying for full-table scans on every sweep.
+ *
+ * Callbacks fire AFTER the underlying mutation has been applied. The
+ * `keyString` is the same opaque encoding used by the store internally
+ * (see `keyString` helper above) and is stable for a given key value.
+ */
+export interface WriteObserver {
+  onPut?(tableName: string, keyString: string, item: Item, old: Item | undefined): void;
+  onDelete?(tableName: string, keyString: string, old: Item | undefined): void;
+  onTableCreated?(schema: TableSchema): void;
+  onTableDeleted?(tableName: string): void;
+}
+
 export class ItemStore {
   private tables = new Map<string, TableData>();
+  private writeObservers: WriteObserver[] = [];
   readonly streams: StreamManager;
 
   constructor(streams?: StreamManager) {
     this.streams = streams ?? new StreamManager();
+  }
+
+  /**
+   * Register a write observer. Returns an unsubscribe function. Observers
+   * are invoked synchronously after each mutation (in registration order).
+   */
+  addWriteObserver(observer: WriteObserver): () => void {
+    this.writeObservers.push(observer);
+    return () => {
+      const i = this.writeObservers.indexOf(observer);
+      if (i >= 0) this.writeObservers.splice(i, 1);
+    };
   }
 
   createTable(schema: TableSchema): void {
@@ -124,6 +152,7 @@ export class ItemStore {
     if (schema.streamEnabled) {
       this.streams.enableStream(schema.tableName, schema);
     }
+    for (const obs of this.writeObservers) obs.onTableCreated?.(schema);
   }
 
   describeTable(tableName: string): TableSchema {
@@ -137,6 +166,7 @@ export class ItemStore {
   deleteTable(tableName: string): void {
     this.requireTable(tableName);
     this.tables.delete(tableName);
+    for (const obs of this.writeObservers) obs.onTableDeleted?.(tableName);
   }
 
   getSchema(tableName: string): TableSchema {
@@ -174,6 +204,7 @@ export class ItemStore {
     if (td.schema.streamEnabled) {
       this.streams.addRecord(tableName, td.schema, old ? 'MODIFY' : 'INSERT', { ...item }, old ? { ...old } : undefined);
     }
+    for (const obs of this.writeObservers) obs.onPut?.(tableName, k, item, old);
     return old;
   }
 
@@ -202,6 +233,7 @@ export class ItemStore {
     if (td.schema.streamEnabled && old) {
       this.streams.addRecord(tableName, td.schema, 'REMOVE', undefined, { ...old });
     }
+    for (const obs of this.writeObservers) obs.onDelete?.(tableName, k, old);
     return old;
   }
 
