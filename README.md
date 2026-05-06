@@ -2,32 +2,56 @@
 
 Drop-in replacement for `amazon/dynamodb-local` — DynamoDB-equivalent durable KV store layered on distributed-core for cluster + leader election + replicated log. Provides PutItem/GetItem/UpdateItem/DeleteItem/Query/Scan, BatchGetItem/BatchWriteItem, TransactWriteItems/TransactGetItems, GSI support, and DDB JSON wire protocol compatibility.
 
-## Quick Start
+## Quick Start (< 5 minutes)
 
-### Docker (recommended)
+### Hello World
 
-```yaml
-# docker-compose.yml
-services:
-  dynamodb:
-    image: ghcr.io/connorhoehn/managed-nosql-store:latest
-    ports:
-      - "8000:8000"
-```
+```bash
+# 1. Start the server (Docker)
+docker run -p 8000:8000 ghcr.io/connorhoehn/managed-nosql-store:latest
 
-Point your AWS SDK at `http://localhost:8000`:
-
-```typescript
-import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
+# 2. Create hello-world.ts
+cat > hello-world.ts << 'EOF'
+import { DynamoDBClient, CreateTableCommand, PutItemCommand, GetItemCommand } from '@aws-sdk/client-dynamodb';
 
 const ddb = new DynamoDBClient({
   endpoint: 'http://localhost:8000',
   region: 'local',
-  credentials: { accessKeyId: 'fake', secretAccessKey: 'fake' },
+  credentials: { accessKeyId: 'test', secretAccessKey: 'test' },
 });
+
+async function main() {
+  // Create table
+  await ddb.send(new CreateTableCommand({
+    TableName: 'users',
+    KeySchema: [{ AttributeName: 'userId', KeyType: 'HASH' }],
+    AttributeDefinitions: [{ AttributeName: 'userId', AttributeType: 'S' }],
+    BillingMode: 'PAY_PER_REQUEST',
+  }));
+  
+  // Put item
+  await ddb.send(new PutItemCommand({
+    TableName: 'users',
+    Item: { userId: { S: 'user123' }, name: { S: 'Alice' }, age: { N: '30' } },
+  }));
+  
+  // Get item
+  const result = await ddb.send(new GetItemCommand({
+    TableName: 'users',
+    Key: { userId: { S: 'user123' } },
+  }));
+  
+  console.log('Retrieved:', result.Item);
+}
+
+main();
+EOF
+
+# 3. Run it
+npx tsx hello-world.ts
 ```
 
-**Zero code changes required** — swap the image name in docker-compose and you're done.
+**Zero code changes required** — swap `amazon/dynamodb-local` → `managed-nosql-store` in docker-compose and you're done.
 
 ### From Source
 
@@ -63,18 +87,19 @@ npm start  # listens on http://localhost:8000
 | TransactGetItems | ✅ | Cross-table snapshot reads |
 | **Indexes** | | |
 | Global Secondary Indexes (GSI) | ✅ | Up to 20 per table, KEYS_ONLY/INCLUDE/ALL projections |
-| Local Secondary Indexes (LSI) | ⏳ Phase 2 | |
+| Local Secondary Indexes (LSI) | ✅ | Same PK, alternate sort key, strong consistency |
 | **Expressions** | | |
-| ConditionExpression | ✅ | attribute_exists/not_exists, =/</>/<=/>=/<>/BETWEEN/IN, AND/OR/NOT |
+| ConditionExpression | ✅ | attribute_exists/not_exists, =/</>/<=/>=/<>/BETWEEN/IN, AND/OR/NOT, size(), contains(), begins_with() |
 | KeyConditionExpression | ✅ | =, <, >, <=, >=, BETWEEN, begins_with |
 | UpdateExpression | ✅ | SET/ADD/REMOVE/DELETE, if_not_exists, list_append, arithmetic |
 | FilterExpression | ✅ | Post-scan filtering |
-| ProjectionExpression | ⚠️ | Partial (GetItem only, Phase 4 for full coverage) |
-| **Streams** | ⏳ Phase 3 | |
-| DynamoDB Streams | ⏳ Phase 3 | NEW_IMAGE/OLD_IMAGE/KEYS_ONLY/NEW_AND_OLD_IMAGES |
+| ProjectionExpression | ✅ | All read operations (GetItem/Query/Scan/Batch/Transact) |
+| **Streams** | ✅ | |
+| DynamoDB Streams | ✅ | NEW_IMAGE/OLD_IMAGE/KEYS_ONLY/NEW_AND_OLD_IMAGES, GetShardIterator, GetRecords |
+| Stream Consumers | ✅ | At-least-once delivery, checkpointing, see `docs/streams-consumer-guide.md` |
 | **Other** | | |
-| TTL | ⏳ Phase 4 | Background sweeper |
-| Pagination | ⚠️ | Implemented for Query/Scan, Phase 4 for stable cursors |
+| TTL | ✅ | Background sweeper (5-min interval), emits stream events |
+| Pagination | ✅ | Query/Scan with LastEvaluatedKey/ExclusiveStartKey |
 
 ### Data Types
 
@@ -173,6 +198,40 @@ spec:
               value: "0.0.0.0"
 ```
 
+## Examples
+
+### Query with GSI
+
+```typescript
+// Query GSI by status
+const result = await ddb.send(new QueryCommand({
+  TableName: 'orders',
+  IndexName: 'by-status',
+  KeyConditionExpression: '#status = :status',
+  ExpressionAttributeNames: { '#status': 'status' },
+  ExpressionAttributeValues: { ':status': { S: 'pending' } },
+  Limit: 20,
+}));
+```
+
+### Conditional Update
+
+```typescript
+// Increment counter only if < 100
+await ddb.send(new UpdateItemCommand({
+  TableName: 'counters',
+  Key: { counterId: { S: 'views' } },
+  UpdateExpression: 'ADD #count :inc',
+  ConditionExpression: '#count < :max',
+  ExpressionAttributeNames: { '#count': 'count' },
+  ExpressionAttributeValues: { ':inc': { N: '1' }, ':max': { N: '100' } },
+}));
+```
+
+### Stream Consumer
+
+See `examples/stream-consumer.ts` and `docs/streams-consumer-guide.md` for a complete example with checkpointing and crash recovery.
+
 ## Migration from dynamodb-local
 
 1. Swap `image: amazon/dynamodb-local` → `image: ghcr.io/connorhoehn/managed-nosql-store:latest` in docker-compose
@@ -181,14 +240,24 @@ spec:
 
 See `.planning/migration/websocket-gateway-playbook.md` for a full migration example.
 
-## Roadmap
+## Current Status
 
-- **Phase 5 (DONE):** DDB JSON wire protocol + compat test suite (54 ops)
-- **Phase 6 (IN PROGRESS):** E2E test harness, benchmarks, property-based tests
-- **Phase 7 (NEXT):** Consumer migrations (websocket-gateway ✅, videonowandlater, vnl-ads)
-- **Phase 8:** CI/CD, multi-instance replication, backup/restore, docs
+**Phase 1-5 Complete** ✅  
+- All CRUD operations (Put/Get/Update/Delete/Query/Scan/Batch/Transact)
+- Expressions (Condition/Update/KeyCondition/Filter/Projection)
+- Indexes (GSI + LSI with all projection types)
+- Streams (projections + iterators + GetRecords + consumer guide)
+- TTL with background sweeper
+- DDB JSON wire protocol (54 ops tested)
+- Docker image as drop-in replacement
 
-See `.planning/ROADMAP.md` for details.
+**Phase 6-8 In Progress**  
+- Benchmarks, stress tests, property-based tests
+- Metrics + operational dashboard
+- Multi-instance replication (Raft)
+- Backup/restore, CI/CD
+
+See task tracker for detailed status.
 
 ## License
 
