@@ -73,8 +73,6 @@ function compareAttrs(a: AttributeValue, b: AttributeValue): number {
   throw new ValidationException(`Cannot compare type ${ta}`);
 }
 
-type ParseResult = { matched: boolean };
-
 class ConditionParser {
   private pos = 0;
   constructor(private tokens: Token[], private item: Item, private ctx: ExpressionContext) {}
@@ -105,7 +103,7 @@ class ConditionParser {
     if (this.peek()?.type === 'LPAREN') {
       this.consume();
       const result = this.parseOr();
-      this.expect(')');
+      this.expect('RPAREN');
       return result;
     }
 
@@ -113,46 +111,46 @@ class ConditionParser {
 
     if (fname === 'attribute_exists') {
       this.consume();
-      this.expect('(');
+      this.expect('LPAREN');
       const path = this.consumeName();
-      this.expect(')');
+      this.expect('RPAREN');
       return getAttrByPath(this.item, path, this.ctx) !== undefined;
     }
     if (fname === 'attribute_not_exists') {
       this.consume();
-      this.expect('(');
+      this.expect('LPAREN');
       const path = this.consumeName();
-      this.expect(')');
+      this.expect('RPAREN');
       return getAttrByPath(this.item, path, this.ctx) === undefined;
     }
     if (fname === 'attribute_type') {
       this.consume();
-      this.expect('(');
+      this.expect('LPAREN');
       const path = this.consumeName();
-      this.expect(',');
+      this.expect('COMMA');
       const typeVal = resolveValue(this.consumePlaceholder(), this.ctx);
-      this.expect(')');
+      this.expect('RPAREN');
       const v = getAttrByPath(this.item, path, this.ctx);
       return v !== undefined && 'S' in typeVal && attrType(v) === typeVal.S;
     }
     if (fname === 'begins_with') {
       this.consume();
-      this.expect('(');
+      this.expect('LPAREN');
       const path = this.consumeName();
-      this.expect(',');
+      this.expect('COMMA');
       const prefix = resolveValue(this.consumePlaceholder(), this.ctx);
-      this.expect(')');
+      this.expect('RPAREN');
       const v = getAttrByPath(this.item, path, this.ctx);
       if (!v || !('S' in v) || !('S' in prefix)) return false;
       return v.S.startsWith(prefix.S);
     }
     if (fname === 'contains') {
       this.consume();
-      this.expect('(');
+      this.expect('LPAREN');
       const path = this.consumeName();
-      this.expect(',');
+      this.expect('COMMA');
       const operand = resolveValue(this.consumePlaceholder(), this.ctx);
-      this.expect(')');
+      this.expect('RPAREN');
       const v = getAttrByPath(this.item, path, this.ctx);
       if (!v) return false;
       if ('S' in v && 'S' in operand) return v.S.includes(operand.S);
@@ -169,29 +167,27 @@ class ConditionParser {
     const lhVal = this.parseOperand();
 
     const op = this.peek();
-    // BETWEEN and IN are NAME tokens (keywords), not OP tokens
-    if (op?.type === 'NAME' && op.value === 'BETWEEN') {
-      this.consume();
+    const isOp = op && (op.type === 'OP' || op.value === 'BETWEEN' || op.value === 'IN');
+    if (!isOp) throw new ValidationException(`Expected operator, got: ${op?.value}`);
+    const opStr = op!.value;
+    this.consume();
+
+    if (opStr === 'BETWEEN') {
       const lo = resolveValue(this.consumePlaceholder(), this.ctx);
-      const andTok = this.consume();
-      if (andTok.value !== 'AND') throw new ValidationException('Expected AND in BETWEEN');
+      this.expect('AND');
       const hi = resolveValue(this.consumePlaceholder(), this.ctx);
       if (lhVal === undefined) return false;
       return compareAttrs(lhVal, lo) >= 0 && compareAttrs(lhVal, hi) <= 0;
     }
-    if (op?.type === 'NAME' && op.value === 'IN') {
-      this.consume();
-      this.expect('(');
+    if (opStr === 'IN') {
+      this.expect('LPAREN');
       const vals: AttributeValue[] = [];
       vals.push(resolveValue(this.consumePlaceholder(), this.ctx));
       while (this.peek()?.type === 'COMMA') { this.consume(); vals.push(resolveValue(this.consumePlaceholder(), this.ctx)); }
-      this.expect(')');
+      this.expect('RPAREN');
       if (lhVal === undefined) return false;
       return vals.some(v => JSON.stringify(v) === JSON.stringify(lhVal));
     }
-    if (!op || op.type !== 'OP') throw new ValidationException(`Expected operator, got: ${op?.value}`);
-    const opStr = op.value;
-    this.consume();
 
     const rhVal = this.parseOperand();
     if (lhVal === undefined || rhVal === undefined) return false;
@@ -250,9 +246,11 @@ class ConditionParser {
     if (!t) throw new ValidationException('Unexpected end of expression');
     return t;
   }
-  private expect(value: string): void {
+  private expect(typeOrValue: string): void {
     const t = this.consume();
-    if (t.value !== value) throw new ValidationException(`Expected '${value}', got '${t.value}'`);
+    if (t.type !== typeOrValue && t.value !== typeOrValue) {
+      throw new ValidationException(`Expected '${typeOrValue}', got '${t.value}'`);
+    }
   }
 }
 

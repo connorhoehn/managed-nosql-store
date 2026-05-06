@@ -115,7 +115,6 @@ function applyAdd(body: string, item: Item, ctx: ExpressionContext): void {
     const delta = resolveValue(parts[2], ctx);
     const existing = item[attrName];
     if (!existing) {
-      // For Number: start from 0; for Set: start from empty
       if ('N' in delta) item[attrName] = delta;
       else if ('SS' in delta) item[attrName] = { SS: [...delta.SS] };
       else if ('NS' in delta) item[attrName] = { NS: [...delta.NS] };
@@ -149,7 +148,6 @@ function applyDelete(body: string, item: Item, ctx: ExpressionContext): void {
 }
 
 function splitOnCommas(body: string): string[] {
-  // Simple comma split — doesn't handle nested parens; adequate for our grammar.
   const parts: string[] = [];
   let depth = 0, start = 0;
   for (let i = 0; i < body.length; i++) {

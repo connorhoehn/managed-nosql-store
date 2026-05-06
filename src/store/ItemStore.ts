@@ -1,4 +1,4 @@
-import { AttributeValue, Item, Key, TableSchema, GSISchema } from '../types';
+import { AttributeValue, Item, Key, TableSchema } from '../types';
 import { ResourceNotFoundException, ResourceInUseException, ValidationException } from '../errors';
 
 function keyString(schema: TableSchema, key: Key): string {
@@ -13,35 +13,6 @@ function keyString(schema: TableSchema, key: Key): string {
   return JSON.stringify(parts);
 }
 
-function gsiKeyString(gsi: GSISchema, item: Item): string | undefined {
-  const hv = item[gsi.hashKey.name];
-  if (!hv) return undefined; // sparse GSI — item not indexed
-  const parts: AttributeValue[] = [hv];
-  if (gsi.sortKey) {
-    const sv = item[gsi.sortKey.name];
-    if (sv) parts.push(sv);
-  }
-  return JSON.stringify(parts);
-}
-
-function projectForGSI(gsi: GSISchema, baseSchema: TableSchema, item: Item): Item {
-  const { type, nonKeyAttributes } = gsi.projection;
-  if (type === 'ALL') return { ...item };
-  // Always include base table keys + GSI keys
-  const keyCols = new Set([
-    baseSchema.hashKey.name,
-    baseSchema.sortKey?.name,
-    gsi.hashKey.name,
-    gsi.sortKey?.name,
-  ].filter(Boolean) as string[]);
-  if (type === 'INCLUDE' && nonKeyAttributes) {
-    for (const attr of nonKeyAttributes) keyCols.add(attr);
-  }
-  const result: Item = {};
-  for (const col of keyCols) { if (item[col]) result[col] = item[col]; }
-  return result;
-}
-
 function extractKey(schema: TableSchema, item: Item): Key {
   const key: Key = { [schema.hashKey.name]: item[schema.hashKey.name] };
   if (schema.sortKey) key[schema.sortKey.name] = item[schema.sortKey.name];
@@ -51,8 +22,6 @@ function extractKey(schema: TableSchema, item: Item): Key {
 interface TableData {
   schema: TableSchema;
   items: Map<string, Item>;
-  /** indexName → (gsiKeyStr → projected item) */
-  gsiIndexes: Map<string, Map<string, Item>>;
 }
 
 export class ItemStore {
@@ -62,11 +31,7 @@ export class ItemStore {
     if (this.tables.has(schema.tableName)) {
       throw new ResourceInUseException(schema.tableName);
     }
-    const gsiIndexes = new Map<string, Map<string, Item>>();
-    for (const gsi of schema.gsis ?? []) {
-      gsiIndexes.set(gsi.indexName, new Map());
-    }
-    this.tables.set(schema.tableName, { schema, items: new Map(), gsiIndexes });
+    this.tables.set(schema.tableName, { schema, items: new Map() });
   }
 
   describeTable(tableName: string): TableSchema {
@@ -91,7 +56,6 @@ export class ItemStore {
     const k = keyString(td.schema, item as Key);
     const old = td.items.get(k);
     td.items.set(k, { ...item });
-    this.updateGSIIndexes(td, old, item);
     return old;
   }
 
@@ -105,7 +69,6 @@ export class ItemStore {
     const k = keyString(td.schema, key);
     const old = td.items.get(k);
     td.items.delete(k);
-    if (old) this.updateGSIIndexes(td, old, undefined);
     return old;
   }
 
@@ -114,7 +77,7 @@ export class ItemStore {
     return Array.from(td.items.values()).map(i => ({ ...i }));
   }
 
-  /** Returns all items with matching hash key from the base table. */
+  /** Returns all items with matching hash key, sorted by sort key string. */
   queryByHashKey(tableName: string, hashKeyName: string, hashKeyValue: AttributeValue): Item[] {
     const td = this.getTable(tableName);
     const results: Item[] = [];
@@ -124,43 +87,8 @@ export class ItemStore {
     return results;
   }
 
-  /** Returns all projected items with matching GSI hash key. */
-  queryGSIByHashKey(tableName: string, indexName: string, hashKeyName: string, hashKeyValue: AttributeValue): Item[] {
-    const td = this.getTable(tableName);
-    const idx = td.gsiIndexes.get(indexName);
-    if (!idx) throw new ValidationException(`GSI not found: ${indexName}`);
-    const results: Item[] = [];
-    for (const item of idx.values()) {
-      if (attrEquals(item[hashKeyName], hashKeyValue)) results.push({ ...item });
-    }
-    return results;
-  }
-
-  getGSISchema(tableName: string, indexName: string): GSISchema {
-    const td = this.getTable(tableName);
-    const gsi = td.schema.gsis?.find(g => g.indexName === indexName);
-    if (!gsi) throw new ValidationException(`GSI not found: ${indexName}`);
-    return gsi;
-  }
-
   extractKey(tableName: string, item: Item): Key {
     return extractKey(this.getTable(tableName).schema, item);
-  }
-
-  private updateGSIIndexes(td: TableData, oldItem: Item | undefined, newItem: Item | undefined): void {
-    for (const gsi of td.schema.gsis ?? []) {
-      const idx = td.gsiIndexes.get(gsi.indexName)!;
-      // Remove old entry if it existed
-      if (oldItem) {
-        const oldKey = gsiKeyString(gsi, oldItem);
-        if (oldKey) idx.delete(oldKey);
-      }
-      // Insert new entry if it exists and has the GSI hash key
-      if (newItem) {
-        const newKey = gsiKeyString(gsi, newItem);
-        if (newKey) idx.set(newKey, projectForGSI(gsi, td.schema, newItem));
-      }
-    }
   }
 
   private getTable(name: string): TableData {

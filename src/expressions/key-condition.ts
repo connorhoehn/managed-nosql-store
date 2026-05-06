@@ -16,12 +16,6 @@ function getAttr(item: Item, name: string): AttributeValue | undefined {
   return item[name];
 }
 
-function attrStr(v: AttributeValue): string {
-  if ('S' in v) return v.S;
-  if ('N' in v) return v.N;
-  return JSON.stringify(v);
-}
-
 function compareAttrs(a: AttributeValue, b: AttributeValue): number {
   if ('S' in a && 'S' in b) return a.S < b.S ? -1 : a.S > b.S ? 1 : 0;
   if ('N' in a && 'N' in b) return parseFloat(a.N) < parseFloat(b.N) ? -1 : parseFloat(a.N) > parseFloat(b.N) ? 1 : 0;
@@ -44,7 +38,6 @@ export function parseKeyCondition(
   expression: string,
   ctx: ExpressionContext,
 ): KeyConditionResult {
-  // Split on top-level AND
   const parts = splitTopLevelAnd(expression);
   if (parts.length < 1 || parts.length > 2) {
     throw new ValidationException('KeyConditionExpression must have 1 or 2 conditions joined by AND');
@@ -75,7 +68,6 @@ interface Predicate {
 }
 
 function parseOnePredicate(part: string, ctx: ExpressionContext): Predicate {
-  // begins_with(attr, :val)
   const bwMatch = part.match(/^begins_with\s*\(\s*([^,]+?)\s*,\s*(:[\w]+)\s*\)$/i);
   if (bwMatch) {
     return {
@@ -84,7 +76,6 @@ function parseOnePredicate(part: string, ctx: ExpressionContext): Predicate {
       value: resolveValue(bwMatch[2].trim(), ctx),
     };
   }
-  // attr BETWEEN :lo AND :hi
   const btMatch = part.match(/^([^\s]+)\s+BETWEEN\s+(:[\w]+)\s+AND\s+(:[\w]+)$/i);
   if (btMatch) {
     return {
@@ -94,7 +85,6 @@ function parseOnePredicate(part: string, ctx: ExpressionContext): Predicate {
       value2: resolveValue(btMatch[3].trim(), ctx),
     };
   }
-  // attr OP :val (=, <, >, <=, >=)
   const cmpMatch = part.match(/^([^\s<>=!]+)\s*(=|<>|<=|>=|<|>)\s*(:[\w]+)$/);
   if (cmpMatch) {
     return {
@@ -134,31 +124,16 @@ function buildSortFilter(
 }
 
 function splitTopLevelAnd(expr: string): string[] {
-  // Split on top-level AND, but NOT the AND inside BETWEEN ... AND ...
-  // Strategy: find all ' AND ' positions not inside parens, skip if preceded by a placeholder (BETWEEN case).
   const parts: string[] = [];
+  let depth = 0, start = 0;
   const upper = expr.toUpperCase();
-  let depth = 0, start = 0, inBetween = false;
   for (let i = 0; i < expr.length; i++) {
-    if (expr[i] === '(') { depth++; continue; }
-    if (expr[i] === ')') { depth--; continue; }
-    if (depth > 0) continue;
-    // Check for ' AND ' at position i (with surrounding spaces)
-    if (upper.slice(i, i + 5) === ' AND ') {
-      if (inBetween) {
-        // This is the AND inside BETWEEN — skip it, reset flag
-        inBetween = false;
-        i += 4;
-        continue;
-      }
+    if (expr[i] === '(') depth++;
+    else if (expr[i] === ')') depth--;
+    else if (depth === 0 && upper.slice(i, i + 4) === ' AND') {
       parts.push(expr.slice(start, i));
       start = i + 5;
-      i += 4;
-      continue;
-    }
-    // Detect BETWEEN keyword
-    if (upper.slice(i, i + 8) === ' BETWEEN') {
-      inBetween = true;
+      i += 3;
     }
   }
   parts.push(expr.slice(start));

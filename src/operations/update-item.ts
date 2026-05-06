@@ -2,7 +2,7 @@ import { Item, Key, ExpressionContext } from '../types';
 import { ItemStore } from '../store/ItemStore';
 import { evaluateCondition } from '../expressions/condition';
 import { applyUpdateExpression } from '../expressions/update';
-import { ConditionalCheckFailedException, ValidationException } from '../errors';
+import { ConditionalCheckFailedException } from '../errors';
 
 export interface UpdateItemInput {
   tableName: string;

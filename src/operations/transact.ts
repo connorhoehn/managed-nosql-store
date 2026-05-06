@@ -1,0 +1,194 @@
+import { Item, Key, ExpressionContext } from '../types';
+import { ItemStore } from '../store/ItemStore';
+import { evaluateCondition } from '../expressions/condition';
+import { applyUpdateExpression } from '../expressions/update';
+import { TransactionCanceledException, ConditionalCheckFailedException } from '../errors';
+
+// ── TransactWriteItems ────────────────────────────────────────────────────────
+
+export interface ConditionCheckRequest {
+  tableName: string;
+  key: Key;
+  conditionExpression: string;
+  expressionAttributeNames?: Record<string, string>;
+  expressionAttributeValues?: Record<string, Item[string]>;
+}
+
+export interface TransactPutRequest {
+  tableName: string;
+  item: Item;
+  conditionExpression?: string;
+  expressionAttributeNames?: Record<string, string>;
+  expressionAttributeValues?: Record<string, Item[string]>;
+}
+
+export interface TransactUpdateRequest {
+  tableName: string;
+  key: Key;
+  updateExpression: string;
+  conditionExpression?: string;
+  expressionAttributeNames?: Record<string, string>;
+  expressionAttributeValues?: Record<string, Item[string]>;
+}
+
+export interface TransactDeleteRequest {
+  tableName: string;
+  key: Key;
+  conditionExpression?: string;
+  expressionAttributeNames?: Record<string, string>;
+  expressionAttributeValues?: Record<string, Item[string]>;
+}
+
+export type TransactWriteRequest =
+  | { ConditionCheck: ConditionCheckRequest }
+  | { Put: TransactPutRequest }
+  | { Update: TransactUpdateRequest }
+  | { Delete: TransactDeleteRequest };
+
+export interface TransactWriteItemsInput {
+  /** Up to 100 items. ClientRequestToken ignored in local mode (no replay dedup). */
+  transactItems: TransactWriteRequest[];
+  clientRequestToken?: string;
+}
+
+export function transactWriteItems(store: ItemStore, input: TransactWriteItemsInput): void {
+  const { transactItems } = input;
+  const cancellationReasons: Array<{ code: string; message: string }> = [];
+
+  // Phase 1: evaluate all conditions, collect failures
+  for (const req of transactItems) {
+    try {
+      if ('ConditionCheck' in req) {
+        checkCondition(store, req.ConditionCheck);
+      } else if ('Put' in req && req.Put.conditionExpression) {
+        checkPutCondition(store, req.Put);
+      } else if ('Update' in req && req.Update.conditionExpression) {
+        checkUpdateCondition(store, req.Update);
+      } else if ('Delete' in req && req.Delete.conditionExpression) {
+        checkDeleteCondition(store, req.Delete);
+      } else {
+        cancellationReasons.push({ code: 'None', message: '' });
+        continue;
+      }
+      cancellationReasons.push({ code: 'None', message: '' });
+    } catch (e) {
+      if (e instanceof ConditionalCheckFailedException) {
+        cancellationReasons.push({ code: 'ConditionalCheckFailed', message: e.message });
+      } else {
+        throw e;
+      }
+    }
+  }
+
+  // If any condition failed, cancel the entire transaction
+  if (cancellationReasons.some(r => r.code !== 'None')) {
+    throw new TransactionCanceledException(cancellationReasons);
+  }
+
+  // Phase 2: apply all writes (all conditions passed)
+  for (const req of transactItems) {
+    if ('Put' in req) {
+      const { tableName, item } = req.Put;
+      store.put(tableName, item);
+    } else if ('Update' in req) {
+      applyTransactUpdate(store, req.Update);
+    } else if ('Delete' in req) {
+      store.delete(req.Delete.tableName, req.Delete.key);
+    }
+    // ConditionCheck: no write
+  }
+}
+
+function makeCtx(r: { expressionAttributeNames?: Record<string, string>; expressionAttributeValues?: Record<string, Item[string]> }): ExpressionContext {
+  return {
+    expressionAttributeNames: r.expressionAttributeNames,
+    expressionAttributeValues: r.expressionAttributeValues,
+  };
+}
+
+function checkCondition(store: ItemStore, r: ConditionCheckRequest): void {
+  const existing = store.get(r.tableName, r.key) ?? {} as Item;
+  if (!evaluateCondition(r.conditionExpression, existing, makeCtx(r))) {
+    throw new ConditionalCheckFailedException();
+  }
+}
+
+function checkPutCondition(store: ItemStore, r: TransactPutRequest): void {
+  const schema = store.getSchema(r.tableName);
+  const key: Key = { [schema.hashKey.name]: r.item[schema.hashKey.name] };
+  if (schema.sortKey) key[schema.sortKey.name] = r.item[schema.sortKey.name];
+  const existing = store.get(r.tableName, key) ?? {} as Item;
+  if (!evaluateCondition(r.conditionExpression!, existing, makeCtx(r))) {
+    throw new ConditionalCheckFailedException();
+  }
+}
+
+function checkUpdateCondition(store: ItemStore, r: TransactUpdateRequest): void {
+  const existing = store.get(r.tableName, r.key) ?? {} as Item;
+  if (!evaluateCondition(r.conditionExpression!, existing, makeCtx(r))) {
+    throw new ConditionalCheckFailedException();
+  }
+}
+
+function checkDeleteCondition(store: ItemStore, r: TransactDeleteRequest): void {
+  const existing = store.get(r.tableName, r.key) ?? {} as Item;
+  if (!evaluateCondition(r.conditionExpression!, existing, makeCtx(r))) {
+    throw new ConditionalCheckFailedException();
+  }
+}
+
+function applyTransactUpdate(store: ItemStore, r: TransactUpdateRequest): void {
+  const existing = store.get(r.tableName, r.key);
+  const base: Item = existing ? { ...existing } : { ...r.key };
+  const updated = applyUpdateExpression(r.updateExpression, base, makeCtx(r));
+  const schema = store.getSchema(r.tableName);
+  updated[schema.hashKey.name] = r.key[schema.hashKey.name];
+  if (schema.sortKey) updated[schema.sortKey.name] = r.key[schema.sortKey.name];
+  store.put(r.tableName, updated);
+}
+
+// ── TransactGetItems ──────────────────────────────────────────────────────────
+
+export interface TransactGetRequest {
+  tableName: string;
+  key: Key;
+  projectionExpression?: string;
+  expressionAttributeNames?: Record<string, string>;
+}
+
+export interface TransactGetItemsInput {
+  /** Up to 100 items. */
+  transactItems: TransactGetRequest[];
+}
+
+export interface TransactGetItemsOutput {
+  /** Responses in the same order as transactItems. Missing items have item=undefined. */
+  responses: Array<{ item?: Item }>;
+}
+
+export function transactGetItems(store: ItemStore, input: TransactGetItemsInput): TransactGetItemsOutput {
+  const responses = input.transactItems.map(req => {
+    const item = store.get(req.tableName, req.key);
+    if (!item) return { item: undefined };
+
+    if (req.projectionExpression) {
+      const ctx: ExpressionContext = { expressionAttributeNames: req.expressionAttributeNames };
+      return { item: projectItem(item, req.projectionExpression, ctx) };
+    }
+    return { item: { ...item } };
+  });
+
+  return { responses };
+}
+
+function projectItem(item: Item, expr: string, ctx: ExpressionContext): Item {
+  const result: Item = {};
+  const paths = expr.split(',').map(p => p.trim());
+  for (const path of paths) {
+    const resolved = path.startsWith('#')
+      ? ctx.expressionAttributeNames?.[path] ?? path.slice(1)
+      : path;
+    if (resolved in item) result[resolved] = item[resolved];
+  }
+  return result;
+}

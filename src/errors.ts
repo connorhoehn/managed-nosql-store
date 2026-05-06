@@ -24,3 +24,9 @@ export class ValidationException extends DynamoDBError {
 export class TransactionConflictException extends DynamoDBError {
   constructor() { super('TransactionConflictException', 'Transaction is ongoing for the item'); }
 }
+
+export class TransactionCanceledException extends DynamoDBError {
+  constructor(public readonly cancellationReasons: Array<{ code: string; message: string }>) {
+    super('TransactionCanceledException', 'Transaction cancelled, please refer cancellationReasons for specific reasons');
+  }
+}
