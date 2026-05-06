@@ -185,8 +185,12 @@ function handleBatchGetItem(store: ItemStore, body: Record<string, unknown>): ob
     };
   }
   const out = batchGetItem(store, { requestItems });
-  const resp: Record<string, unknown> = { Responses: out.responses };
-  if (Object.keys(out.unprocessedKeys).length > 0) resp['UnprocessedKeys'] = out.unprocessedKeys;
+  // DDB spec: BatchGetItem response ALWAYS includes Responses and UnprocessedKeys,
+  // even when empty (`{}`). SDK consumers destructure these fields directly.
+  const resp: Record<string, unknown> = {
+    Responses: out.responses,
+    UnprocessedKeys: out.unprocessedKeys,
+  };
   return resp;
 }
 
@@ -201,8 +205,11 @@ function handleBatchWriteItem(store: ItemStore, body: Record<string, unknown>): 
     });
   }
   const out = batchWriteItem(store, { requestItems });
-  const resp: Record<string, unknown> = {};
-  if (Object.keys(out.unprocessedItems).length > 0) resp['UnprocessedItems'] = out.unprocessedItems;
+  // DDB spec: BatchWriteItem response ALWAYS includes UnprocessedItems, even when
+  // empty (`{}`). SDK consumers destructure `{UnprocessedItems}` and break on undefined.
+  const resp: Record<string, unknown> = {
+    UnprocessedItems: out.unprocessedItems,
+  };
   return resp;
 }
 
