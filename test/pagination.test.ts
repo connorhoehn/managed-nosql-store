@@ -312,6 +312,190 @@ describe('Scan Pagination', () => {
   });
 });
 
+/**
+ * Regression suite for the LastEvaluatedKey divergence found via shadow recon
+ * (branch parallel/shadow-recon, scripts/shadow-sweep.sh): when Query/Scan
+ * results hit the Limit, our impl previously omitted LastEvaluatedKey when
+ * candidates.length === limit. Real DynamoDB sets LEK whenever Limit truncated
+ * the candidate set OR more matching items remain. The fix also moves Limit to
+ * apply BEFORE FilterExpression (matching DDB), so post-filter Count < Limit
+ * does not hide the existence of further pages.
+ */
+describe('LastEvaluatedKey regression (shadow recon parity)', () => {
+  describe('Query base table', () => {
+    it('emits LEK when Limit truncates candidates and more items remain', () => {
+      for (let i = 0; i < 30; i++) {
+        putItem(store, {
+          tableName: 'pagination-test',
+          item: { roomId: { S: 'r' }, postId: { S: `p${i.toString().padStart(2, '0')}` } },
+        });
+      }
+      const res = query(store, {
+        tableName: 'pagination-test',
+        keyConditionExpression: 'roomId = :r',
+        expressionAttributeValues: { ':r': { S: 'r' } },
+        limit: 5,
+      });
+      expect(res.items).toHaveLength(5);
+      expect(res.lastEvaluatedKey).toBeDefined();
+      // LEK shape must be ExclusiveStartKey-compatible: contains base-table HK + SK
+      expect(res.lastEvaluatedKey!['roomId']).toEqual({ S: 'r' });
+      expect(res.lastEvaluatedKey!['postId']).toEqual({ S: 'p04' });
+
+      // Round-trip: ExclusiveStartKey resumes after the LEK item with no gaps/dupes
+      const res2 = query(store, {
+        tableName: 'pagination-test',
+        keyConditionExpression: 'roomId = :r',
+        expressionAttributeValues: { ':r': { S: 'r' } },
+        limit: 5,
+        exclusiveStartKey: res.lastEvaluatedKey,
+      });
+      expect(res2.items.map(i => i.postId.S)).toEqual(['p05', 'p06', 'p07', 'p08', 'p09']);
+    });
+
+    it('omits LEK when fully consumed without Limit', () => {
+      for (let i = 0; i < 5; i++) {
+        putItem(store, {
+          tableName: 'pagination-test',
+          item: { roomId: { S: 'r2' }, postId: { S: `p${i}` } },
+        });
+      }
+      const res = query(store, {
+        tableName: 'pagination-test',
+        keyConditionExpression: 'roomId = :r',
+        expressionAttributeValues: { ':r': { S: 'r2' } },
+      });
+      expect(res.items).toHaveLength(5);
+      expect(res.lastEvaluatedKey).toBeUndefined();
+    });
+
+    it('emits LEK when Limit caps and FilterExpression discards items in the page', () => {
+      // 50 items; only odd ones pass filter. With limit=10 (pre-filter), page 1
+      // scans items 0-9, returns 5 odd. LEK MUST be set so the caller can
+      // continue paginating to reach the remaining 20 odd items.
+      for (let i = 0; i < 50; i++) {
+        putItem(store, {
+          tableName: 'pagination-test',
+          item: {
+            roomId: { S: 'rf' },
+            postId: { S: `p${i.toString().padStart(2, '0')}` },
+            odd: { BOOL: i % 2 === 1 },
+          },
+        });
+      }
+      const res = query(store, {
+        tableName: 'pagination-test',
+        keyConditionExpression: 'roomId = :r',
+        filterExpression: 'odd = :t',
+        expressionAttributeValues: { ':r': { S: 'rf' }, ':t': { BOOL: true } },
+        limit: 10,
+      });
+      // Pre-filter limit truncated 50 candidates to 10; filter then shrinks Count
+      expect(res.items.length).toBeLessThan(10);
+      expect(res.scannedCount).toBe(10);
+      expect(res.lastEvaluatedKey).toBeDefined();
+      expect(res.lastEvaluatedKey!['postId']).toEqual({ S: 'p09' });
+    });
+  });
+
+  describe('Query GSI', () => {
+    beforeEach(() => {
+      createTable(store, {
+        tableName: 'gsi-pagination',
+        hashKey: { name: 'pk', type: 'S' },
+        sortKey: { name: 'sk', type: 'S' },
+        gsis: [{
+          indexName: 'gsi1',
+          hashKey: { name: 'gpk', type: 'S' },
+          sortKey: { name: 'gsk', type: 'S' },
+          projection: { type: 'ALL' },
+        }],
+      });
+      for (let i = 0; i < 25; i++) {
+        putItem(store, {
+          tableName: 'gsi-pagination',
+          item: {
+            pk: { S: `p${i}` },
+            sk: { S: 'meta' },
+            gpk: { S: 'group-a' },
+            gsk: { S: `s${i.toString().padStart(2, '0')}` },
+          },
+        });
+      }
+    });
+
+    it('emits LEK on GSI query with Limit truncation; LEK contains base + GSI keys', () => {
+      const res = query(store, {
+        tableName: 'gsi-pagination',
+        indexName: 'gsi1',
+        keyConditionExpression: 'gpk = :g',
+        expressionAttributeValues: { ':g': { S: 'group-a' } },
+        limit: 10,
+      });
+      expect(res.items).toHaveLength(10);
+      expect(res.lastEvaluatedKey).toBeDefined();
+      // GSI LEK must include both base-table key (pk, sk) AND GSI key (gpk, gsk)
+      const lek = res.lastEvaluatedKey!;
+      expect(lek['pk']).toBeDefined();
+      expect(lek['sk']).toEqual({ S: 'meta' });
+      expect(lek['gpk']).toEqual({ S: 'group-a' });
+      expect(lek['gsk']).toEqual({ S: 's09' });
+    });
+
+    it('omits LEK on GSI query when fully consumed', () => {
+      const res = query(store, {
+        tableName: 'gsi-pagination',
+        indexName: 'gsi1',
+        keyConditionExpression: 'gpk = :g',
+        expressionAttributeValues: { ':g': { S: 'group-a' } },
+      });
+      expect(res.items).toHaveLength(25);
+      expect(res.lastEvaluatedKey).toBeUndefined();
+    });
+  });
+
+  describe('Scan', () => {
+    beforeEach(() => {
+      createTable(store, {
+        tableName: 'scan-regression',
+        hashKey: { name: 'id', type: 'S' },
+      });
+      for (let i = 0; i < 30; i++) {
+        putItem(store, {
+          tableName: 'scan-regression',
+          item: { id: { S: `id${i.toString().padStart(2, '0')}` }, n: { N: String(i) } },
+        });
+      }
+    });
+
+    it('emits LEK when Limit truncates and more items remain', () => {
+      const res = scan(store, { tableName: 'scan-regression', limit: 7 });
+      expect(res.items).toHaveLength(7);
+      expect(res.lastEvaluatedKey).toBeDefined();
+    });
+
+    it('emits LEK when Limit caps and FilterExpression discards items in the page', () => {
+      // Only items with n >= 100 match filter (none match in first page) — but
+      // LEK MUST still be returned so the caller can paginate further.
+      const res = scan(store, {
+        tableName: 'scan-regression',
+        filterExpression: 'n >= :hi',
+        expressionAttributeValues: { ':hi': { N: '100' } },
+        limit: 5,
+      });
+      expect(res.items).toHaveLength(0);
+      expect(res.scannedCount).toBe(5);
+      expect(res.lastEvaluatedKey).toBeDefined();
+    });
+
+    it('omits LEK when fully consumed without Limit', () => {
+      const res = scan(store, { tableName: 'scan-regression' });
+      expect(res.items).toHaveLength(30);
+      expect(res.lastEvaluatedKey).toBeUndefined();
+    });
+  });
+});
+
 describe('Edge Cases', () => {
   it('handles empty result set', () => {
     const res = query(store, {

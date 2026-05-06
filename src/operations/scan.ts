@@ -68,25 +68,26 @@ export function scan(store: ItemStore, input: ScanInput): ScanOutput {
     });
   }
 
-  // DynamoDB semantics: Limit bounds items EXAMINED (pre-filter), not just returned.
-  //   - No FilterExpression: ScannedCount == Count == min(matches, Limit)
-  //   - With FilterExpression: ScannedCount = items examined (≤ Limit); Count = items kept (≤ ScannedCount)
-  // Cap at `limit` BEFORE applying FilterExpression so ScannedCount never exceeds Limit.
-  // Ref: https://docs.aws.amazon.com/amazondynamodb/latest/APIReference/API_Scan.html
-  // (mirrors amazon/dynamodb-local; previously ScannedCount could exceed Limit, e.g. 24 vs 20.)
-  const totalAvailable = candidates.length;
-  const examined = limit !== undefined ? candidates.slice(0, limit) : candidates;
-  const scannedCount = examined.length;
-
-  candidates = filterExpression
-    ? examined.filter(item => evaluateCondition(filterExpression, item, ctx))
-    : examined;
+  // DynamoDB semantics: Limit applies to scanned items BEFORE FilterExpression
+  // is applied. LastEvaluatedKey is set whenever Limit capped the candidate
+  // set, even if the post-filter Count is less than Limit. ScannedCount is
+  // bounded by Limit (matches amazon/dynamodb-local).
+  const totalCandidates = candidates.length;
+  let limited = false;
+  if (limit !== undefined && totalCandidates > limit) {
+    candidates = candidates.slice(0, limit);
+    limited = true;
+  }
+  const scannedCount = candidates.length;
 
   let lastEvaluatedKey: Key | undefined;
-  // LastEvaluatedKey is set when we stopped due to Limit and more items remain.
-  if (limit !== undefined && totalAvailable > limit) {
-    const last = examined[examined.length - 1];
+  if (limited) {
+    const last = candidates[candidates.length - 1];
     if (last) lastEvaluatedKey = store.extractKey(tableName, last);
+  }
+
+  if (filterExpression) {
+    candidates = candidates.filter(item => evaluateCondition(filterExpression, item, ctx));
   }
 
   if (input.projectionExpression) {

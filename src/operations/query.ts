@@ -89,24 +89,28 @@ export function query(store: ItemStore, input: QueryInput): QueryOutput {
     });
   }
 
-  // DynamoDB semantics: Limit bounds items EXAMINED (pre-filter), not just returned.
-  //   - No FilterExpression: ScannedCount == Count == min(matches, Limit)
-  //   - With FilterExpression: ScannedCount = items examined (≤ Limit); Count = items kept (≤ ScannedCount)
-  // Cap at `limit` BEFORE applying FilterExpression so ScannedCount never exceeds Limit.
-  // Ref: https://docs.aws.amazon.com/amazondynamodb/latest/APIReference/API_Query.html
-  // (mirrors amazon/dynamodb-local; previously ScannedCount could exceed Limit.)
-  const totalAvailable = candidates.length;
-  const examined = limit !== undefined ? candidates.slice(0, limit) : candidates;
-  const scannedCount = examined.length;
-
-  candidates = filterExpression
-    ? examined.filter(item => evaluateCondition(filterExpression, item, ctx))
-    : examined;
+  // DynamoDB semantics: Limit applies to the number of items examined
+  // (scannedCount), BEFORE FilterExpression is applied. LastEvaluatedKey is
+  // set whenever Limit truncated the candidate set — even if the resulting
+  // post-filter Count is less than Limit, callers must paginate via LEK to
+  // discover further matches. ScannedCount is bounded by Limit (matches
+  // amazon/dynamodb-local). Ref: API_Query.html / API_Scan.html.
+  const totalCandidates = candidates.length;
+  let limited = false;
+  if (limit !== undefined && totalCandidates > limit) {
+    candidates = candidates.slice(0, limit);
+    limited = true;
+  }
+  const scannedCount = candidates.length;
 
   let lastEvaluatedKey: Key | undefined;
-  if (limit !== undefined && totalAvailable > limit) {
-    const last = examined[examined.length - 1];
-    if (last) lastEvaluatedKey = store.extractKey(tableName, last);
+  if (limited) {
+    const last = candidates[candidates.length - 1];
+    if (last) lastEvaluatedKey = buildLastEvaluatedKey(store, tableName, schema, last, isGSI ? input.indexName : undefined);
+  }
+
+  if (filterExpression) {
+    candidates = candidates.filter(item => evaluateCondition(filterExpression, item, ctx));
   }
 
   // Apply index projection if querying an index
@@ -145,6 +149,32 @@ export function query(store: ItemStore, input: QueryInput): QueryOutput {
 
 function extractSortValue(key: Key, sortKeyName: string): AttributeValue | undefined {
   return key[sortKeyName];
+}
+
+/**
+ * Build a LastEvaluatedKey for a Query response.
+ *
+ * For base-table / LSI queries, LEK is the base table primary key (HK [+ SK]).
+ * For GSI queries, real DynamoDB returns LEK that contains BOTH the base table
+ * primary key AND the GSI key, so a subsequent Query with that LEK as
+ * ExclusiveStartKey resumes correctly on the index.
+ */
+function buildLastEvaluatedKey(
+  store: ItemStore,
+  tableName: string,
+  schema: TableSchema,
+  item: Item,
+  gsiIndexName?: string,
+): Key {
+  const key = store.extractKey(tableName, item);
+  if (gsiIndexName) {
+    const gsi = schema.gsis?.find(g => g.indexName === gsiIndexName);
+    if (gsi) {
+      if (gsi.hashKey.name in item) key[gsi.hashKey.name] = item[gsi.hashKey.name];
+      if (gsi.sortKey && gsi.sortKey.name in item) key[gsi.sortKey.name] = item[gsi.sortKey.name];
+    }
+  }
+  return key;
 }
 
 function projectItem(item: Item, expr: string, ctx: ExpressionContext): Item {
