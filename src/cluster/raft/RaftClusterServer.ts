@@ -28,6 +28,15 @@ import {
   loadThrottleConfigFromEnv,
   buildThrottleErrorBody,
 } from '../../server/RequestThrottle';
+import {
+  RequestBodyLimits,
+  loadBodyLimitsFromEnv,
+  readBoundedBody,
+  buildBodyTooLargeBody,
+  buildReadTimeoutBody,
+  BODY_TOO_LARGE_STATUS,
+  READ_TIMEOUT_STATUS,
+} from '../../server/RequestBodyReader';
 import type { Item, Key } from '../../types';
 
 /** Operations that mutate state and must go through Raft consensus. */
@@ -68,6 +77,11 @@ export interface RaftClusterServerConfig {
    * vars (BACKPRESSURE_*). Pass `{ enabled: false }` to disable.
    */
   throttle?: Partial<RequestThrottleConfig>;
+  /**
+   * Override request body-size + read-timeout limits. Defaults are read from
+   * env vars (MAX_REQUEST_BODY_BYTES, REQUEST_READ_TIMEOUT_MS).
+   */
+  bodyLimits?: Partial<RequestBodyLimits>;
 }
 
 /**
@@ -79,6 +93,7 @@ export class RaftClusterServer {
   private readonly httpHost: string;
   private readonly raftNode: DistributedRaftNode;
   private readonly throttle: RequestThrottle;
+  private readonly bodyLimits: RequestBodyLimits;
   private httpServer: http.Server | null = null;
   private started = false;
 
@@ -89,6 +104,8 @@ export class RaftClusterServer {
     const envCfg = loadThrottleConfigFromEnv();
     const cfg: RequestThrottleConfig = { ...envCfg, ...(config.throttle ?? {}) };
     this.throttle = new RequestThrottle(cfg);
+    const envLimits = loadBodyLimitsFromEnv();
+    this.bodyLimits = { ...envLimits, ...(config.bodyLimits ?? {}) };
   }
 
   /** Exposed for tests + diagnostics. */
@@ -169,6 +186,22 @@ export class RaftClusterServer {
       return;
     }
 
+    // Body-size pre-check via Content-Length, BEFORE admission control.
+    // Do NOT destroy the socket — let Node finalize the 413 cleanly and
+    // close the connection naturally. Destroying mid-write surfaces as a
+    // "socket hang up" on the client and loses the helpful error body.
+    const declaredLen = parseContentLength(req.headers['content-length']);
+    if (declaredLen !== null && declaredLen > this.bodyLimits.maxBodyBytes) {
+      res.writeHead(BODY_TOO_LARGE_STATUS, {
+        'Content-Type': 'application/x-amz-json-1.0',
+        'Connection': 'close',
+      });
+      res.end(JSON.stringify(buildBodyTooLargeBody(declaredLen, this.bodyLimits.maxBodyBytes)));
+      req.on('data', () => { /* drain */ });
+      req.on('error', () => { /* swallow */ });
+      return;
+    }
+
     // Backpressure admission: reject before reading body when overloaded.
     // Returns DDB ProvisionedThroughputExceededException — the data-plane
     // throughput-overload error shape recognized by AWS SDK retry middleware.
@@ -182,13 +215,40 @@ export class RaftClusterServer {
       return;
     }
 
-    let raw = '';
     let released = false;
     const release = () => { if (!released) { released = true; this.throttle.release(); } };
-    req.on('data', chunk => { raw += chunk; });
-    req.on('error', release);
     res.on('close', release);
-    req.on('end', () => {
+
+    readBoundedBody(req, this.bodyLimits).then(result => {
+      if (result.kind === 'too-large') {
+        release();
+        if (!res.headersSent) {
+          res.writeHead(BODY_TOO_LARGE_STATUS, {
+            'Content-Type': 'application/x-amz-json-1.0',
+            'Connection': 'close',
+          });
+          res.end(JSON.stringify(buildBodyTooLargeBody(result.received, result.limit)));
+        }
+        return;
+      }
+      if (result.kind === 'timeout') {
+        release();
+        if (!res.headersSent) {
+          res.writeHead(READ_TIMEOUT_STATUS, {
+            'Content-Type': 'application/x-amz-json-1.0',
+            'Connection': 'close',
+          });
+          res.end(JSON.stringify(buildReadTimeoutBody(this.bodyLimits.readTimeoutMs)));
+        }
+        req.socket?.destroy();
+        return;
+      }
+      if (result.kind === 'aborted') {
+        release();
+        return;
+      }
+
+      const raw = result.body;
       let body: Record<string, unknown>;
       try {
         body = raw ? JSON.parse(raw) : {};
@@ -209,6 +269,8 @@ export class RaftClusterServer {
         return (origEnd as (...a: unknown[]) => http.ServerResponse)(...args);
       }) as typeof res.end;
       this.routeOperation(opName, body, res);
+    }).catch(() => {
+      release();
     });
   }
 
@@ -410,4 +472,12 @@ export class RaftClusterServer {
     res.writeHead(result.status, { 'Content-Type': 'application/x-amz-json-1.0' });
     res.end(JSON.stringify(result.body));
   }
+}
+
+/** Parse a Content-Length header value; returns null when absent/invalid. */
+function parseContentLength(header: string | string[] | undefined): number | null {
+  if (header === undefined) return null;
+  const raw = Array.isArray(header) ? header[0] : header;
+  const n = Number.parseInt(raw, 10);
+  return Number.isFinite(n) && n >= 0 ? n : null;
 }
