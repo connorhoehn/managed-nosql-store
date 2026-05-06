@@ -43,7 +43,17 @@ export function query(store: ItemStore, input: QueryInput): QueryOutput {
 
   let candidates = store.queryByHashKey(tableName, hashKeyName, hashKeyValue);
 
-  const sortKeyName = schema.sortKey?.name ?? '';
+  // Determine sort key based on index type (LSI or base table)
+  let sortKeyName = schema.sortKey?.name ?? '';
+  let isLSI = false;
+  if (input.indexName) {
+    const lsi = schema.lsis?.find(l => l.indexName === input.indexName);
+    if (lsi) {
+      sortKeyName = lsi.sortKey.name;
+      isLSI = true;
+    }
+  }
+
   if (sortKeyName) {
     candidates = sortItems(candidates, sortKeyName, scanIndexForward);
   }
@@ -75,17 +85,30 @@ export function query(store: ItemStore, input: QueryInput): QueryOutput {
     if (last) lastEvaluatedKey = store.extractKey(tableName, last);
   }
 
-  // Apply GSI projection if querying an index
+  // Apply index projection if querying an index
   if (input.indexName) {
-    const gsi = schema.gsis?.find(g => g.indexName === input.indexName);
-    if (gsi) {
-      const projectionParam =
-        gsi.projection.type === 'INCLUDE'
-          ? { INCLUDE: gsi.projection.nonKeyAttributes ?? [] }
-          : gsi.projection.type;
-      candidates = candidates.map(item =>
-        applyGSIProjection(item, projectionParam, schema, gsi.hashKey.name, gsi.sortKey?.name)
-      );
+    if (isLSI) {
+      const lsi = schema.lsis?.find(l => l.indexName === input.indexName);
+      if (lsi) {
+        const projectionParam =
+          lsi.projection.type === 'INCLUDE'
+            ? { INCLUDE: lsi.projection.nonKeyAttributes ?? [] }
+            : lsi.projection.type;
+        candidates = candidates.map(item =>
+          applyIndexProjection(item, projectionParam, schema, schema.hashKey.name, lsi.sortKey.name)
+        );
+      }
+    } else {
+      const gsi = schema.gsis?.find(g => g.indexName === input.indexName);
+      if (gsi) {
+        const projectionParam =
+          gsi.projection.type === 'INCLUDE'
+            ? { INCLUDE: gsi.projection.nonKeyAttributes ?? [] }
+            : gsi.projection.type;
+        candidates = candidates.map(item =>
+          applyIndexProjection(item, projectionParam, schema, gsi.hashKey.name, gsi.sortKey?.name)
+        );
+      }
     }
   }
 
@@ -117,12 +140,12 @@ function projectItem(item: Item, expr: string, ctx: ExpressionContext): Item {
   return result;
 }
 
-function applyGSIProjection(
+function applyIndexProjection(
   item: Item,
   projection: 'ALL' | 'KEYS_ONLY' | { INCLUDE: string[] } | undefined,
   schema: TableSchema,
-  gsiHashKey: string,
-  gsiSortKey?: string,
+  indexHashKey: string,
+  indexSortKey?: string,
 ): Item {
   if (!projection || projection === 'ALL') return item;
 
@@ -131,9 +154,9 @@ function applyGSIProjection(
   result[schema.hashKey.name] = item[schema.hashKey.name];
   if (schema.sortKey) result[schema.sortKey.name] = item[schema.sortKey.name];
 
-  // Include GSI keys
-  if (gsiHashKey in item) result[gsiHashKey] = item[gsiHashKey];
-  if (gsiSortKey && gsiSortKey in item) result[gsiSortKey] = item[gsiSortKey];
+  // Include index keys
+  if (indexHashKey in item) result[indexHashKey] = item[indexHashKey];
+  if (indexSortKey && indexSortKey in item) result[indexSortKey] = item[indexSortKey];
 
   if (projection === 'KEYS_ONLY') {
     return result;

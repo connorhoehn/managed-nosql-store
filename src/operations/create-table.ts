@@ -11,6 +11,11 @@ export interface CreateTableInput {
     sortKey?: { name: string; type: 'S' | 'N' | 'B' };
     projection?: 'ALL' | 'KEYS_ONLY' | { INCLUDE: string[] };
   }>;
+  lsis?: Array<{
+    indexName: string;
+    sortKey: { name: string; type: 'S' | 'N' | 'B' };
+    projection?: 'ALL' | 'KEYS_ONLY' | { INCLUDE: string[] };
+  }>;
   ttlAttribute?: string;
 }
 
@@ -26,6 +31,13 @@ export function createTable(store: ItemStore, input: CreateTableInput): void {
       projection: typeof g.projection === 'string'
         ? { type: g.projection ?? 'ALL' }
         : { type: 'INCLUDE', nonKeyAttributes: g.projection?.INCLUDE },
+    })),
+    lsis: input.lsis?.map(l => ({
+      indexName: l.indexName,
+      sortKey: l.sortKey,
+      projection: typeof l.projection === 'string'
+        ? { type: l.projection ?? 'ALL' }
+        : { type: 'INCLUDE', nonKeyAttributes: l.projection?.INCLUDE },
     })),
     ttlAttribute: input.ttlAttribute,
   };
