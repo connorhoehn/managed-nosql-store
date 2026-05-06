@@ -6,6 +6,90 @@ type Gauge = ReturnType<MetricsRegistry['gauge']>;
 type Histogram = ReturnType<MetricsRegistry['histogram']>;
 
 /**
+ * Operation names tracked by the store. Mirrors the X-Amz-Target action names
+ * the HTTP front-door dispatches (and the subset of those for which we emit
+ * latency histograms). Exported because `HttpServer` maps target headers to
+ * these names before calling `record()`.
+ */
+export type OperationName =
+  | 'PutItem' | 'GetItem' | 'UpdateItem' | 'DeleteItem'
+  | 'Query' | 'Scan'
+  | 'BatchGetItem' | 'BatchWriteItem'
+  | 'TransactWriteItems' | 'TransactGetItems'
+  | 'CreateTable' | 'DeleteTable' | 'DescribeTable' | 'ListTables'
+  | 'UpdateTimeToLive'
+  | 'ListStreams' | 'DescribeStream' | 'GetShardIterator' | 'GetRecords';
+
+/** Live admission-control / backpressure stats. Provided by RequestThrottle. */
+export interface BackpressureSnapshot {
+  enabled: boolean;
+  inFlight: number;
+  maxInFlight: number;
+  totalAccepted: number;
+  totalRejected: number;
+}
+
+/**
+ * Dashboard-shaped metrics snapshot served at `/dashboard/metrics`. Designed
+ * to keep the bespoke ops dashboard (`ops/dashboard.html`) working without
+ * exposing the full Prometheus-style sample list. Real scraping should hit
+ * the Prometheus exporter at `MetricsServer` (port 9090).
+ *
+ * Note: `p95` is included for backward-compat with the legacy dashboard;
+ * distributed-core's `Histogram.getSnapshot()` exposes p50/p90/p99 — we
+ * surface `p90` in the `p95` slot as the closest available approximation.
+ */
+export interface DashboardSnapshot {
+  uptimeSeconds: number;
+  opsTotal: Record<string, number>;
+  opsPerSec: number;
+  latency: Record<string, { p50: number; p95: number; p99: number; count: number }>;
+  errors: number;
+  tables: Record<string, { itemCount: number; estimatedBytes: number; gsiLagMs: number }>;
+  /** Throttled requests count (subset of `errors`). Always present. */
+  throttled: number;
+  /** Live throttle/backpressure stats. Present when a provider is registered. */
+  backpressure?: BackpressureSnapshot;
+}
+
+const RPS_WINDOW_SECONDS = 60;
+
+/**
+ * Bucket-per-second rolling RPS tracker. Lifted unchanged from the legacy
+ * `LocalMetrics`; distributed-core's `MetricsRegistry` does not provide a
+ * rolling-window rate primitive, so we keep this small helper.
+ */
+class RpsTracker {
+  private buckets: number[];
+  private bucketTs: number[];
+  private readonly N = RPS_WINDOW_SECONDS;
+
+  constructor() {
+    this.buckets = new Array(this.N).fill(0);
+    this.bucketTs = new Array(this.N).fill(0);
+  }
+
+  record(): void {
+    const now = Math.floor(Date.now() / 1000);
+    const slot = now % this.N;
+    if (this.bucketTs[slot] !== now) {
+      this.buckets[slot] = 0;
+      this.bucketTs[slot] = now;
+    }
+    this.buckets[slot]++;
+  }
+
+  rps(): number {
+    const now = Math.floor(Date.now() / 1000);
+    let total = 0;
+    for (let i = 0; i < this.N; i++) {
+      if (now - this.bucketTs[i] < this.N) total += this.buckets[i];
+    }
+    return total / this.N;
+  }
+}
+
+/**
  * Metrics for managed-nosql-store
  *
  * Tracks:
@@ -14,9 +98,14 @@ type Histogram = ReturnType<MetricsRegistry['histogram']>;
  * - Per-table size (item count, bytes)
  * - GSI lag (always 0 in this implementation, included for completeness)
  * - Error counts
+ *
+ * All metrics flow through a `MetricsRegistry` so the Prometheus exporter
+ * (`MetricsServer`) sees them. The dashboard-shaped JSON snapshot is
+ * derived from those same handles — there is no parallel storage.
  */
 export class StoreMetrics {
   private registry: MetricsRegistry;
+  private readonly startedAt = Date.now();
 
   // Operation counters
   private putItemCount: Counter;
@@ -29,6 +118,8 @@ export class StoreMetrics {
   private batchWriteCount: Counter;
   private transactWriteCount: Counter;
   private transactGetCount: Counter;
+  /** Generic counters lazily created for ops without a dedicated handle. */
+  private extraCounters: Map<OperationName, Counter> = new Map();
 
   // Latency histograms (ms)
   private putItemLatency: Histogram;
@@ -37,6 +128,8 @@ export class StoreMetrics {
   private deleteItemLatency: Histogram;
   private queryLatency: Histogram;
   private scanLatency: Histogram;
+  /** Generic latency histograms lazily created for ops without a dedicated handle. */
+  private extraLatencies: Map<OperationName, Histogram> = new Map();
 
   // Per-table gauges
   private tableItemCount: Map<string, Gauge> = new Map();
@@ -45,8 +138,15 @@ export class StoreMetrics {
   // GSI lag (always 0 for synchronous GSI writes)
   private gsiLagMs: Gauge;
 
-  // Error counter
+  // Error + throttle counters
   private errorCount: Counter;
+  private throttledCount: Counter;
+
+  // Rolling-window RPS (not exposed in Prometheus output; powers dashboard JSON only)
+  private rps = new RpsTracker();
+
+  // Live backpressure stats (registered by HttpServer)
+  private backpressureProvider: (() => BackpressureSnapshot) | null = null;
 
   constructor(nodeId = 'managed-nosql-store') {
     this.registry = new MetricsRegistry(nodeId, {
@@ -109,59 +209,153 @@ export class StoreMetrics {
     // GSI lag (always 0 for synchronous writes)
     this.gsiLagMs = this.registry.gauge('gsi.lag_ms', {});
 
-    // Error counter
+    // Error + throttle counters
     this.errorCount = this.registry.counter('errors.total', {});
+    this.throttledCount = this.registry.counter('requests.throttled_total', {});
   }
 
   // Operation tracking
   recordPutItem(latencyMs: number): void {
     this.putItemCount.inc();
     this.putItemLatency.observe(latencyMs);
+    this.rps.record();
   }
 
   recordGetItem(latencyMs: number): void {
     this.getItemCount.inc();
     this.getItemLatency.observe(latencyMs);
+    this.rps.record();
   }
 
   recordUpdateItem(latencyMs: number): void {
     this.updateItemCount.inc();
     this.updateItemLatency.observe(latencyMs);
+    this.rps.record();
   }
 
   recordDeleteItem(latencyMs: number): void {
     this.deleteItemCount.inc();
     this.deleteItemLatency.observe(latencyMs);
+    this.rps.record();
   }
 
   recordQuery(latencyMs: number): void {
     this.queryCount.inc();
     this.queryLatency.observe(latencyMs);
+    this.rps.record();
   }
 
   recordScan(latencyMs: number): void {
     this.scanCount.inc();
     this.scanLatency.observe(latencyMs);
+    this.rps.record();
   }
 
   recordBatchGet(): void {
     this.batchGetCount.inc();
+    this.rps.record();
   }
 
   recordBatchWrite(): void {
     this.batchWriteCount.inc();
+    this.rps.record();
   }
 
   recordTransactWrite(): void {
     this.transactWriteCount.inc();
+    this.rps.record();
   }
 
   recordTransactGet(): void {
     this.transactGetCount.inc();
+    this.rps.record();
   }
 
   recordError(): void {
     this.errorCount.inc();
+  }
+
+  /**
+   * Generic recording entry point — used by `HttpServer` after dispatching a
+   * DDB action. Routes to a dedicated counter+histogram when one exists,
+   * else lazily creates a labeled pair for the named operation.
+   */
+  record(op: OperationName, latencyMs: number, isError = false): void {
+    switch (op) {
+      case 'PutItem': this.recordPutItem(latencyMs); break;
+      case 'GetItem': this.recordGetItem(latencyMs); break;
+      case 'UpdateItem': this.recordUpdateItem(latencyMs); break;
+      case 'DeleteItem': this.recordDeleteItem(latencyMs); break;
+      case 'Query': this.recordQuery(latencyMs); break;
+      case 'Scan': this.recordScan(latencyMs); break;
+      case 'BatchGetItem': this.recordBatchGet(); this.batchGetLatencyHist().observe(latencyMs); break;
+      case 'BatchWriteItem': this.recordBatchWrite(); this.batchWriteLatencyHist().observe(latencyMs); break;
+      case 'TransactWriteItems': this.recordTransactWrite(); this.transactWriteLatencyHist().observe(latencyMs); break;
+      case 'TransactGetItems': this.recordTransactGet(); this.transactGetLatencyHist().observe(latencyMs); break;
+      default: {
+        // Lazy: ops we don't have dedicated handles for (CreateTable, ListTables,
+        // GetRecords, …). One counter + one histogram per operation label.
+        let counter = this.extraCounters.get(op);
+        if (!counter) {
+          counter = this.registry.counter('operations.total', { operation: op });
+          this.extraCounters.set(op, counter);
+        }
+        counter.inc();
+        let hist = this.extraLatencies.get(op);
+        if (!hist) {
+          hist = this.registry.histogram('operations.latency_ms', { operation: op });
+          this.extraLatencies.set(op, hist);
+        }
+        hist.observe(latencyMs);
+        this.rps.record();
+      }
+    }
+    if (isError) this.errorCount.inc();
+  }
+
+  /** Lazy handles for batch/transact latency histograms (kept off the constructor hot-path). */
+  private batchGetLatencyHist(): Histogram {
+    let h = this.extraLatencies.get('BatchGetItem');
+    if (!h) {
+      h = this.registry.histogram('operations.latency_ms', { operation: 'BatchGetItem' });
+      this.extraLatencies.set('BatchGetItem', h);
+    }
+    return h;
+  }
+  private batchWriteLatencyHist(): Histogram {
+    let h = this.extraLatencies.get('BatchWriteItem');
+    if (!h) {
+      h = this.registry.histogram('operations.latency_ms', { operation: 'BatchWriteItem' });
+      this.extraLatencies.set('BatchWriteItem', h);
+    }
+    return h;
+  }
+  private transactWriteLatencyHist(): Histogram {
+    let h = this.extraLatencies.get('TransactWriteItems');
+    if (!h) {
+      h = this.registry.histogram('operations.latency_ms', { operation: 'TransactWriteItems' });
+      this.extraLatencies.set('TransactWriteItems', h);
+    }
+    return h;
+  }
+  private transactGetLatencyHist(): Histogram {
+    let h = this.extraLatencies.get('TransactGetItems');
+    if (!h) {
+      h = this.registry.histogram('operations.latency_ms', { operation: 'TransactGetItems' });
+      this.extraLatencies.set('TransactGetItems', h);
+    }
+    return h;
+  }
+
+  /** Increment the rolling throttled-request count (admission rejections). */
+  recordThrottled(): void {
+    this.throttledCount.inc();
+    this.errorCount.inc();
+  }
+
+  /** Register a callback returning live backpressure stats (no allocation when unset). */
+  setBackpressureProvider(provider: (() => BackpressureSnapshot) | null): void {
+    this.backpressureProvider = provider;
   }
 
   // Per-table metrics
@@ -185,6 +379,21 @@ export class StoreMetrics {
     this.tableSizeBytes.get(tableName)!.set(bytes);
   }
 
+  /** Convenience: set both per-table gauges in one call. */
+  setTableStats(tableName: string, itemCount: number, estimatedBytes: number): void {
+    this.setTableItemCount(tableName, itemCount);
+    this.setTableSizeBytes(tableName, estimatedBytes);
+  }
+
+  /** Drop a table's gauges (after DeleteTable). Safe to call for unknown tables. */
+  removeTable(tableName: string): void {
+    this.tableItemCount.delete(tableName);
+    this.tableSizeBytes.delete(tableName);
+    // NB: the underlying MetricsRegistry has no remove API — the gauges
+    // remain registered and continue to surface in Prometheus output at
+    // their last value. The dashboard JSON drops them via this map.
+  }
+
   // GSI lag (always 0 for synchronous GSI writes)
   setGSILag(lagMs: number): void {
     this.gsiLagMs.set(lagMs);
@@ -195,7 +404,83 @@ export class StoreMetrics {
     return this.registry;
   }
 
+  /** Raw Prometheus-shaped registry snapshot. Used by `MetricsServer`. */
   snapshot() {
     return this.registry.getSnapshot();
+  }
+
+  /**
+   * Dashboard-shaped JSON snapshot. Aggregates counters, derives latency
+   * percentiles from the histograms, and includes live throttle/backpressure
+   * state. Served at `/dashboard/metrics` for the bespoke ops dashboard.
+   */
+  dashboardSnapshot(): DashboardSnapshot {
+    const counters: Array<[OperationName, Counter]> = [
+      ['PutItem', this.putItemCount],
+      ['GetItem', this.getItemCount],
+      ['UpdateItem', this.updateItemCount],
+      ['DeleteItem', this.deleteItemCount],
+      ['Query', this.queryCount],
+      ['Scan', this.scanCount],
+      ['BatchGetItem', this.batchGetCount],
+      ['BatchWriteItem', this.batchWriteCount],
+      ['TransactWriteItems', this.transactWriteCount],
+      ['TransactGetItems', this.transactGetCount],
+    ];
+    const opsTotal: Record<string, number> = {};
+    for (const [name, c] of counters) {
+      const v = c.get();
+      if (v > 0) opsTotal[name] = v;
+    }
+    for (const [name, c] of this.extraCounters) {
+      const v = c.get();
+      if (v > 0) opsTotal[name] = v;
+    }
+
+    const histograms: Array<[OperationName, Histogram]> = [
+      ['PutItem', this.putItemLatency],
+      ['GetItem', this.getItemLatency],
+      ['UpdateItem', this.updateItemLatency],
+      ['DeleteItem', this.deleteItemLatency],
+      ['Query', this.queryLatency],
+      ['Scan', this.scanLatency],
+    ];
+    const latency: DashboardSnapshot['latency'] = {};
+    for (const [name, h] of histograms) {
+      const snap = h.getSnapshot();
+      if (snap.count > 0) {
+        latency[name] = { p50: snap.p50, p95: snap.p90, p99: snap.p99, count: snap.count };
+      }
+    }
+    for (const [name, h] of this.extraLatencies) {
+      const snap = h.getSnapshot();
+      if (snap.count > 0) {
+        latency[name] = { p50: snap.p50, p95: snap.p90, p99: snap.p99, count: snap.count };
+      }
+    }
+
+    const tables: DashboardSnapshot['tables'] = {};
+    for (const [name, gauge] of this.tableItemCount) {
+      const bytesGauge = this.tableSizeBytes.get(name);
+      tables[name] = {
+        itemCount: gauge.get(),
+        estimatedBytes: bytesGauge ? bytesGauge.get() : 0,
+        gsiLagMs: this.gsiLagMs.get(),
+      };
+    }
+
+    const out: DashboardSnapshot = {
+      uptimeSeconds: (Date.now() - this.startedAt) / 1000,
+      opsTotal,
+      opsPerSec: this.rps.rps(),
+      latency,
+      errors: this.errorCount.get(),
+      tables,
+      throttled: this.throttledCount.get(),
+    };
+    if (this.backpressureProvider) {
+      out.backpressure = this.backpressureProvider();
+    }
+    return out;
   }
 }
