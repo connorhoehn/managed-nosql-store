@@ -12,6 +12,7 @@ import { deleteItem } from '../operations/delete-item';
 import { query } from '../operations/query';
 import { batchGetItem, batchWriteItem } from '../operations/batch';
 import { transactWriteItems, transactGetItems } from '../operations/transact';
+import { listStreams, describeStream, getShardIterator, getRecords, updateTimeToLive } from '../operations/streams';
 import { evaluateCondition } from '../expressions/condition';
 import { Item, Key, ExpressionContext } from '../types';
 import { ConditionalCheckFailedException, ResourceNotFoundException, ResourceInUseException, ValidationException, TransactionCanceledException } from '../errors';
@@ -269,6 +270,26 @@ function handleTransactGetItems(store: ItemStore, body: Record<string, unknown>)
   return { Responses: out.responses.map(r => (r.item ? { Item: r.item } : {})) };
 }
 
+function handleListStreams(store: ItemStore, body: Record<string, unknown>): object {
+  return listStreams(store, body);
+}
+
+function handleDescribeStream(store: ItemStore, body: Record<string, unknown>): object {
+  return describeStream(store, body);
+}
+
+function handleGetShardIterator(store: ItemStore, body: Record<string, unknown>): object {
+  return getShardIterator(store, body);
+}
+
+function handleGetRecords(store: ItemStore, body: Record<string, unknown>): object {
+  return getRecords(store, body);
+}
+
+function handleUpdateTimeToLive(store: ItemStore, body: Record<string, unknown>): object {
+  return updateTimeToLive(store, body);
+}
+
 const HANDLERS: Record<string, Handler> = {
   CreateTable: handleCreateTable,
   PutItem: handlePutItem,
@@ -283,6 +304,11 @@ const HANDLERS: Record<string, Handler> = {
   BatchWriteItem: handleBatchWriteItem,
   TransactWriteItems: handleTransactWriteItems,
   TransactGetItems: handleTransactGetItems,
+  ListStreams: handleListStreams,
+  DescribeStream: handleDescribeStream,
+  GetShardIterator: handleGetShardIterator,
+  GetRecords: handleGetRecords,
+  UpdateTimeToLive: handleUpdateTimeToLive,
 };
 
 export function dispatch(store: ItemStore, target: string, body: Record<string, unknown>): { status: number; body: object } {
