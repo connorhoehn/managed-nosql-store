@@ -91,10 +91,12 @@ export function query(store: ItemStore, input: QueryInput): QueryOutput {
 
   // DynamoDB semantics: Limit applies to the number of items examined
   // (scannedCount), BEFORE FilterExpression is applied. LastEvaluatedKey is
-  // set whenever Limit truncated the candidate set — even if the resulting
-  // post-filter Count is less than Limit, callers must paginate via LEK to
-  // discover further matches. ScannedCount is bounded by Limit (matches
-  // amazon/dynamodb-local). Ref: API_Query.html / API_Scan.html.
+  // set whenever the Limit was HIT — i.e., the slice equals the limit — even
+  // if we don't yet know whether more items exist. amazon/dynamodb-local
+  // emits LEK whenever the page filled to Limit, regardless of whether
+  // additional candidates remain. The caller must paginate via LEK; the next
+  // page may return zero items if the end of the dataset was reached
+  // exactly. ScannedCount is bounded by Limit. Ref: API_Query.html.
   const totalCandidates = candidates.length;
   let limited = false;
   if (limit !== undefined && totalCandidates > limit) {
@@ -104,7 +106,12 @@ export function query(store: ItemStore, input: QueryInput): QueryOutput {
   const scannedCount = candidates.length;
 
   let lastEvaluatedKey: Key | undefined;
-  if (limited) {
+  // Emit LEK whenever the slice equals the limit — matches DDB-local. This
+  // includes the boundary case where Count == Limit exactly (totalCandidates
+  // == limit, no truncation), since DDB cannot distinguish "ran out of items"
+  // from "hit the limit" without scanning one more item.
+  const hitLimit = limit !== undefined && limit > 0 && scannedCount === limit;
+  if (limited || hitLimit) {
     const last = candidates[candidates.length - 1];
     if (last) lastEvaluatedKey = buildLastEvaluatedKey(store, tableName, schema, last, isGSI ? input.indexName : undefined);
   }
