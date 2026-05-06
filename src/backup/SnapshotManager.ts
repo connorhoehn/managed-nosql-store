@@ -1,0 +1,152 @@
+import fs from 'fs';
+import path from 'path';
+import { ItemStore } from '../store/ItemStore';
+import { scan } from '../operations/scan';
+
+/**
+ * Snapshot-based backup manager
+ *
+ * Current implementation: full snapshots only (no WAL, no PITR)
+ * Phase 8 evolution: add WAL tracking for point-in-time restore
+ */
+export interface SnapshotMetadata {
+  snapshotId: string;
+  timestamp: number;
+  tableNames: string[];
+  totalItems: number;
+  sizeBytes: number;
+}
+
+export interface SnapshotData {
+  tables: Array<{
+    tableName: string;
+    schema: any;
+    items: any[];
+  }>;
+}
+
+export interface BackupOptions {
+  backupDir: string;
+  retentionDays?: number; // Default 35
+}
+
+export class SnapshotManager {
+  private backupDir: string;
+  private retentionDays: number;
+
+  constructor(options: BackupOptions) {
+    this.backupDir = options.backupDir;
+    this.retentionDays = options.retentionDays || 35;
+
+    // Create backup directory if it doesn't exist
+    if (!fs.existsSync(this.backupDir)) {
+      fs.mkdirSync(this.backupDir, { recursive: true });
+    }
+  }
+
+  /**
+   * Create a full snapshot of the store
+   */
+  createSnapshot(store: ItemStore): SnapshotMetadata {
+    const snapshotId = `snapshot-${Date.now()}-${Math.random().toString(36).substring(7)}`;
+    const timestamp = Date.now();
+
+    // Export all tables via Scan
+    const tableNames = store.listTables();
+    const snapshotData: SnapshotData = { tables: [] };
+    let totalItems = 0;
+
+    for (const tableName of tableNames) {
+      const schema = store.getSchema(tableName);
+      const scanResult = scan(store, { tableName });
+
+      snapshotData.tables.push({
+        tableName,
+        schema,
+        items: scanResult.items,
+      });
+
+      totalItems += scanResult.items.length;
+    }
+
+    const serialized = JSON.stringify(snapshotData, null, 2);
+    const sizeBytes = Buffer.byteLength(serialized, 'utf8');
+
+    // Write snapshot to disk
+    const snapshotPath = path.join(this.backupDir, `${snapshotId}.json`);
+    fs.writeFileSync(snapshotPath, serialized, 'utf8');
+
+    // Write metadata
+    const metadata: SnapshotMetadata = {
+      snapshotId,
+      timestamp,
+      tableNames,
+      totalItems,
+      sizeBytes,
+    };
+
+    const metadataPath = path.join(this.backupDir, `${snapshotId}.meta.json`);
+    fs.writeFileSync(metadataPath, JSON.stringify(metadata, null, 2), 'utf8');
+
+    // Cleanup old snapshots
+    this.cleanupOldSnapshots();
+
+    return metadata;
+  }
+
+  /**
+   * Restore store from a snapshot
+   */
+  restoreSnapshot(snapshotId: string): SnapshotData {
+    const snapshotPath = path.join(this.backupDir, `${snapshotId}.json`);
+
+    if (!fs.existsSync(snapshotPath)) {
+      throw new Error(`Snapshot not found: ${snapshotId}`);
+    }
+
+    const serialized = fs.readFileSync(snapshotPath, 'utf8');
+    return JSON.parse(serialized) as SnapshotData;
+  }
+
+  /**
+   * List all available snapshots
+   */
+  listSnapshots(): SnapshotMetadata[] {
+    const files = fs.readdirSync(this.backupDir).filter(f => f.endsWith('.meta.json'));
+
+    return files.map(file => {
+      const metadataPath = path.join(this.backupDir, file);
+      const content = fs.readFileSync(metadataPath, 'utf8');
+      return JSON.parse(content) as SnapshotMetadata;
+    }).sort((a, b) => b.timestamp - a.timestamp); // Most recent first
+  }
+
+  /**
+   * Delete a snapshot
+   */
+  deleteSnapshot(snapshotId: string): void {
+    const snapshotPath = path.join(this.backupDir, `${snapshotId}.json`);
+    const metadataPath = path.join(this.backupDir, `${snapshotId}.meta.json`);
+
+    if (fs.existsSync(snapshotPath)) {
+      fs.unlinkSync(snapshotPath);
+    }
+    if (fs.existsSync(metadataPath)) {
+      fs.unlinkSync(metadataPath);
+    }
+  }
+
+  /**
+   * Cleanup snapshots older than retention period
+   */
+  private cleanupOldSnapshots(): void {
+    const cutoffTime = Date.now() - this.retentionDays * 24 * 60 * 60 * 1000;
+    const snapshots = this.listSnapshots();
+
+    for (const snapshot of snapshots) {
+      if (snapshot.timestamp < cutoffTime) {
+        this.deleteSnapshot(snapshot.snapshotId);
+      }
+    }
+  }
+}
