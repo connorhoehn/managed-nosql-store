@@ -130,10 +130,14 @@ function splitTopLevelAnd(expr: string): string[] {
   for (let i = 0; i < expr.length; i++) {
     if (expr[i] === '(') depth++;
     else if (expr[i] === ')') depth--;
-    else if (depth === 0 && upper.slice(i, i + 4) === ' AND') {
-      parts.push(expr.slice(start, i));
-      start = i + 5;
-      i += 3;
+    else if (depth === 0 && upper.slice(i, i + 5) === ' AND ') {
+      // Check if this is part of BETWEEN ... AND
+      const beforeContext = upper.slice(Math.max(0, i - 20), i);
+      if (!beforeContext.includes('BETWEEN')) {
+        parts.push(expr.slice(start, i));
+        start = i + 5;
+        i += 4;
+      }
     }
   }
   parts.push(expr.slice(start));

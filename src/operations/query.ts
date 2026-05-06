@@ -1,4 +1,4 @@
-import { AttributeValue, Item, Key, ExpressionContext } from '../types';
+import { AttributeValue, Item, Key, ExpressionContext, TableSchema } from '../types';
 import { ItemStore } from '../store/ItemStore';
 import { evaluateCondition } from '../expressions/condition';
 import { parseKeyCondition, sortItems } from '../expressions/key-condition';
@@ -75,6 +75,20 @@ export function query(store: ItemStore, input: QueryInput): QueryOutput {
     if (last) lastEvaluatedKey = store.extractKey(tableName, last);
   }
 
+  // Apply GSI projection if querying an index
+  if (input.indexName) {
+    const gsi = schema.gsis?.find(g => g.indexName === input.indexName);
+    if (gsi) {
+      const projectionParam =
+        gsi.projection.type === 'INCLUDE'
+          ? { INCLUDE: gsi.projection.nonKeyAttributes ?? [] }
+          : gsi.projection.type;
+      candidates = candidates.map(item =>
+        applyGSIProjection(item, projectionParam, schema, gsi.hashKey.name, gsi.sortKey?.name)
+      );
+    }
+  }
+
   if (input.projectionExpression) {
     candidates = candidates.map(item => projectItem(item, input.projectionExpression!, ctx));
   }
@@ -100,5 +114,37 @@ function projectItem(item: Item, expr: string, ctx: ExpressionContext): Item {
       : path;
     if (resolved in item) result[resolved] = item[resolved];
   }
+  return result;
+}
+
+function applyGSIProjection(
+  item: Item,
+  projection: 'ALL' | 'KEYS_ONLY' | { INCLUDE: string[] } | undefined,
+  schema: TableSchema,
+  gsiHashKey: string,
+  gsiSortKey?: string,
+): Item {
+  if (!projection || projection === 'ALL') return item;
+
+  const result: Item = {};
+  // Always include base table keys
+  result[schema.hashKey.name] = item[schema.hashKey.name];
+  if (schema.sortKey) result[schema.sortKey.name] = item[schema.sortKey.name];
+
+  // Include GSI keys
+  if (gsiHashKey in item) result[gsiHashKey] = item[gsiHashKey];
+  if (gsiSortKey && gsiSortKey in item) result[gsiSortKey] = item[gsiSortKey];
+
+  if (projection === 'KEYS_ONLY') {
+    return result;
+  }
+
+  // INCLUDE projection
+  if (typeof projection === 'object' && 'INCLUDE' in projection) {
+    for (const attr of projection.INCLUDE) {
+      if (attr in item) result[attr] = item[attr];
+    }
+  }
+
   return result;
 }
