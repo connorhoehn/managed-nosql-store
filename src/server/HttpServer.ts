@@ -10,6 +10,15 @@ import {
   loadThrottleConfigFromEnv,
   buildThrottleErrorBody,
 } from './RequestThrottle';
+import {
+  RequestBodyLimits,
+  loadBodyLimitsFromEnv,
+  readBoundedBody,
+  buildBodyTooLargeBody,
+  buildReadTimeoutBody,
+  BODY_TOO_LARGE_STATUS,
+  READ_TIMEOUT_STATUS,
+} from './RequestBodyReader';
 
 export interface HttpServerOptions {
   port?: number;
@@ -21,6 +30,11 @@ export interface HttpServerOptions {
    * from env vars (BACKPRESSURE_*). Pass `{ enabled: false }` to disable.
    */
   throttle?: Partial<RequestThrottleConfig>;
+  /**
+   * Override request body-size + read-timeout limits. Defaults are read from
+   * env vars (MAX_REQUEST_BODY_BYTES, REQUEST_READ_TIMEOUT_MS).
+   */
+  bodyLimits?: Partial<RequestBodyLimits>;
 }
 
 // Map X-Amz-Target action names to OperationName enum values
@@ -52,6 +66,7 @@ export class HttpServer {
   private sweepTimer: ReturnType<typeof setInterval> | undefined;
   readonly metrics: LocalMetrics;
   private readonly throttle: RequestThrottle;
+  private readonly bodyLimits: RequestBodyLimits;
 
   constructor(store?: ItemStore, private options: HttpServerOptions = {}) {
     this.store = store ?? new ItemStore();
@@ -59,6 +74,8 @@ export class HttpServer {
     const envCfg = loadThrottleConfigFromEnv();
     const cfg: RequestThrottleConfig = { ...envCfg, ...(options.throttle ?? {}) };
     this.throttle = new RequestThrottle(cfg);
+    const envLimits = loadBodyLimitsFromEnv();
+    this.bodyLimits = { ...envLimits, ...(options.bodyLimits ?? {}) };
     this.metrics.setBackpressureProvider(() => this.throttle.stats());
     this.server = http.createServer((req, res) => this.handleRequest(req, res));
   }
@@ -113,6 +130,27 @@ export class HttpServer {
       return;
     }
 
+    // Body-size pre-check via Content-Length, BEFORE admission control. This
+    // shields the throttle from oversized requests that would otherwise burn
+    // an admission slot just to be rejected after the body is read.
+    // We deliberately do NOT destroy the socket here — that would race the
+    // response write and surface as a "socket hang up" on the client. We
+    // simply send the 413 and ignore further body bytes; Node's HTTP server
+    // closes the connection automatically once the response is finished and
+    // there's an unread body.
+    const declaredLen = parseContentLength(req.headers['content-length']);
+    if (declaredLen !== null && declaredLen > this.bodyLimits.maxBodyBytes) {
+      res.writeHead(BODY_TOO_LARGE_STATUS, {
+        'Content-Type': 'application/x-amz-json-1.0',
+        'Connection': 'close',
+      });
+      res.end(JSON.stringify(buildBodyTooLargeBody(declaredLen, this.bodyLimits.maxBodyBytes)));
+      // Discard incoming body bytes so the socket doesn't fill the kernel buffer.
+      req.on('data', () => { /* drain */ });
+      req.on('error', () => { /* swallow */ });
+      return;
+    }
+
     // Admission control. Reject before reading the body when overloaded so
     // we don't burn memory buffering payloads we'll throw away. A retryable
     // ProvisionedThroughputExceededException matches DDB's data-plane
@@ -131,13 +169,41 @@ export class HttpServer {
       return;
     }
 
-    let raw = '';
     let released = false;
     const release = () => { if (!released) { released = true; this.throttle.release(); } };
-    req.on('data', chunk => { raw += chunk; });
-    req.on('error', release);
     res.on('close', release);
-    req.on('end', () => {
+
+    readBoundedBody(req, this.bodyLimits).then(result => {
+      if (result.kind === 'too-large') {
+        release();
+        if (!res.headersSent) {
+          res.writeHead(BODY_TOO_LARGE_STATUS, {
+            'Content-Type': 'application/x-amz-json-1.0',
+            'Connection': 'close',
+          });
+          res.end(JSON.stringify(buildBodyTooLargeBody(result.received, result.limit)));
+        }
+        return;
+      }
+      if (result.kind === 'timeout') {
+        release();
+        if (!res.headersSent) {
+          res.writeHead(READ_TIMEOUT_STATUS, {
+            'Content-Type': 'application/x-amz-json-1.0',
+            'Connection': 'close',
+          });
+          res.end(JSON.stringify(buildReadTimeoutBody(this.bodyLimits.readTimeoutMs)));
+        }
+        // Force the socket closed so a slow-drip client can't continue dripping.
+        req.socket?.destroy();
+        return;
+      }
+      if (result.kind === 'aborted') {
+        release();
+        return;
+      }
+
+      const raw = result.body;
       let body: Record<string, unknown>;
       try {
         body = raw ? JSON.parse(raw) : {};
@@ -149,9 +215,9 @@ export class HttpServer {
       }
 
       const t0 = Date.now();
-      let result;
+      let dispatched;
       try {
-        result = dispatch(this.store, target, body);
+        dispatched = dispatch(this.store, target, body);
       } finally {
         release();
       }
@@ -159,7 +225,7 @@ export class HttpServer {
 
       const op = TARGET_TO_OP[target];
       if (op) {
-        const isError = result.status >= 400;
+        const isError = dispatched.status >= 400;
         this.metrics.record(op, latencyMs, isError);
 
         // Refresh per-table stats after write operations
@@ -168,8 +234,10 @@ export class HttpServer {
         }
       }
 
-      res.writeHead(result.status, { 'Content-Type': 'application/x-amz-json-1.0' });
-      res.end(JSON.stringify(result.body));
+      res.writeHead(dispatched.status, { 'Content-Type': 'application/x-amz-json-1.0' });
+      res.end(JSON.stringify(dispatched.body));
+    }).catch(() => {
+      release();
     });
   }
 
@@ -207,4 +275,12 @@ export class HttpServer {
     });
     res.end(JSON.stringify(snap));
   }
+}
+
+/** Parse a Content-Length header value; returns null when absent/invalid. */
+function parseContentLength(header: string | string[] | undefined): number | null {
+  if (header === undefined) return null;
+  const raw = Array.isArray(header) ? header[0] : header;
+  const n = Number.parseInt(raw, 10);
+  return Number.isFinite(n) && n >= 0 ? n : null;
 }
