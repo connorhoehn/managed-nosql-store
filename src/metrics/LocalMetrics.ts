@@ -80,6 +80,14 @@ class RpsTracker {
   }
 }
 
+export interface BackpressureSnapshot {
+  enabled: boolean;
+  inFlight: number;
+  maxInFlight: number;
+  totalAccepted: number;
+  totalRejected: number;
+}
+
 export interface MetricsSnapshot {
   uptimeSeconds: number;
   opsTotal: Record<string, number>;
@@ -87,6 +95,10 @@ export interface MetricsSnapshot {
   latency: Record<string, { p50: number; p95: number; p99: number; count: number }>;
   errors: number;
   tables: Record<string, { itemCount: number; estimatedBytes: number; gsiLagMs: number }>;
+  /** Throttled requests count (subset of `errors`). Always present. */
+  throttled: number;
+  /** Live throttle/backpressure stats. Present when a provider is registered. */
+  backpressure?: BackpressureSnapshot;
 }
 
 export class LocalMetrics {
@@ -95,6 +107,8 @@ export class LocalMetrics {
   private latencyBuffers: Partial<Record<OperationName, LatencyBuffer>> = {};
   private rps = new RpsTracker();
   private errors = 0;
+  private throttled = 0;
+  private backpressureProvider: (() => BackpressureSnapshot) | null = null;
   private tableData: Map<string, { itemCount: number; estimatedBytes: number }> = new Map();
 
   record(op: OperationName, latencyMs: number, isError = false): void {
@@ -113,6 +127,17 @@ export class LocalMetrics {
     this.tableData.delete(tableName);
   }
 
+  /** Increment the rolling throttled-request count (admission rejections). */
+  recordThrottled(): void {
+    this.throttled++;
+    this.errors++;
+  }
+
+  /** Register a callback returning live backpressure stats (no allocation when unset). */
+  setBackpressureProvider(provider: (() => BackpressureSnapshot) | null): void {
+    this.backpressureProvider = provider;
+  }
+
   snapshot(): MetricsSnapshot {
     const latency: MetricsSnapshot['latency'] = {};
     for (const [op, buf] of Object.entries(this.latencyBuffers) as [OperationName, LatencyBuffer][]) {
@@ -124,13 +149,19 @@ export class LocalMetrics {
       tables[name] = { ...data, gsiLagMs: 0 };
     }
 
-    return {
+    const snap: MetricsSnapshot = {
       uptimeSeconds: (Date.now() - this.startedAt) / 1000,
       opsTotal: { ...this.opCounts } as Record<string, number>,
       opsPerSec: this.rps.rps(),
       latency,
       errors: this.errors,
       tables,
+      throttled: this.throttled,
     };
+
+    if (this.backpressureProvider) {
+      snap.backpressure = this.backpressureProvider();
+    }
+    return snap;
   }
 }
