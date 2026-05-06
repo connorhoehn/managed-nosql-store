@@ -5,6 +5,23 @@ import { scan } from '../operations/scan';
 import { createTable } from '../operations/create-table';
 import { putItem } from '../operations/put-item';
 
+function atomicWriteSync(finalPath: string, data: string): void {
+  const tmpPath = `${finalPath}.tmp.${process.pid}.${Date.now()}`;
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(tmpPath, 'w');
+    fs.writeSync(fd, data, 0, 'utf8');
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = undefined;
+    fs.renameSync(tmpPath, finalPath);
+  } catch (err) {
+    if (fd !== undefined) { try { fs.closeSync(fd); } catch {} }
+    try { fs.unlinkSync(tmpPath); } catch {}
+    throw err;
+  }
+}
+
 /**
  * Snapshot-based backup manager
  *
@@ -74,9 +91,12 @@ export class SnapshotManager {
     const serialized = JSON.stringify(snapshotData, null, 2);
     const sizeBytes = Buffer.byteLength(serialized, 'utf8');
 
-    // Write snapshot to disk
+    // Write snapshot to disk atomically (write-temp → fsync → rename) so a
+    // crash mid-write can't leave a partial JSON file at the final path.
+    // Sync mirror of distributed-core's `atomicWriteFile`; switch to that
+    // when this method goes async.
     const snapshotPath = path.join(this.backupDir, `${snapshotId}.json`);
-    fs.writeFileSync(snapshotPath, serialized, 'utf8');
+    atomicWriteSync(snapshotPath, serialized);
 
     // Write metadata
     const metadata: SnapshotMetadata = {
@@ -88,7 +108,7 @@ export class SnapshotManager {
     };
 
     const metadataPath = path.join(this.backupDir, `${snapshotId}.meta.json`);
-    fs.writeFileSync(metadataPath, JSON.stringify(metadata, null, 2), 'utf8');
+    atomicWriteSync(metadataPath, JSON.stringify(metadata, null, 2));
 
     // Cleanup old snapshots
     this.cleanupOldSnapshots();
