@@ -5,32 +5,19 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>managed-nosql-store Dashboard</title>
   <style>
-    * {
-      margin: 0;
-      padding: 0;
-      box-sizing: border-box;
-    }
+    * { margin: 0; padding: 0; box-sizing: border-box; }
     body {
       font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
       background: #0f172a;
       color: #e2e8f0;
       padding: 2rem;
     }
-    .header {
-      margin-bottom: 2rem;
-    }
-    .header h1 {
-      font-size: 2rem;
-      font-weight: 600;
-      margin-bottom: 0.5rem;
-    }
-    .header p {
-      color: #94a3b8;
-      font-size: 0.875rem;
-    }
+    .header { margin-bottom: 2rem; }
+    .header h1 { font-size: 2rem; font-weight: 600; margin-bottom: 0.5rem; }
+    .header p { color: #94a3b8; font-size: 0.875rem; }
     .grid {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
       gap: 1.5rem;
       margin-bottom: 2rem;
     }
@@ -41,269 +28,241 @@
       padding: 1.5rem;
     }
     .card-title {
+      font-size: 0.75rem;
+      font-weight: 600;
+      color: #94a3b8;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      margin-bottom: 0.75rem;
+    }
+    .metric-value { font-size: 1.75rem; font-weight: 700; color: #f1f5f9; margin-bottom: 0.25rem; }
+    .metric-label { font-size: 0.8rem; color: #64748b; }
+    .section-title {
       font-size: 0.875rem;
       font-weight: 600;
       color: #94a3b8;
       text-transform: uppercase;
       letter-spacing: 0.05em;
-      margin-bottom: 1rem;
-    }
-    .metric-value {
-      font-size: 2rem;
-      font-weight: 700;
-      color: #f1f5f9;
-      margin-bottom: 0.5rem;
-    }
-    .metric-label {
-      font-size: 0.875rem;
-      color: #64748b;
+      margin: 2rem 0 0.75rem;
     }
     .table-container {
       background: #1e293b;
       border: 1px solid #334155;
       border-radius: 0.5rem;
       overflow: hidden;
+      margin-bottom: 2rem;
     }
-    table {
-      width: 100%;
-      border-collapse: collapse;
-    }
-    thead {
-      background: #0f172a;
-    }
+    table { width: 100%; border-collapse: collapse; }
+    thead { background: #0f172a; }
     th {
       text-align: left;
-      padding: 1rem;
-      font-size: 0.875rem;
+      padding: 0.75rem 1rem;
+      font-size: 0.75rem;
       font-weight: 600;
       color: #94a3b8;
       text-transform: uppercase;
       letter-spacing: 0.05em;
     }
-    td {
-      padding: 1rem;
-      border-top: 1px solid #334155;
-      font-size: 0.875rem;
-    }
-    tr:hover {
-      background: #0f172a;
-    }
+    td { padding: 0.75rem 1rem; border-top: 1px solid #1e293b; font-size: 0.875rem; }
+    tr:hover td { background: #0f172a; }
     .status-badge {
       display: inline-block;
-      padding: 0.25rem 0.75rem;
+      padding: 0.2rem 0.6rem;
       border-radius: 9999px;
-      font-size: 0.75rem;
+      font-size: 0.7rem;
       font-weight: 600;
     }
-    .status-ok {
-      background: #065f46;
-      color: #6ee7b7;
-    }
-    .refresh-info {
-      text-align: center;
-      color: #64748b;
-      font-size: 0.75rem;
-      margin-top: 2rem;
-    }
-    .loading {
-      text-align: center;
-      padding: 3rem;
-      color: #64748b;
-    }
+    .status-ok { background: #065f46; color: #6ee7b7; }
+    .refresh-info { text-align: center; color: #64748b; font-size: 0.75rem; margin-top: 1.5rem; }
+    .error-msg { color: #f87171; font-size: 0.8rem; margin-top: 0.5rem; }
+    .uptime { font-size: 0.75rem; color: #475569; margin-top: 0.25rem; }
+    .num-muted { color: #64748b; }
   </style>
 </head>
 <body>
   <div class="header">
     <h1>managed-nosql-store</h1>
-    <p>Operational Dashboard</p>
+    <p>Operational Dashboard &mdash; <span id="uptime-label"></span></p>
   </div>
 
-  <div class="grid" id="metrics-grid">
+  <!-- Summary metrics row -->
+  <div class="grid">
     <div class="card">
       <div class="card-title">Total Operations</div>
       <div class="metric-value" id="total-ops">—</div>
-      <div class="metric-label">All operations</div>
+      <div class="metric-label">Since startup</div>
     </div>
     <div class="card">
-      <div class="card-title">Ops/Sec (1m avg)</div>
+      <div class="card-title">Ops / sec</div>
       <div class="metric-value" id="ops-per-sec">—</div>
-      <div class="metric-label">Throughput</div>
+      <div class="metric-label">60-second rolling avg</div>
     </div>
     <div class="card">
-      <div class="card-title">Latency p95</div>
+      <div class="card-title">Latency p50 / p95 / p99</div>
       <div class="metric-value" id="latency-p95">—</div>
-      <div class="metric-label">Milliseconds</div>
+      <div class="metric-label">Across all operations (ms)</div>
+    </div>
+    <div class="card">
+      <div class="card-title">Errors</div>
+      <div class="metric-value" id="error-count">—</div>
+      <div class="metric-label">4xx / 5xx responses</div>
     </div>
     <div class="card">
       <div class="card-title">GSI Lag</div>
-      <div class="metric-value" id="gsi-lag">0 ms</div>
+      <div class="metric-value">0 ms</div>
       <div class="metric-label">Always synchronous</div>
     </div>
   </div>
 
+  <!-- Per-table stats -->
+  <div class="section-title">Tables</div>
   <div class="table-container">
     <table>
       <thead>
         <tr>
           <th>Table</th>
           <th>Items</th>
-          <th>Size</th>
+          <th>Est. Size</th>
+          <th>GSI Lag</th>
           <th>Status</th>
         </tr>
       </thead>
       <tbody id="tables-tbody">
+        <tr><td colspan="5" style="text-align:center;color:#64748b;padding:2rem">No tables yet</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <!-- Per-operation latency table -->
+  <div class="section-title">Operation Latency</div>
+  <div class="table-container">
+    <table>
+      <thead>
         <tr>
-          <td colspan="4" class="loading">Loading...</td>
+          <th>Operation</th>
+          <th>Count</th>
+          <th>p50 (ms)</th>
+          <th>p95 (ms)</th>
+          <th>p99 (ms)</th>
         </tr>
+      </thead>
+      <tbody id="latency-tbody">
+        <tr><td colspan="5" style="text-align:center;color:#64748b;padding:2rem">No data yet</td></tr>
       </tbody>
     </table>
   </div>
 
   <div class="refresh-info">
-    Auto-refresh every 5 seconds • Last updated: <span id="last-updated">—</span>
+    Auto-refresh every 3 seconds &bull; Last updated: <span id="last-updated">—</span>
+    <span id="error-msg" class="error-msg"></span>
   </div>
 
   <script>
-    const METRICS_URL = 'http://localhost:9090/metrics';
-    let previousTotalOps = 0;
-    let previousTimestamp = Date.now();
+    const METRICS_URL = '/dashboard/metrics';
 
     async function fetchMetrics() {
-      try {
-        const response = await fetch(METRICS_URL);
-        const text = await response.text();
-        return parsePrometheusMetrics(text);
-      } catch (error) {
-        console.error('Failed to fetch metrics:', error);
-        return null;
-      }
+      const res = await fetch(METRICS_URL);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return res.json();
     }
 
-    function parsePrometheusMetrics(text) {
-      const lines = text.split('\n');
-      const metrics = {};
-
-      for (const line of lines) {
-        if (line.startsWith('#') || !line.trim()) continue;
-
-        const match = line.match(/^([a-zA-Z_:][a-zA-Z0-9_:]*)\{([^}]*)\}\s+([0-9.e+-]+)/);
-        if (match) {
-          const [, name, labelsStr, value] = match;
-          const labels = {};
-
-          const labelMatches = labelsStr.matchAll(/([a-zA-Z_][a-zA-Z0-9_]*)="([^"]*)"/g);
-          for (const [, key, val] of labelMatches) {
-            labels[key] = val;
-          }
-
-          if (!metrics[name]) metrics[name] = [];
-          metrics[name].push({ labels, value: parseFloat(value) });
-        }
-      }
-
-      return metrics;
-    }
-
-    function updateDashboard(metrics) {
-      if (!metrics) return;
-
-      // Total operations
-      let totalOps = 0;
-      if (metrics['ddb_operations_total']) {
-        for (const metric of metrics['ddb_operations_total']) {
-          totalOps += metric.value;
-        }
-      }
-      document.getElementById('total-ops').textContent = totalOps.toLocaleString();
-
-      // Ops/sec (1-minute average)
-      const now = Date.now();
-      const elapsedSec = (now - previousTimestamp) / 1000;
-      if (elapsedSec > 0 && previousTotalOps > 0) {
-        const opsPerSec = (totalOps - previousTotalOps) / elapsedSec;
-        document.getElementById('ops-per-sec').textContent = opsPerSec.toFixed(2);
-      }
-      previousTotalOps = totalOps;
-      previousTimestamp = now;
-
-      // Latency p95 (approximation from histogram)
-      let avgLatency = 0;
-      if (metrics['ddb_operations_latency_ms_sum'] && metrics['ddb_operations_latency_ms_count']) {
-        let sumLatency = 0;
-        let countLatency = 0;
-        for (const metric of metrics['ddb_operations_latency_ms_sum']) {
-          sumLatency += metric.value;
-        }
-        for (const metric of metrics['ddb_operations_latency_ms_count']) {
-          countLatency += metric.value;
-        }
-        if (countLatency > 0) {
-          avgLatency = sumLatency / countLatency;
-        }
-      }
-      document.getElementById('latency-p95').textContent =
-        avgLatency > 0 ? `${avgLatency.toFixed(2)} ms` : '—';
-
-      // Tables
-      const tableMetrics = new Map();
-      if (metrics['ddb_table_item_count']) {
-        for (const metric of metrics['ddb_table_item_count']) {
-          const tableName = metric.labels.table;
-          if (!tableMetrics.has(tableName)) {
-            tableMetrics.set(tableName, { items: 0, bytes: 0 });
-          }
-          tableMetrics.get(tableName).items = metric.value;
-        }
-      }
-      if (metrics['ddb_table_size_bytes']) {
-        for (const metric of metrics['ddb_table_size_bytes']) {
-          const tableName = metric.labels.table;
-          if (!tableMetrics.has(tableName)) {
-            tableMetrics.set(tableName, { items: 0, bytes: 0 });
-          }
-          tableMetrics.get(tableName).bytes = metric.value;
-        }
-      }
-
-      const tbody = document.getElementById('tables-tbody');
-      tbody.innerHTML = '';
-      if (tableMetrics.size === 0) {
-        tbody.innerHTML = '<tr><td colspan="4" style="text-align: center; color: #64748b;">No tables</td></tr>';
-      } else {
-        for (const [tableName, data] of tableMetrics) {
-          const row = document.createElement('tr');
-          row.innerHTML = `
-            <td>${tableName}</td>
-            <td>${data.items.toLocaleString()}</td>
-            <td>${formatBytes(data.bytes)}</td>
-            <td><span class="status-badge status-ok">ACTIVE</span></td>
-          `;
-          tbody.appendChild(row);
-        }
-      }
-
-      // Last updated
-      document.getElementById('last-updated').textContent = new Date().toLocaleTimeString();
-    }
+    function fmt(n) { return n == null ? '—' : n.toLocaleString(); }
+    function fmtMs(n) { return n == null || n === 0 ? '0' : n.toFixed(2); }
 
     function formatBytes(bytes) {
-      if (bytes === 0) return '0 B';
+      if (!bytes) return '0 B';
       const k = 1024;
-      const sizes = ['B', 'KB', 'MB', 'GB'];
+      const units = ['B', 'KB', 'MB', 'GB'];
       const i = Math.floor(Math.log(bytes) / Math.log(k));
-      return Math.round(bytes / Math.pow(k, i) * 100) / 100 + ' ' + sizes[i];
+      return (bytes / Math.pow(k, i)).toFixed(1) + ' ' + units[i];
+    }
+
+    function formatUptime(s) {
+      if (s < 60) return `${Math.floor(s)}s uptime`;
+      if (s < 3600) return `${Math.floor(s / 60)}m uptime`;
+      return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m uptime`;
+    }
+
+    function updateDashboard(data) {
+      // Uptime
+      document.getElementById('uptime-label').textContent = formatUptime(data.uptimeSeconds);
+
+      // Total ops
+      const totalOps = Object.values(data.opsTotal).reduce((a, b) => a + b, 0);
+      document.getElementById('total-ops').textContent = fmt(totalOps);
+
+      // Ops/sec
+      document.getElementById('ops-per-sec').textContent = data.opsPerSec.toFixed(2);
+
+      // Aggregate latency across all ops
+      let totalP50 = 0, totalP95 = 0, totalP99 = 0, opCount = 0;
+      for (const [, lat] of Object.entries(data.latency)) {
+        if (lat.count > 0) {
+          totalP50 += lat.p50;
+          totalP95 += lat.p95;
+          totalP99 += lat.p99;
+          opCount++;
+        }
+      }
+      if (opCount > 0) {
+        document.getElementById('latency-p95').textContent =
+          `${fmtMs(totalP50/opCount)} / ${fmtMs(totalP95/opCount)} / ${fmtMs(totalP99/opCount)}`;
+      }
+
+      // Error count
+      document.getElementById('error-count').textContent = fmt(data.errors);
+
+      // Tables
+      const tbody = document.getElementById('tables-tbody');
+      const tableEntries = Object.entries(data.tables);
+      if (tableEntries.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="5" style="text-align:center;color:#64748b;padding:2rem">No tables yet</td></tr>';
+      } else {
+        tbody.innerHTML = tableEntries.map(([name, t]) => `
+          <tr>
+            <td>${name}</td>
+            <td>${fmt(t.itemCount)}</td>
+            <td>${formatBytes(t.estimatedBytes)}</td>
+            <td class="num-muted">0 ms</td>
+            <td><span class="status-badge status-ok">ACTIVE</span></td>
+          </tr>
+        `).join('');
+      }
+
+      // Per-op latency
+      const latTbody = document.getElementById('latency-tbody');
+      const latEntries = Object.entries(data.latency).filter(([, l]) => l.count > 0);
+      if (latEntries.length === 0) {
+        latTbody.innerHTML = '<tr><td colspan="5" style="text-align:center;color:#64748b;padding:2rem">No data yet</td></tr>';
+      } else {
+        latTbody.innerHTML = latEntries
+          .sort((a, b) => b[1].count - a[1].count)
+          .map(([op, l]) => `
+            <tr>
+              <td>${op}</td>
+              <td>${fmt(l.count)}</td>
+              <td>${fmtMs(l.p50)}</td>
+              <td>${fmtMs(l.p95)}</td>
+              <td>${fmtMs(l.p99)}</td>
+            </tr>
+          `).join('');
+      }
+
+      document.getElementById('last-updated').textContent = new Date().toLocaleTimeString();
+      document.getElementById('error-msg').textContent = '';
     }
 
     async function refresh() {
-      const metrics = await fetchMetrics();
-      updateDashboard(metrics);
+      try {
+        const data = await fetchMetrics();
+        updateDashboard(data);
+      } catch (e) {
+        document.getElementById('error-msg').textContent = ` — ${e.message}`;
+      }
     }
 
-    // Initial load
     refresh();
-
-    // Auto-refresh every 5 seconds
-    setInterval(refresh, 5000);
+    setInterval(refresh, 3000);
   </script>
 </body>
 </html>

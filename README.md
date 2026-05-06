@@ -232,6 +232,53 @@ await ddb.send(new UpdateItemCommand({
 
 See `examples/stream-consumer.ts` and `docs/streams-consumer-guide.md` for a complete example with checkpointing and crash recovery.
 
+## Operational Dashboard
+
+The server ships a built-in web dashboard at `GET /dashboard` (same port as the DDB endpoint, default 8000).
+
+```
+# Start the server
+npm run build && node dist/main.js
+
+# Open the dashboard
+open http://localhost:8000/dashboard
+```
+
+The dashboard auto-refreshes every 3 seconds and shows:
+
+| Panel | Description |
+|---|---|
+| **Total Operations** | Cumulative op count since startup |
+| **Ops / sec** | 60-second rolling RPS average |
+| **Latency p50 / p95 / p99** | Aggregated across all operation types |
+| **Errors** | Count of 4xx/5xx responses |
+| **GSI Lag** | Always 0 ms (synchronous GSI writes) |
+| **Tables** | Per-table item count + estimated size |
+| **Operation Latency** | Per-operation p50/p95/p99 breakdown |
+
+The metrics JSON is also available at `GET /dashboard/metrics` for scripting:
+
+```bash
+curl http://localhost:8000/dashboard/metrics | jq .
+```
+
+Example output:
+```json
+{
+  "uptimeSeconds": 42.3,
+  "opsTotal": { "PutItem": 150, "Query": 80, "GetItem": 200 },
+  "opsPerSec": 7.2,
+  "latency": {
+    "PutItem":  { "p50": 0.1, "p95": 0.4, "p99": 1.2, "count": 150 },
+    "Query":    { "p50": 0.3, "p95": 0.9, "p99": 2.1, "count": 80 }
+  },
+  "errors": 0,
+  "tables": {
+    "users": { "itemCount": 1024, "estimatedBytes": 204800, "gsiLagMs": 0 }
+  }
+}
+```
+
 ## Migration from dynamodb-local
 
 1. Swap `image: amazon/dynamodb-local` → `image: ghcr.io/connorhoehn/managed-nosql-store:latest` in docker-compose
