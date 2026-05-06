@@ -20,6 +20,10 @@ import { putItem } from '../operations/put-item';
 import { getItem } from '../operations/get-item';
 import { createTable } from '../operations/create-table';
 import { CreateTableInput } from '../operations/create-table';
+import {
+  AntiEntropySweeper,
+  type AntiEntropySweeperOptions,
+} from './antientropy';
 
 export interface ReplicaNode {
   id: string;
@@ -30,6 +34,17 @@ export interface ReplicaNode {
 
 export interface MultiNodeClusterOptions {
   nodes: string[]; // e.g. ['node-0', 'node-1', 'node-2']
+  /**
+   * Anti-entropy / Merkle-sync configuration. Default: enabled with the
+   * sweeper constructed but NOT auto-started — call `startAntiEntropy()`
+   * to begin the periodic sweep. This keeps existing tests deterministic
+   * (no background timers firing during assertions) while still exposing
+   * the repair path for callers that want it.
+   *
+   * Set `antiEntropy: false` to skip construction entirely (e.g. for
+   * cluster tests sensitive to the extra adapter allocations).
+   */
+  antiEntropy?: false | AntiEntropySweeperOptions;
 }
 
 export interface ClusterWriteResult {
@@ -41,6 +56,7 @@ export class MultiNodeCluster {
   private replicas: ReplicaNode[];
   private leaderIndex: number = 0;
   private electionTimestamps: number[] = [];
+  private readonly antiEntropy: AntiEntropySweeper | null;
 
   constructor(opts: MultiNodeClusterOptions) {
     this.replicas = opts.nodes.map(id => ({
@@ -49,6 +65,42 @@ export class MultiNodeCluster {
       alive: true,
     }));
     this.electLeader();
+
+    // Anti-entropy is constructed by default but not started — see
+    // MultiNodeClusterOptions.antiEntropy for rationale.
+    if (opts.antiEntropy === false) {
+      this.antiEntropy = null;
+    } else {
+      this.antiEntropy = new AntiEntropySweeper(
+        () => this.replicas,
+        () => this.leaderId,
+        opts.antiEntropy ?? {},
+      );
+    }
+  }
+
+  /** Returns the sweeper (or null if disabled). Mostly for tests/dashboard. */
+  get antiEntropySweeper(): AntiEntropySweeper | null {
+    return this.antiEntropy;
+  }
+
+  /** Begin the periodic anti-entropy sweep. No-op if disabled. */
+  startAntiEntropy(): void {
+    this.antiEntropy?.start();
+  }
+
+  /** Stop the periodic anti-entropy sweep, awaiting any in-flight sweep. */
+  async stopAntiEntropy(): Promise<void> {
+    if (this.antiEntropy) await this.antiEntropy.stop();
+  }
+
+  /**
+   * Force a single anti-entropy sweep across all (replica, table, peer)
+   * combinations. Returns when convergence (or per-pair failure) is
+   * observed. Used by tests and operators triggering manual repair.
+   */
+  async runAntiEntropySweep(): Promise<void> {
+    if (this.antiEntropy) await this.antiEntropy.sweep();
   }
 
   get leaderNode(): ReplicaNode {
