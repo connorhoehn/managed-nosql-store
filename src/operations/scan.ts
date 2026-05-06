@@ -68,17 +68,25 @@ export function scan(store: ItemStore, input: ScanInput): ScanOutput {
     });
   }
 
+  // DynamoDB semantics: Limit applies to scanned items BEFORE FilterExpression
+  // is applied. LastEvaluatedKey is set whenever the read budget capped the
+  // candidate set, even if the post-filter Count is less than Limit.
+  const totalCandidates = candidates.length;
+  let limited = false;
+  if (limit !== undefined && totalCandidates > limit) {
+    candidates = candidates.slice(0, limit);
+    limited = true;
+  }
   const scannedCount = candidates.length;
+
+  let lastEvaluatedKey: Key | undefined;
+  if (limited) {
+    const last = candidates[candidates.length - 1];
+    if (last) lastEvaluatedKey = store.extractKey(tableName, last);
+  }
 
   if (filterExpression) {
     candidates = candidates.filter(item => evaluateCondition(filterExpression, item, ctx));
-  }
-
-  let lastEvaluatedKey: Key | undefined;
-  if (limit !== undefined && candidates.length > limit) {
-    candidates = candidates.slice(0, limit);
-    const last = candidates[candidates.length - 1];
-    if (last) lastEvaluatedKey = store.extractKey(tableName, last);
   }
 
   if (input.projectionExpression) {
