@@ -2,15 +2,19 @@
 /**
  * Example: Operational Dashboard + Metrics
  *
- * Starts both the metrics server (port 9090) and dashboard server (port 8080).
- * Simulates a workload to populate live data.
+ * Starts the DDB-compatible HttpServer (which already serves both the
+ * operational dashboard at `/dashboard` and a JSON metrics snapshot at
+ * `/dashboard/metrics`) plus the Prometheus MetricsServer on port 9090.
+ * Simulates a workload directly against the underlying ItemStore so the
+ * dashboard has live data to display.
  *
  * Usage:
  *   tsx examples/dashboard-demo.ts
  *
  * Then visit:
- *   - Dashboard: http://localhost:8080
- *   - Metrics: http://localhost:9090/metrics
+ *   - Dashboard: http://localhost:8080/dashboard
+ *   - Dashboard JSON metrics: http://localhost:8080/dashboard/metrics
+ *   - Prometheus metrics: http://localhost:9090/metrics
  */
 import { ItemStore } from '../src/store/ItemStore';
 import { createTable } from '../src/operations/create-table';
@@ -20,7 +24,7 @@ import { query } from '../src/operations/query';
 import { scan } from '../src/operations/scan';
 import { StoreMetrics } from '../src/metrics/StoreMetrics';
 import { MetricsServer } from '../src/metrics/MetricsServer';
-import { DashboardServer } from '../src/dashboard/DashboardServer';
+import { HttpServer } from '../src/server/HttpServer';
 
 async function main() {
   console.log('=== Operational Dashboard Demo ===\n');
@@ -29,10 +33,13 @@ async function main() {
   const store = new ItemStore();
   const metrics = new StoreMetrics();
   const metricsServer = new MetricsServer(metrics, 9090);
-  const dashboardServer = new DashboardServer(8080);
+
+  // HttpServer serves both the DDB API and the operational dashboard
+  // (`/dashboard` + `/dashboard/metrics`). No separate dashboard server needed.
+  const httpServer = new HttpServer(store, { port: 8080, host: '127.0.0.1' });
 
   await metricsServer.start();
-  await dashboardServer.start();
+  await httpServer.start();
 
   // Create tables
   createTable(store, {
@@ -77,11 +84,11 @@ async function main() {
   metrics.setTableSizeBytes('orders', 0);
   metrics.setGSILag(0);
 
-  console.log('✓ Initial data loaded\n');
+  console.log('Initial data loaded\n');
 
   console.log('[Demo] Dashboard available at:');
-  console.log('  http://localhost:8080\n');
-  console.log('[Demo] Metrics available at:');
+  console.log('  http://localhost:8080/dashboard\n');
+  console.log('[Demo] Prometheus metrics available at:');
   console.log('  http://localhost:9090/metrics\n');
 
   console.log('[Demo] Running continuous workload...\n');
