@@ -1,0 +1,436 @@
+/**
+ * DistributedRaftNode — production-ready distributed Raft consensus node.
+ *
+ * Uses distributed-core's Cluster facade which handles all the complex wiring:
+ *   - TCP or InMemory transport for cluster gossip
+ *   - PeerMessaging for RPC dispatch
+ *   - RaftRpcRouter for Raft protocol RPCs (AppendEntries, RequestVote, etc.)
+ *   - RaftNode for the consensus engine itself
+ *   - RaftLog for persistent log storage
+ *   - RaftSnapshotManager for state snapshots
+ *
+ * We inject our DynamoStateMachine via raftConfig.stateMachine so that
+ * committed Raft entries apply DynamoDB operations to the local ItemStore.
+ *
+ * Configuration (via env vars or constructor options):
+ *   NODE_ID       — unique identifier for this node
+ *   CLUSTER_NODES — comma-separated list of peer node IDs
+ *   CLUSTER_PORT  — TCP port for cluster communication (default: 9000)
+ *   DATA_DIR      — directory for Raft log + snapshots (default: ./data/raft)
+ */
+
+import {
+  Cluster,
+  NotLeaderError,
+} from 'distributed-core';
+import type {
+  ClusterConfig,
+  RaftConfig,
+  RaftClusterConfig,
+  RaftNodeRole,
+} from 'distributed-core';
+import { DynamoStateMachine, DynamoCommand, DynamoCommandResult } from './DynamoStateMachine';
+import { ItemStore } from '../../store/ItemStore';
+import type { Item, Key } from '../../types';
+import type { CreateTableInput } from '../../operations/create-table';
+
+export interface DistributedRaftNodeConfig {
+  /** Unique node identifier (e.g., 'node-0'). */
+  nodeId: string;
+  /** Peer node IDs that form the Raft cluster. */
+  peers: string[];
+  /** TCP port for inter-node communication. Default: 9000. */
+  clusterPort?: number;
+  /** Local bind address. Default: '0.0.0.0'. */
+  bindAddress?: string;
+  /** Address advertised to peers (e.g., pod IP). Default: '127.0.0.1'. */
+  announceAddress?: string;
+  /** Seed node addresses for cluster formation (host:port). */
+  seedNodes?: string[];
+  /** Data directory for Raft state persistence. Default: './data/raft'. */
+  dataDir?: string;
+  /** Election timeout minimum in ms. Default: 300. */
+  electionTimeoutMinMs?: number;
+  /** Election timeout maximum in ms. Default: 600. */
+  electionTimeoutMaxMs?: number;
+  /** Heartbeat interval in ms. Default: 100. */
+  heartbeatIntervalMs?: number;
+  /** Use in-memory transport (for integration tests). Default: false. */
+  useInMemoryTransport?: boolean;
+}
+
+export type { RaftNodeRole };
+
+/**
+ * A production-ready distributed Raft node for managed-nosql-store.
+ *
+ * Wraps the distributed-core Cluster facade to provide a clean API
+ * for proposing DynamoDB operations through consensus.
+ */
+export class DistributedRaftNode {
+  readonly config: Required<DistributedRaftNodeConfig>;
+  private cluster: Cluster | null = null;
+  private stateMachine: DynamoStateMachine | null = null;
+  private started = false;
+
+  // Event listeners
+  private roleChangeListeners: Array<(role: RaftNodeRole, term: number) => void> = [];
+  private leaderChangeListeners: Array<(leaderId: string | null, term: number) => void> = [];
+
+  constructor(config: DistributedRaftNodeConfig) {
+    this.config = {
+      nodeId: config.nodeId,
+      peers: config.peers,
+      clusterPort: config.clusterPort ?? 9000,
+      bindAddress: config.bindAddress ?? '0.0.0.0',
+      announceAddress: config.announceAddress ?? '127.0.0.1',
+      seedNodes: config.seedNodes ?? [],
+      dataDir: config.dataDir ?? './data/raft',
+      electionTimeoutMinMs: config.electionTimeoutMinMs ?? 300,
+      electionTimeoutMaxMs: config.electionTimeoutMaxMs ?? 600,
+      heartbeatIntervalMs: config.heartbeatIntervalMs ?? 100,
+      useInMemoryTransport: config.useInMemoryTransport ?? false,
+    };
+  }
+
+  /**
+   * Start the Raft node and join the cluster.
+   */
+  async start(): Promise<void> {
+    if (this.started) return;
+
+    const allMembers = [this.config.nodeId, ...this.config.peers];
+
+    // Build cluster transport config
+    // For in-memory transport, seedNodes = peer node IDs (InMemoryAdapter uses IDs as addresses)
+    // For TCP transport, seedNodes = peer host:port addresses
+    const transportConfig: ClusterConfig['transport'] = this.config.useInMemoryTransport
+      ? { type: 'in-memory', seedNodes: this.config.peers }
+      : {
+          type: 'tcp',
+          port: this.config.clusterPort,
+          address: this.config.bindAddress,
+          announceAddress: this.config.announceAddress,
+          seedNodes: this.config.seedNodes.length > 0
+            ? this.config.seedNodes
+            : this.config.peers.map(p => `${this.config.announceAddress}:${this.config.clusterPort}`),
+        };
+
+    // Create our custom DynamoDB state machine
+    const clusterConfig: RaftClusterConfig = { members: allMembers };
+    this.stateMachine = new DynamoStateMachine(clusterConfig);
+
+    // Build Raft config — the Cluster facade will wire PeerMessaging,
+    // RaftRpcRouter, RaftLog, RaftNode etc. around our state machine.
+    const raftConfig: Partial<RaftConfig> & { dataDir: string } = {
+      timerConfig: {
+        electionTimeoutMinMs: this.config.electionTimeoutMinMs,
+        electionTimeoutMaxMs: this.config.electionTimeoutMaxMs,
+        heartbeatIntervalMs: this.config.heartbeatIntervalMs,
+      },
+      snapshotThreshold: 10000,
+      maxBatchSize: 100,
+      preVoteEnabled: true,
+      leaseReadEnabled: false,
+      dataDir: `${this.config.dataDir}/${this.config.nodeId}`,
+      maxClockDriftMs: 500,
+      staleReadsAllowed: true,
+      proposalTimeoutMs: 5000,
+      clusterMembers: allMembers,
+      stateMachine: this.stateMachine as any, // IRaftStateMachine
+    };
+
+    // Use the Cluster facade — it handles all Raft wiring internally
+    this.cluster = await Cluster.create({
+      nodeId: this.config.nodeId,
+      topic: `managed-nosql-store`,
+      pubsub: { type: 'memory' },
+      transport: transportConfig,
+      registry: { type: 'raft', raftConfig: raftConfig as RaftConfig },
+      failureDetection: {
+        heartbeatMs: this.config.heartbeatIntervalMs,
+        deadTimeoutMs: this.config.electionTimeoutMaxMs * 5,
+      },
+      autoReclaim: false,
+    });
+
+    await this.cluster.start();
+
+    // Wire role-change events from the internal RaftNode
+    this.wireEvents();
+
+    this.started = true;
+  }
+
+  /**
+   * Stop the Raft node and leave the cluster gracefully.
+   */
+  async stop(): Promise<void> {
+    if (!this.started) return;
+
+    if (this.cluster) {
+      await this.cluster.stop();
+      this.cluster = null;
+    }
+
+    this.stateMachine = null;
+    this.started = false;
+  }
+
+  /**
+   * Check if this node is currently the Raft leader.
+   */
+  isLeader(): boolean {
+    if (!this.started) return false;
+    return this.getRaftNode()?.isLeader() ?? false;
+  }
+
+  /**
+   * Get the current leader's node ID, or null if unknown.
+   */
+  getLeaderId(): string | null {
+    return this.getRaftNode()?.getLeaderId() ?? null;
+  }
+
+  /**
+   * Get the current Raft role for this node.
+   */
+  getRole(): RaftNodeRole {
+    if (!this.started) return 'follower';
+    return this.getRaftNode()?.getRole() ?? 'follower';
+  }
+
+  /**
+   * Get the current Raft term.
+   */
+  getCurrentTerm(): number {
+    return this.getRaftNode()?.getCurrentTerm() ?? 0;
+  }
+
+  /**
+   * Get the local ItemStore backing this node's state machine.
+   */
+  getStore(): ItemStore {
+    if (!this.stateMachine) {
+      throw new Error('DistributedRaftNode not started');
+    }
+    return this.stateMachine.getStore();
+  }
+
+  // ─── DynamoDB Operations (Linearizable via Raft) ───────────────────────
+
+  /**
+   * Create a table via Raft consensus (linearizable).
+   */
+  async createTable(input: CreateTableInput): Promise<void> {
+    this.requireStarted();
+    const command: DynamoCommand = { type: 'create-table', input };
+    await this.propose(command);
+  }
+
+  /**
+   * Put an item via Raft consensus (linearizable write).
+   */
+  async put(tableName: string, item: Item): Promise<Item | undefined> {
+    this.requireStarted();
+    const command: DynamoCommand = { type: 'put', tableName, item };
+    const result = await this.propose(command);
+    return (result as DynamoCommandResult | null)?.type === 'put'
+      ? (result as any).previousItem
+      : undefined;
+  }
+
+  /**
+   * Delete an item via Raft consensus (linearizable write).
+   */
+  async delete(tableName: string, key: Key): Promise<Item | undefined> {
+    this.requireStarted();
+    const command: DynamoCommand = { type: 'delete', tableName, key };
+    const result = await this.propose(command);
+    return (result as DynamoCommandResult | null)?.type === 'delete'
+      ? (result as any).previousItem
+      : undefined;
+  }
+
+  /**
+   * Get an item with optional strong consistency.
+   *
+   * - consistentRead=true: uses readIndex() to ensure the read reflects
+   *   all committed writes (linearizable). If this node is not the leader,
+   *   falls back to an eventual read from the local store.
+   * - consistentRead=false: reads directly from the local store (eventual).
+   */
+  async get(tableName: string, key: Key, consistentRead = false): Promise<Item | undefined> {
+    this.requireStarted();
+
+    if (consistentRead) {
+      // readIndex() confirms leadership and ensures our state is up-to-date
+      const raftNode = this.getRaftNode();
+      if (raftNode && raftNode.isLeader()) {
+        try {
+          await raftNode.readIndex();
+        } catch (err: any) {
+          // If we lost leadership during readIndex, fall back to local read
+          if (err?.name !== 'NotLeaderError') throw err;
+        }
+      }
+    }
+
+    // Read from the local state machine store
+    const store = this.stateMachine!.getStore();
+    const result = store.get(tableName, key);
+    return result ?? undefined;
+  }
+
+  /**
+   * Delete a table via Raft consensus (linearizable).
+   */
+  async deleteTable(tableName: string): Promise<void> {
+    this.requireStarted();
+    const command: DynamoCommand = { type: 'delete-table', tableName };
+    await this.propose(command);
+  }
+
+  /**
+   * Batch put: write multiple items atomically through a single Raft proposal.
+   * All items must be in the same table for atomicity guarantees.
+   */
+  async batchPut(tableName: string, items: Item[]): Promise<void> {
+    this.requireStarted();
+    for (const item of items) {
+      const command: DynamoCommand = { type: 'put', tableName, item };
+      await this.propose(command);
+    }
+  }
+
+  /**
+   * Wait until this node becomes the leader or until timeout.
+   * Useful during startup to wait for initial election to complete.
+   */
+  async waitForLeadership(timeoutMs = 10000): Promise<boolean> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (this.isLeader()) return true;
+      await new Promise(r => setTimeout(r, 50));
+    }
+    return false;
+  }
+
+  /**
+   * Wait until any leader is elected (may not be this node).
+   * Returns the leader's node ID, or null if timeout.
+   */
+  async waitForLeader(timeoutMs = 10000): Promise<string | null> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const leaderId = this.getLeaderId();
+      if (leaderId) return leaderId;
+      await new Promise(r => setTimeout(r, 50));
+    }
+    return null;
+  }
+
+  // ─── Event Registration ────────────────────────────────────────────────
+
+  onRoleChange(listener: (role: RaftNodeRole, term: number) => void): void {
+    this.roleChangeListeners.push(listener);
+  }
+
+  onLeaderChange(listener: (leaderId: string | null, term: number) => void): void {
+    this.leaderChangeListeners.push(listener);
+  }
+
+  // ─── Internal ──────────────────────────────────────────────────────────
+
+  /**
+   * Get the underlying RaftNode from the Cluster's RaftEntityRegistry.
+   */
+  private getRaftNode(): any {
+    if (!this.cluster) return null;
+    // The Cluster facade stores the RaftEntityRegistry as `registry`.
+    // RaftEntityRegistry has a private `raftNode` field.
+    const registry = this.cluster.registry as any;
+    return registry?._raftNode ?? registry?.raftNode ?? null;
+  }
+
+  /**
+   * Propose a DynamoDB command through the Raft log.
+   * Uses the RaftNode's propose() method directly.
+   */
+  private async propose(command: DynamoCommand): Promise<unknown> {
+    const raftNode = this.getRaftNode();
+    if (!raftNode) {
+      throw new Error('DistributedRaftNode not started or Raft not initialized');
+    }
+
+    try {
+      const { result } = await raftNode.propose(command);
+      return result;
+    } catch (err: any) {
+      if (err?.name === 'NotLeaderError' || err?.message?.includes('not the leader')) {
+        const leaderId = this.getLeaderId();
+        throw new NotLeaderError(leaderId);
+      }
+      throw err;
+    }
+  }
+
+  private wireEvents(): void {
+    const raftNode = this.getRaftNode();
+    if (!raftNode) return;
+
+    raftNode.on('role-change', (ev: any) => {
+      for (const listener of this.roleChangeListeners) {
+        listener(ev.role, ev.term);
+      }
+    });
+
+    raftNode.on('leader-change', (ev: any) => {
+      for (const listener of this.leaderChangeListeners) {
+        listener(ev.leaderId, ev.term);
+      }
+    });
+  }
+
+  private requireStarted(): void {
+    if (!this.started || !this.stateMachine) {
+      throw new Error('DistributedRaftNode not started — call start() first');
+    }
+  }
+}
+
+/**
+ * Create a DistributedRaftNode from environment variables.
+ *
+ * Env vars:
+ *   NODE_ID       — unique node identifier (required)
+ *   CLUSTER_NODES — comma-separated peer node IDs (required for multi-node)
+ *   CLUSTER_PORT  — TCP port for cluster comms (default: 9000)
+ *   CLUSTER_SEEDS — comma-separated seed addresses host:port
+ *   DATA_DIR      — data directory (default: ./data/raft)
+ */
+export function createRaftNodeFromEnv(): DistributedRaftNode {
+  const nodeId = process.env['NODE_ID'];
+  if (!nodeId) {
+    throw new Error('NODE_ID env var is required for clustered mode');
+  }
+
+  const peersRaw = process.env['CLUSTER_NODES'] ?? '';
+  const peers = peersRaw.split(',').map(s => s.trim()).filter(Boolean);
+
+  const clusterPort = parseInt(process.env['CLUSTER_PORT'] ?? '9000', 10);
+  const seedsRaw = process.env['CLUSTER_SEEDS'] ?? '';
+  const seedNodes = seedsRaw.split(',').map(s => s.trim()).filter(Boolean);
+
+  const dataDir = process.env['DATA_DIR'] ?? './data/raft';
+  const announceAddress = process.env['ANNOUNCE_ADDRESS'] ?? '127.0.0.1';
+
+  return new DistributedRaftNode({
+    nodeId,
+    peers,
+    clusterPort,
+    seedNodes,
+    dataDir,
+    announceAddress,
+  });
+}

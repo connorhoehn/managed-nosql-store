@@ -41,17 +41,33 @@ export function query(store: ItemStore, input: QueryInput): QueryOutput {
   const schema = store.getSchema(tableName);
   const { hashKeyName, hashKeyValue, sortKeyFilter } = parseKeyCondition(keyConditionExpression, ctx);
 
-  let candidates = store.queryByHashKey(tableName, hashKeyName, hashKeyValue);
+  let candidates: Item[];
 
-  // Determine sort key based on index type (LSI or base table)
+  // Determine sort key based on index type (LSI, GSI, or base table)
   let sortKeyName = schema.sortKey?.name ?? '';
   let isLSI = false;
+  let isGSI = false;
+
   if (input.indexName) {
     const lsi = schema.lsis?.find(l => l.indexName === input.indexName);
     if (lsi) {
       sortKeyName = lsi.sortKey.name;
       isLSI = true;
+    } else {
+      const gsi = schema.gsis?.find(g => g.indexName === input.indexName);
+      if (gsi) {
+        sortKeyName = gsi.sortKey?.name ?? '';
+        isGSI = true;
+      }
     }
+  }
+
+  if (isGSI) {
+    // Use O(log n) GSI KVStore range scan
+    candidates = store.queryGSI(tableName, input.indexName!, hashKeyValue);
+  } else {
+    // Base table or LSI: use hash key scan on base table
+    candidates = store.queryByHashKey(tableName, hashKeyName, hashKeyValue);
   }
 
   if (sortKeyName) {
@@ -86,6 +102,8 @@ export function query(store: ItemStore, input: QueryInput): QueryOutput {
   }
 
   // Apply index projection if querying an index
+  // Note: For GSI queries, projection is already applied in the GSI store,
+  // but we still apply it here for consistency with the DynamoDB API contract
   if (input.indexName) {
     if (isLSI) {
       const lsi = schema.lsis?.find(l => l.indexName === input.indexName);
@@ -98,17 +116,10 @@ export function query(store: ItemStore, input: QueryInput): QueryOutput {
           applyIndexProjection(item, projectionParam, schema, schema.hashKey.name, lsi.sortKey.name)
         );
       }
-    } else {
-      const gsi = schema.gsis?.find(g => g.indexName === input.indexName);
-      if (gsi) {
-        const projectionParam =
-          gsi.projection.type === 'INCLUDE'
-            ? { INCLUDE: gsi.projection.nonKeyAttributes ?? [] }
-            : gsi.projection.type;
-        candidates = candidates.map(item =>
-          applyIndexProjection(item, projectionParam, schema, gsi.hashKey.name, gsi.sortKey?.name)
-        );
-      }
+    } else if (isGSI) {
+      // GSI projection is already applied in the GSI store via projectForGSI,
+      // so we don't need to re-apply it here. The items from queryGSI already
+      // have the correct projection.
     }
   }
 

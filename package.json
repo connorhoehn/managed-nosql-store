@@ -9,6 +9,7 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "typecheck": "tsc --noEmit",
+    "typecheck:shadow": "tsc --project test/shadow/tsconfig.json",
     "shadow:websocket-gateway": "tsx test/shadow/run-websocket-gateway.ts",
     "shadow:videonowandlater": "tsx test/shadow/run-videonowandlater.ts",
     "shadow:vnl-ads": "tsx test/shadow/run-vnl-ads.ts"

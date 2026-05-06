@@ -1,17 +1,75 @@
 #!/usr/bin/env node
+/**
+ * Entry point for managed-nosql-store.
+ *
+ * Modes:
+ *   - Standalone (default): single-node, in-memory ItemStore.
+ *   - Clustered: set NODE_ID + CLUSTER_NODES env vars to enable Raft consensus.
+ *
+ * Env vars for clustered mode:
+ *   NODE_ID         — unique node identifier (enables clustered mode)
+ *   CLUSTER_NODES   — comma-separated peer node IDs
+ *   CLUSTER_PORT    — TCP port for Raft/gossip (default: 9000)
+ *   CLUSTER_SEEDS   — comma-separated seed addresses (host:port)
+ *   ANNOUNCE_ADDRESS — address advertised to peers (default: 127.0.0.1)
+ *   DATA_DIR        — Raft log/snapshot directory (default: ./data/raft)
+ *   PORT            — HTTP API port (default: 8000)
+ *   HOST            — HTTP bind address (default: 0.0.0.0)
+ */
+
 import { HttpServer } from './server/HttpServer';
 
 const port = parseInt(process.env['PORT'] ?? '8000', 10);
 const host = process.env['HOST'] ?? '0.0.0.0';
+const nodeId = process.env['NODE_ID'];
 
-const server = new HttpServer(undefined, { port, host });
+async function main() {
+  if (nodeId) {
+    // ─── Clustered mode: Raft consensus ───────────────────────────────────
+    const { RaftClusterServer } = await import('./cluster/raft/RaftClusterServer');
 
-server.start().then(() => {
-  process.stdout.write(`managed-nosql-store listening on ${host}:${port}\n`);
-}).catch(err => {
+    const peersRaw = process.env['CLUSTER_NODES'] ?? '';
+    const peers = peersRaw.split(',').map(s => s.trim()).filter(Boolean);
+    const clusterPort = parseInt(process.env['CLUSTER_PORT'] ?? '9000', 10);
+    const seedsRaw = process.env['CLUSTER_SEEDS'] ?? '';
+    const seedNodes = seedsRaw.split(',').map(s => s.trim()).filter(Boolean);
+    const dataDir = process.env['DATA_DIR'] ?? './data/raft';
+    const announceAddress = process.env['ANNOUNCE_ADDRESS'] ?? '127.0.0.1';
+
+    const server = new RaftClusterServer({
+      httpPort: port,
+      httpHost: host,
+      raft: {
+        nodeId,
+        peers,
+        clusterPort,
+        seedNodes,
+        dataDir,
+        announceAddress,
+      },
+    });
+
+    await server.start();
+    process.stdout.write(
+      `managed-nosql-store (clustered) listening on ${host}:${port} ` +
+      `[node=${nodeId}, peers=${peers.join(',')}]\n`
+    );
+
+    process.on('SIGTERM', () => server.stop().then(() => process.exit(0)));
+    process.on('SIGINT', () => server.stop().then(() => process.exit(0)));
+  } else {
+    // ─── Standalone mode: single-node, no replication ─────────────────────
+    const server = new HttpServer(undefined, { port, host });
+
+    await server.start();
+    process.stdout.write(`managed-nosql-store listening on ${host}:${port}\n`);
+
+    process.on('SIGTERM', () => server.stop().then(() => process.exit(0)));
+    process.on('SIGINT', () => server.stop().then(() => process.exit(0)));
+  }
+}
+
+main().catch(err => {
   process.stderr.write(`Failed to start: ${err}\n`);
   process.exit(1);
 });
-
-process.on('SIGTERM', () => server.stop().then(() => process.exit(0)));
-process.on('SIGINT', () => server.stop().then(() => process.exit(0)));

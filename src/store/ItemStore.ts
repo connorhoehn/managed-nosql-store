@@ -1,4 +1,4 @@
-import { AttributeValue, Item, Key, TableSchema } from '../types';
+import { AttributeValue, Item, Key, TableSchema, GSISchema } from '../types';
 import { ResourceNotFoundException, ResourceInUseException, ValidationException } from '../errors';
 import { StreamManager } from '../streams/StreamManager';
 import { ChangeFeedEntry } from '../streams/projections';
@@ -21,9 +21,86 @@ function extractKey(schema: TableSchema, item: Item): Key {
   return key;
 }
 
+/**
+ * Sorted map for GSI entries. Uses a sorted array for O(log n) range scans.
+ * Keys are string-serialized as JSON.stringify([gsiHashKey, gsiSortKey?, basePK]).
+ */
+class SortedMap {
+  private entries: Array<{ key: string; value: Item }> = [];
+
+  put(key: string, value: Item): void {
+    const idx = this.findIndex(key);
+    if (idx >= 0 && this.entries[idx].key === key) {
+      this.entries[idx].value = value;
+    } else {
+      // Insert at correct sorted position
+      const insertIdx = idx >= 0 ? idx : this.findInsertIndex(key);
+      this.entries.splice(insertIdx, 0, { key, value });
+    }
+  }
+
+  delete(key: string): void {
+    const idx = this.findIndex(key);
+    if (idx >= 0 && this.entries[idx].key === key) {
+      this.entries.splice(idx, 1);
+    }
+  }
+
+  /**
+   * Range scan: returns all entries where lo <= key < hi (lexicographic).
+   * This is O(log n + k) where k is the number of results.
+   */
+  range(lo: string, hi: string): Array<{ key: string; value: Item }> {
+    const startIdx = this.lowerBound(lo);
+    const results: Array<{ key: string; value: Item }> = [];
+    for (let i = startIdx; i < this.entries.length; i++) {
+      if (this.entries[i].key >= hi) break;
+      results.push(this.entries[i]);
+    }
+    return results;
+  }
+
+  get size(): number {
+    return this.entries.length;
+  }
+
+  private findIndex(key: string): number {
+    let lo = 0, hi = this.entries.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      const cmp = this.entries[mid].key.localeCompare(key);
+      if (cmp === 0) return mid;
+      if (cmp < 0) lo = mid + 1;
+      else hi = mid - 1;
+    }
+    return -1;
+  }
+
+  private findInsertIndex(key: string): number {
+    let lo = 0, hi = this.entries.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (this.entries[mid].key.localeCompare(key) < 0) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  }
+
+  private lowerBound(key: string): number {
+    let lo = 0, hi = this.entries.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (this.entries[mid].key.localeCompare(key) < 0) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  }
+}
+
 interface TableData {
   schema: TableSchema;
   items: Map<string, Item>;
+  gsiStores: Map<string, SortedMap>;
 }
 
 export class ItemStore {
@@ -38,7 +115,12 @@ export class ItemStore {
     if (this.tables.has(schema.tableName)) {
       throw new ResourceInUseException(schema.tableName);
     }
-    this.tables.set(schema.tableName, { schema, items: new Map() });
+    // Create a SortedMap per GSI for O(log n) range scans
+    const gsiStores = new Map<string, SortedMap>();
+    for (const gsi of schema.gsis ?? []) {
+      gsiStores.set(gsi.indexName, new SortedMap());
+    }
+    this.tables.set(schema.tableName, { schema, items: new Map(), gsiStores });
     if (schema.streamEnabled) {
       this.streams.enableStream(schema.tableName, schema);
     }
@@ -66,6 +148,29 @@ export class ItemStore {
     const k = keyString(td.schema, item as Key);
     const old = td.items.get(k);
     td.items.set(k, { ...item });
+
+    // Maintain GSI stores
+    for (const gsi of td.schema.gsis ?? []) {
+      const gsiStore = td.gsiStores.get(gsi.indexName)!;
+
+      // Remove old GSI entry if the item existed before
+      if (old) {
+        const oldGsiKey = buildGSIKey(gsi, old, k);
+        if (oldGsiKey !== null) {
+          const newGsiKey = buildGSIKey(gsi, item, k);
+          if (oldGsiKey !== newGsiKey) {
+            gsiStore.delete(oldGsiKey);
+          }
+        }
+      }
+
+      // Insert new GSI entry
+      const newGsiKey = buildGSIKey(gsi, item, k);
+      if (newGsiKey !== null) {
+        gsiStore.put(newGsiKey, projectForGSI(td.schema, gsi, item));
+      }
+    }
+
     if (td.schema.streamEnabled) {
       this.streams.addRecord(tableName, td.schema, old ? 'MODIFY' : 'INSERT', { ...item }, old ? { ...old } : undefined);
     }
@@ -82,6 +187,18 @@ export class ItemStore {
     const k = keyString(td.schema, key);
     const old = td.items.get(k);
     td.items.delete(k);
+
+    // Remove from all GSI stores
+    if (old) {
+      for (const gsi of td.schema.gsis ?? []) {
+        const gsiKey = buildGSIKey(gsi, old, k);
+        if (gsiKey !== null) {
+          const gsiStore = td.gsiStores.get(gsi.indexName)!;
+          gsiStore.delete(gsiKey);
+        }
+      }
+    }
+
     if (td.schema.streamEnabled && old) {
       this.streams.addRecord(tableName, td.schema, 'REMOVE', undefined, { ...old });
     }
@@ -101,6 +218,32 @@ export class ItemStore {
       if (attrEquals(item[hashKeyName], hashKeyValue)) results.push({ ...item });
     }
     return results;
+  }
+
+  /**
+   * Query a GSI using O(log n) range scan on the GSI's SortedMap.
+   * Returns items matching the GSI hash key, with projection applied.
+   */
+  queryGSI(tableName: string, indexName: string, gsiHashKeyValue: AttributeValue): Item[] {
+    const td = this.getTable(tableName);
+    const gsi = td.schema.gsis?.find(g => g.indexName === indexName);
+    if (!gsi) {
+      throw new ValidationException(`GSI not found: ${indexName}`);
+    }
+    const gsiStore = td.gsiStores.get(indexName);
+    if (!gsiStore) {
+      throw new ValidationException(`GSI store not found: ${indexName}`);
+    }
+
+    // Build range bounds: keys start with [gsiHashKeyValue, ...]
+    // We want all keys that start with [gsiHashKeyValue,
+    const prefix = JSON.stringify([gsiHashKeyValue]);
+    const prefixWithoutClose = prefix.slice(0, -1); // Remove trailing ']'
+    const lo = prefixWithoutClose + ','; // Start: [hashValue, ...  (after the hash key)
+    const hi = prefixWithoutClose + '}'; // End: before next possible hash key (} > all JSON chars for values)
+
+    const entries = gsiStore.range(lo, hi);
+    return entries.map(e => ({ ...e.value }));
   }
 
   extractKey(tableName: string, item: Item): Key {
@@ -152,4 +295,68 @@ export class ItemStore {
 function attrEquals(a: AttributeValue | undefined, b: AttributeValue): boolean {
   if (!a) return false;
   return JSON.stringify(a) === JSON.stringify(b);
+}
+
+/**
+ * Build a GSI key from an item. Format: JSON.stringify([gsiHashKey, gsiSortKey?, basePK])
+ * basePK suffix ensures uniqueness (GSI keys aren't unique in DynamoDB).
+ * Returns null if the item doesn't have the GSI hash key attribute (sparse index).
+ */
+function buildGSIKey(gsi: GSISchema, item: Item, basePK: string): string | null {
+  const gsiHashKeyValue = item[gsi.hashKey.name];
+  if (!gsiHashKeyValue) return null; // Sparse GSI: item without hash key is not indexed
+
+  const parts: AttributeValue[] = [gsiHashKeyValue];
+
+  if (gsi.sortKey) {
+    const gsiSortKeyValue = item[gsi.sortKey.name];
+    if (gsiSortKeyValue) {
+      parts.push(gsiSortKeyValue);
+    } else {
+      // Sort key is defined but item doesn't have it - use a placeholder to ensure ordering
+      parts.push({ S: '' });
+    }
+  }
+
+  // Append basePK for uniqueness
+  parts.push({ S: basePK });
+
+  return JSON.stringify(parts);
+}
+
+/**
+ * Project item according to GSI projection type.
+ * - ALL: return entire item
+ * - KEYS_ONLY: return only base table PK + GSI keys
+ * - INCLUDE: return keys + specified nonKeyAttributes
+ */
+function projectForGSI(schema: TableSchema, gsi: GSISchema, item: Item): Item {
+  if (gsi.projection.type === 'ALL') {
+    return { ...item };
+  }
+
+  const projected: Item = {};
+
+  // Always include base table keys
+  if (item[schema.hashKey.name]) projected[schema.hashKey.name] = item[schema.hashKey.name];
+  if (schema.sortKey && item[schema.sortKey.name]) {
+    projected[schema.sortKey.name] = item[schema.sortKey.name];
+  }
+
+  // Always include GSI keys
+  if (item[gsi.hashKey.name]) projected[gsi.hashKey.name] = item[gsi.hashKey.name];
+  if (gsi.sortKey && item[gsi.sortKey.name]) {
+    projected[gsi.sortKey.name] = item[gsi.sortKey.name];
+  }
+
+  // INCLUDE: add specified attributes
+  if (gsi.projection.type === 'INCLUDE' && gsi.projection.nonKeyAttributes) {
+    for (const attr of gsi.projection.nonKeyAttributes) {
+      if (item[attr]) {
+        projected[attr] = item[attr];
+      }
+    }
+  }
+
+  return projected;
 }

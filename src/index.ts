@@ -14,3 +14,17 @@ export { evaluateCondition } from './expressions/condition';
 export { applyUpdateExpression } from './expressions/update';
 export { parseKeyCondition } from './expressions/key-condition';
 export { TTLSweeper, type TTLSweeperConfig } from './ttl/TTLSweeper';
+export { DistributedRaftNode, createRaftNodeFromEnv } from './cluster/raft';
+export type { DistributedRaftNodeConfig, RaftNodeRole } from './cluster/raft';
+export { DynamoStateMachine } from './cluster/raft';
+export type { DynamoCommand, DynamoCommandResult } from './cluster/raft';
+export { RaftClusterServer } from './cluster/raft';
+export type { RaftClusterServerConfig } from './cluster/raft';
+export {
+  buildTcpTransportConfig,
+  buildInMemoryTransportConfig,
+  parseSeedNodes,
+  validateSeedAddress,
+  buildK8sTransportConfig,
+} from './cluster/raft';
+export type { NetworkTransportOptions } from './cluster/raft';
