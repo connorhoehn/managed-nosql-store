@@ -8,12 +8,16 @@
     "build": "tsc",
     "test": "vitest run",
     "test:watch": "vitest",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "shadow:websocket-gateway": "tsx test/shadow/run-websocket-gateway.ts",
+    "shadow:videonowandlater": "tsx test/shadow/run-videonowandlater.ts",
+    "shadow:vnl-ads": "tsx test/shadow/run-vnl-ads.ts"
   },
   "dependencies": {
     "distributed-core": "github:connorhoehn/distributed-core#v0.14.2"
   },
   "devDependencies": {
+    "@aws-sdk/client-dynamodb": "^3.1043.0",
     "@types/node": "^22.7.9",
     "typescript": "~5.6.3",
     "vitest": "^2.1.9"

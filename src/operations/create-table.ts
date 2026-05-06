@@ -16,14 +16,7 @@ export interface CreateTableInput {
     sortKey: { name: string; type: 'S' | 'N' | 'B' };
     projection?: 'ALL' | 'KEYS_ONLY' | { INCLUDE: string[] };
   }>;
-  streamEnabled?: boolean;
   ttlAttribute?: string;
-}
-
-function normalizeProjection(p: 'ALL' | 'KEYS_ONLY' | { INCLUDE: string[] } | undefined) {
-  if (!p || p === 'ALL') return { type: 'ALL' as const };
-  if (p === 'KEYS_ONLY') return { type: 'KEYS_ONLY' as const };
-  return { type: 'INCLUDE' as const, nonKeyAttributes: p.INCLUDE };
 }
 
 export function createTable(store: ItemStore, input: CreateTableInput): void {
@@ -35,14 +28,17 @@ export function createTable(store: ItemStore, input: CreateTableInput): void {
       indexName: g.indexName,
       hashKey: g.hashKey,
       sortKey: g.sortKey,
-      projection: normalizeProjection(g.projection),
+      projection: typeof g.projection === 'string'
+        ? { type: g.projection ?? 'ALL' }
+        : { type: 'INCLUDE', nonKeyAttributes: g.projection?.INCLUDE },
     })),
     lsis: input.lsis?.map(l => ({
       indexName: l.indexName,
       sortKey: l.sortKey,
-      projection: normalizeProjection(l.projection),
+      projection: typeof l.projection === 'string'
+        ? { type: l.projection ?? 'ALL' }
+        : { type: 'INCLUDE', nonKeyAttributes: l.projection?.INCLUDE },
     })),
-    streamEnabled: input.streamEnabled,
     ttlAttribute: input.ttlAttribute,
   };
   store.createTable(schema);

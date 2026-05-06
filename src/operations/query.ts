@@ -1,4 +1,4 @@
-import { AttributeValue, Item, Key, ExpressionContext, GSISchema, LSISchema, ProjectionType } from '../types';
+import { AttributeValue, Item, Key, ExpressionContext, TableSchema } from '../types';
 import { ItemStore } from '../store/ItemStore';
 import { evaluateCondition } from '../expressions/condition';
 import { parseKeyCondition, sortItems } from '../expressions/key-condition';
@@ -39,18 +39,19 @@ export function query(store: ItemStore, input: QueryInput): QueryOutput {
   };
 
   const schema = store.getSchema(tableName);
-  const { hashKeyName, hashKeyValue, sortKeyName: exprSortKeyName, sortKeyFilter } = parseKeyCondition(keyConditionExpression, ctx);
+  const { hashKeyName, hashKeyValue, sortKeyFilter } = parseKeyCondition(keyConditionExpression, ctx);
 
   let candidates = store.queryByHashKey(tableName, hashKeyName, hashKeyValue);
 
-  // Determine sort key for ordering: prefer the key from the expression, then from the index schema, then base table
-  let sortKeyName: string;
+  // Determine sort key based on index type (LSI or base table)
+  let sortKeyName = schema.sortKey?.name ?? '';
+  let isLSI = false;
   if (input.indexName) {
-    const gsi = schema.gsis?.find(g => g.indexName === input.indexName);
     const lsi = schema.lsis?.find(l => l.indexName === input.indexName);
-    sortKeyName = exprSortKeyName ?? gsi?.sortKey?.name ?? lsi?.sortKey.name ?? '';
-  } else {
-    sortKeyName = exprSortKeyName ?? schema.sortKey?.name ?? '';
+    if (lsi) {
+      sortKeyName = lsi.sortKey.name;
+      isLSI = true;
+    }
   }
 
   if (sortKeyName) {
@@ -77,26 +78,36 @@ export function query(store: ItemStore, input: QueryInput): QueryOutput {
     candidates = candidates.filter(item => evaluateCondition(filterExpression, item, ctx));
   }
 
-  // Apply index projection for GSI/LSI before user-specified ProjectionExpression
-  if (input.indexName) {
-    const gsi = schema.gsis?.find(g => g.indexName === input.indexName);
-    if (gsi) candidates = applyGsiProjection(candidates, gsi, schema.hashKey.name, schema.sortKey?.name);
-
-    const lsi = schema.lsis?.find(l => l.indexName === input.indexName);
-    if (lsi) candidates = applyLsiProjection(candidates, lsi, schema.hashKey.name, schema.sortKey?.name);
-  }
-
   let lastEvaluatedKey: Key | undefined;
   if (limit !== undefined && candidates.length > limit) {
     candidates = candidates.slice(0, limit);
     const last = candidates[candidates.length - 1];
-    if (last) {
-      const baseKey = store.extractKey(tableName, last);
-      if (input.indexName && sortKeyName && !(sortKeyName in baseKey)) {
-        // LSI/GSI sort key is not part of the base table primary key; include it in the cursor
-        lastEvaluatedKey = { ...baseKey, [sortKeyName]: last[sortKeyName] };
-      } else {
-        lastEvaluatedKey = baseKey;
+    if (last) lastEvaluatedKey = store.extractKey(tableName, last);
+  }
+
+  // Apply index projection if querying an index
+  if (input.indexName) {
+    if (isLSI) {
+      const lsi = schema.lsis?.find(l => l.indexName === input.indexName);
+      if (lsi) {
+        const projectionParam =
+          lsi.projection.type === 'INCLUDE'
+            ? { INCLUDE: lsi.projection.nonKeyAttributes ?? [] }
+            : lsi.projection.type;
+        candidates = candidates.map(item =>
+          applyIndexProjection(item, projectionParam, schema, schema.hashKey.name, lsi.sortKey.name)
+        );
+      }
+    } else {
+      const gsi = schema.gsis?.find(g => g.indexName === input.indexName);
+      if (gsi) {
+        const projectionParam =
+          gsi.projection.type === 'INCLUDE'
+            ? { INCLUDE: gsi.projection.nonKeyAttributes ?? [] }
+            : gsi.projection.type;
+        candidates = candidates.map(item =>
+          applyIndexProjection(item, projectionParam, schema, gsi.hashKey.name, gsi.sortKey?.name)
+        );
       }
     }
   }
@@ -129,48 +140,34 @@ function projectItem(item: Item, expr: string, ctx: ExpressionContext): Item {
   return result;
 }
 
-function keepKeys(item: Item, keys: string[]): Item {
+function applyIndexProjection(
+  item: Item,
+  projection: 'ALL' | 'KEYS_ONLY' | { INCLUDE: string[] } | undefined,
+  schema: TableSchema,
+  indexHashKey: string,
+  indexSortKey?: string,
+): Item {
+  if (!projection || projection === 'ALL') return item;
+
   const result: Item = {};
-  for (const k of keys) {
-    if (k && k in item) result[k] = item[k];
+  // Always include base table keys
+  result[schema.hashKey.name] = item[schema.hashKey.name];
+  if (schema.sortKey) result[schema.sortKey.name] = item[schema.sortKey.name];
+
+  // Include index keys
+  if (indexHashKey in item) result[indexHashKey] = item[indexHashKey];
+  if (indexSortKey && indexSortKey in item) result[indexSortKey] = item[indexSortKey];
+
+  if (projection === 'KEYS_ONLY') {
+    return result;
   }
+
+  // INCLUDE projection
+  if (typeof projection === 'object' && 'INCLUDE' in projection) {
+    for (const attr of projection.INCLUDE) {
+      if (attr in item) result[attr] = item[attr];
+    }
+  }
+
   return result;
-}
-
-function applyGsiProjection(
-  items: Item[],
-  gsi: GSISchema,
-  baseHashKeyName: string,
-  baseSortKeyName?: string,
-): Item[] {
-  const projType: ProjectionType = typeof gsi.projection === 'string'
-    ? (gsi.projection as ProjectionType)
-    : gsi.projection.type;
-
-  if (projType === 'ALL') return items;
-
-  const keyAttrs = [baseHashKeyName, baseSortKeyName, gsi.hashKey.name, gsi.sortKey?.name].filter(Boolean) as string[];
-  if (projType === 'KEYS_ONLY') return items.map(item => keepKeys(item, keyAttrs));
-
-  const nonKeyAttrs: string[] = typeof gsi.projection === 'string' ? [] : (gsi.projection.nonKeyAttributes ?? []);
-  return items.map(item => keepKeys(item, [...keyAttrs, ...nonKeyAttrs]));
-}
-
-function applyLsiProjection(
-  items: Item[],
-  lsi: LSISchema,
-  baseHashKeyName: string,
-  baseSortKeyName?: string,
-): Item[] {
-  const projType: ProjectionType = typeof lsi.projection === 'string'
-    ? (lsi.projection as ProjectionType)
-    : lsi.projection.type;
-
-  if (projType === 'ALL') return items;
-
-  const keyAttrs = [baseHashKeyName, baseSortKeyName, lsi.sortKey.name].filter(Boolean) as string[];
-  if (projType === 'KEYS_ONLY') return items.map(item => keepKeys(item, keyAttrs));
-
-  const nonKeyAttrs: string[] = typeof lsi.projection === 'string' ? [] : (lsi.projection.nonKeyAttributes ?? []);
-  return items.map(item => keepKeys(item, [...keyAttrs, ...nonKeyAttrs]));
 }

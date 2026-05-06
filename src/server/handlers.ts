@@ -10,19 +10,18 @@ import { getItem } from '../operations/get-item';
 import { updateItem } from '../operations/update-item';
 import { deleteItem } from '../operations/delete-item';
 import { query } from '../operations/query';
-import { scan as scanOp } from '../operations/scan';
 import { batchGetItem, batchWriteItem } from '../operations/batch';
 import { transactWriteItems, transactGetItems } from '../operations/transact';
-import { listStreams, describeStream, getShardIterator, getRecords, updateTimeToLive } from '../operations/streams';
-import { Item, Key } from '../types';
+import { evaluateCondition } from '../expressions/condition';
+import { Item, Key, ExpressionContext } from '../types';
 import { ConditionalCheckFailedException, ResourceNotFoundException, ResourceInUseException, ValidationException, TransactionCanceledException } from '../errors';
 
 function mapError(err: unknown): { status: number; body: object } {
-  if (err instanceof TransactionCanceledException) {
-    return { status: 400, body: { __type: 'TransactionCanceledException', message: (err as Error).message, CancellationReasons: (err as any).reasons ?? [] } };
-  }
   if (err instanceof ConditionalCheckFailedException) {
     return { status: 400, body: { __type: 'ConditionalCheckFailedException', message: (err as Error).message } };
+  }
+  if (err instanceof TransactionCanceledException) {
+    return { status: 400, body: { __type: 'TransactionCanceledException', message: (err as Error).message, CancellationReasons: (err as any).reasons } };
   }
   if (err instanceof ResourceNotFoundException) {
     return { status: 400, body: { __type: 'ResourceNotFoundException', message: (err as Error).message } };
@@ -38,19 +37,13 @@ function mapError(err: unknown): { status: number; body: object } {
 
 type Handler = (store: ItemStore, body: Record<string, unknown>) => object;
 
-function buildIndexProjection(g: any): 'ALL' | 'KEYS_ONLY' | { INCLUDE: string[] } {
-  const proj = g.Projection?.ProjectionType ?? 'ALL';
-  return proj === 'INCLUDE' ? { INCLUDE: g.Projection?.NonKeyAttributes ?? [] } : proj;
-}
-
 function handleCreateTable(store: ItemStore, body: Record<string, unknown>): object {
-  const b = body as any;
-  const { TableName, KeySchema, GlobalSecondaryIndexes, LocalSecondaryIndexes, StreamSpecification } = b;
+  const { TableName, KeySchema, GlobalSecondaryIndexes } = body as any;
   const keySchema: Array<{ AttributeName: string; KeyType: string }> = KeySchema;
   const hashKey = keySchema.find((k: any) => k.KeyType === 'HASH')!;
   const rangeKey = keySchema.find((k: any) => k.KeyType === 'RANGE');
-  const attrDefs: Array<{ AttributeName: string; AttributeType: string }> = b.AttributeDefinitions ?? [];
-  const attrType = (name: string) => attrDefs.find((a: any) => a.AttributeName === name)?.AttributeType ?? 'S';
+  const attrDefs: Array<{ AttributeName: string; AttributeType: string }> = (body as any).AttributeDefinitions ?? [];
+  const attrType = (name: string) => attrDefs.find(a => a.AttributeName === name)?.AttributeType ?? 'S';
 
   createTable(store, {
     tableName: TableName,
@@ -59,27 +52,16 @@ function handleCreateTable(store: ItemStore, body: Record<string, unknown>): obj
     gsis: GlobalSecondaryIndexes?.map((g: any) => {
       const gsiHash = g.KeySchema.find((k: any) => k.KeyType === 'HASH');
       const gsiRange = g.KeySchema.find((k: any) => k.KeyType === 'RANGE');
+      const proj = g.Projection?.ProjectionType ?? 'ALL';
       return {
         indexName: g.IndexName,
         hashKey: { name: gsiHash.AttributeName, type: attrType(gsiHash.AttributeName) as any },
         sortKey: gsiRange ? { name: gsiRange.AttributeName, type: attrType(gsiRange.AttributeName) as any } : undefined,
-        projection: buildIndexProjection(g),
+        projection: proj === 'INCLUDE' ? { INCLUDE: g.Projection?.NonKeyAttributes ?? [] } : proj,
       };
     }),
-    lsis: LocalSecondaryIndexes?.map((l: any) => {
-      const lsiRange = l.KeySchema.find((k: any) => k.KeyType === 'RANGE');
-      return {
-        indexName: l.IndexName,
-        sortKey: { name: lsiRange.AttributeName, type: attrType(lsiRange.AttributeName) as any },
-        projection: buildIndexProjection(l),
-      };
-    }),
-    streamEnabled: StreamSpecification?.StreamEnabled ?? false,
   });
-  const streamSpec = StreamSpecification?.StreamEnabled
-    ? { StreamEnabled: true, StreamViewType: StreamSpecification.StreamViewType ?? 'NEW_AND_OLD_IMAGES' }
-    : undefined;
-  return { TableDescription: { TableName, TableStatus: 'ACTIVE', ...(streamSpec ? { StreamSpecification: streamSpec } : {}) } };
+  return { TableDescription: { TableName, TableStatus: 'ACTIVE' } };
 }
 
 function handlePutItem(store: ItemStore, body: Record<string, unknown>): object {
@@ -155,78 +137,16 @@ function handleQuery(store: ItemStore, body: Record<string, unknown>): object {
 
 function handleScan(store: ItemStore, body: Record<string, unknown>): object {
   const b = body as any;
-  const out = scanOp(store, {
-    tableName: b.TableName,
-    filterExpression: b.FilterExpression,
-    segment: b.Segment,
-    totalSegments: b.TotalSegments,
-    limit: b.Limit,
-    exclusiveStartKey: b.ExclusiveStartKey,
-    projectionExpression: b.ProjectionExpression,
-    expressionAttributeNames: b.ExpressionAttributeNames,
-    expressionAttributeValues: b.ExpressionAttributeValues,
-  });
-  const resp: Record<string, unknown> = { Items: out.items, Count: out.count, ScannedCount: out.scannedCount };
-  if (out.lastEvaluatedKey) resp['LastEvaluatedKey'] = out.lastEvaluatedKey;
-  return resp;
-}
-
-function handleBatchGetItem(store: ItemStore, body: Record<string, unknown>): object {
-  const b = body as any;
-  const requestItems: Record<string, any> = b.RequestItems ?? {};
-  const input = Object.fromEntries(
-    Object.entries(requestItems).map(([table, req]: [string, any]) => [
-      table,
-      {
-        keys: req.Keys,
-        projectionExpression: req.ProjectionExpression,
-        expressionAttributeNames: req.ExpressionAttributeNames,
-      },
-    ]),
-  );
-  const out = batchGetItem(store, { requestItems: input });
-  return { Responses: out.responses, UnprocessedKeys: out.unprocessedKeys ?? {} };
-}
-
-function handleBatchWriteItem(store: ItemStore, body: Record<string, unknown>): object {
-  const b = body as any;
-  const requestItems: Record<string, any[]> = b.RequestItems ?? {};
-  const input = Object.fromEntries(
-    Object.entries(requestItems).map(([table, reqs]: [string, any]) => [
-      table,
-      reqs.map((r: any) => {
-        if (r.PutRequest) return { type: 'put' as const, item: r.PutRequest.Item };
-        return { type: 'delete' as const, key: r.DeleteRequest.Key };
-      }),
-    ]),
-  );
-  const out = batchWriteItem(store, { requestItems: input });
-  return { UnprocessedItems: out.unprocessedItems ?? {} };
-}
-
-function handleTransactWrite(store: ItemStore, body: Record<string, unknown>): object {
-  const b = body as any;
-  const transactItems = (b.TransactItems ?? []).map((item: any) => {
-    if (item.Put) return { Put: { tableName: item.Put.TableName, item: item.Put.Item, conditionExpression: item.Put.ConditionExpression, expressionAttributeNames: item.Put.ExpressionAttributeNames, expressionAttributeValues: item.Put.ExpressionAttributeValues } };
-    if (item.Delete) return { Delete: { tableName: item.Delete.TableName, key: item.Delete.Key, conditionExpression: item.Delete.ConditionExpression, expressionAttributeNames: item.Delete.ExpressionAttributeNames, expressionAttributeValues: item.Delete.ExpressionAttributeValues } };
-    if (item.Update) return { Update: { tableName: item.Update.TableName, key: item.Update.Key, updateExpression: item.Update.UpdateExpression, conditionExpression: item.Update.ConditionExpression, expressionAttributeNames: item.Update.ExpressionAttributeNames, expressionAttributeValues: item.Update.ExpressionAttributeValues } };
-    if (item.ConditionCheck) return { ConditionCheck: { tableName: item.ConditionCheck.TableName, key: item.ConditionCheck.Key, conditionExpression: item.ConditionCheck.ConditionExpression, expressionAttributeNames: item.ConditionCheck.ExpressionAttributeNames, expressionAttributeValues: item.ConditionCheck.ExpressionAttributeValues } };
-    throw new Error('Unknown transact item type');
-  });
-  transactWriteItems(store, { transactItems, clientRequestToken: b.ClientRequestToken });
-  return {};
-}
-
-function handleTransactGet(store: ItemStore, body: Record<string, unknown>): object {
-  const b = body as any;
-  const transactItems = (b.TransactItems ?? []).map((item: any) => ({
-    tableName: item.Get.TableName,
-    key: item.Get.Key,
-    projectionExpression: item.Get.ProjectionExpression,
-    expressionAttributeNames: item.Get.ExpressionAttributeNames,
-  }));
-  const out = transactGetItems(store, { transactItems });
-  return { Responses: out.responses.map(r => ({ Item: r.item })) };
+  let items = store.scan(b.TableName);
+  const scannedCount = items.length;
+  if (b.FilterExpression) {
+    const ctx: ExpressionContext = {
+      expressionAttributeNames: b.ExpressionAttributeNames,
+      expressionAttributeValues: b.ExpressionAttributeValues,
+    };
+    items = items.filter((item: Item) => evaluateCondition(b.FilterExpression, item, ctx));
+  }
+  return { Items: items, Count: items.length, ScannedCount: scannedCount };
 }
 
 function handleDescribeTable(store: ItemStore, body: Record<string, unknown>): object {
@@ -250,26 +170,119 @@ function handleListTables(store: ItemStore, _body: Record<string, unknown>): obj
   return { TableNames: store.listTables() };
 }
 
+function handleBatchGetItem(store: ItemStore, body: Record<string, unknown>): object {
+  const b = body as any;
+  const requestItems: Record<string, any> = {};
+  for (const [tableName, spec] of Object.entries(b.RequestItems ?? {})) {
+    const s = spec as any;
+    requestItems[tableName] = {
+      keys: s.Keys ?? [],
+      projectionExpression: s.ProjectionExpression,
+      expressionAttributeNames: s.ExpressionAttributeNames,
+    };
+  }
+  const out = batchGetItem(store, { requestItems });
+  const resp: Record<string, unknown> = { Responses: out.responses };
+  if (Object.keys(out.unprocessedKeys).length > 0) resp['UnprocessedKeys'] = out.unprocessedKeys;
+  return resp;
+}
+
+function handleBatchWriteItem(store: ItemStore, body: Record<string, unknown>): object {
+  const b = body as any;
+  const requestItems: Record<string, any[]> = {};
+  for (const [tableName, reqs] of Object.entries(b.RequestItems ?? {})) {
+    requestItems[tableName] = (reqs as any[]).map(r => {
+      if (r.PutRequest) return { PutRequest: { item: r.PutRequest.Item } };
+      if (r.DeleteRequest) return { DeleteRequest: { key: r.DeleteRequest.Key } };
+      throw new ValidationException('Invalid WriteRequest');
+    });
+  }
+  const out = batchWriteItem(store, { requestItems });
+  const resp: Record<string, unknown> = {};
+  if (Object.keys(out.unprocessedItems).length > 0) resp['UnprocessedItems'] = out.unprocessedItems;
+  return resp;
+}
+
+function handleTransactWriteItems(store: ItemStore, body: Record<string, unknown>): object {
+  const b = body as any;
+  const transactItems = (b.TransactItems ?? []).map((t: any) => {
+    if (t.ConditionCheck) {
+      return {
+        ConditionCheck: {
+          tableName: t.ConditionCheck.TableName,
+          key: t.ConditionCheck.Key,
+          conditionExpression: t.ConditionCheck.ConditionExpression,
+          expressionAttributeNames: t.ConditionCheck.ExpressionAttributeNames,
+          expressionAttributeValues: t.ConditionCheck.ExpressionAttributeValues,
+        },
+      };
+    }
+    if (t.Put) {
+      return {
+        Put: {
+          tableName: t.Put.TableName,
+          item: t.Put.Item,
+          conditionExpression: t.Put.ConditionExpression,
+          expressionAttributeNames: t.Put.ExpressionAttributeNames,
+          expressionAttributeValues: t.Put.ExpressionAttributeValues,
+        },
+      };
+    }
+    if (t.Update) {
+      return {
+        Update: {
+          tableName: t.Update.TableName,
+          key: t.Update.Key,
+          updateExpression: t.Update.UpdateExpression,
+          conditionExpression: t.Update.ConditionExpression,
+          expressionAttributeNames: t.Update.ExpressionAttributeNames,
+          expressionAttributeValues: t.Update.ExpressionAttributeValues,
+        },
+      };
+    }
+    if (t.Delete) {
+      return {
+        Delete: {
+          tableName: t.Delete.TableName,
+          key: t.Delete.Key,
+          conditionExpression: t.Delete.ConditionExpression,
+          expressionAttributeNames: t.Delete.ExpressionAttributeNames,
+          expressionAttributeValues: t.Delete.ExpressionAttributeValues,
+        },
+      };
+    }
+    throw new ValidationException('Invalid TransactWriteItem');
+  });
+  transactWriteItems(store, { transactItems, clientRequestToken: b.ClientRequestToken });
+  return {};
+}
+
+function handleTransactGetItems(store: ItemStore, body: Record<string, unknown>): object {
+  const b = body as any;
+  const transactItems = (b.TransactItems ?? []).map((t: any) => ({
+    tableName: t.Get.TableName,
+    key: t.Get.Key,
+    projectionExpression: t.Get.ProjectionExpression,
+    expressionAttributeNames: t.Get.ExpressionAttributeNames,
+  }));
+  const out = transactGetItems(store, { transactItems });
+  return { Responses: out.responses.map(r => (r.item ? { Item: r.item } : {})) };
+}
+
 const HANDLERS: Record<string, Handler> = {
   CreateTable: handleCreateTable,
-  DeleteTable: (store, body) => { store.deleteTable((body as any).TableName); return { TableDescription: { TableName: (body as any).TableName, TableStatus: 'DELETING' } }; },
-  DescribeTable: handleDescribeTable,
-  ListTables: handleListTables,
   PutItem: handlePutItem,
   GetItem: handleGetItem,
   UpdateItem: handleUpdateItem,
   DeleteItem: handleDeleteItem,
   Query: handleQuery,
   Scan: handleScan,
+  DescribeTable: handleDescribeTable,
+  ListTables: handleListTables,
   BatchGetItem: handleBatchGetItem,
   BatchWriteItem: handleBatchWriteItem,
-  TransactWriteItems: handleTransactWrite,
-  TransactGetItems: handleTransactGet,
-  UpdateTimeToLive: (store, body) => updateTimeToLive(store, body),
-  ListStreams: (store, body) => listStreams(store, body),
-  DescribeStream: (store, body) => describeStream(store, body),
-  GetShardIterator: (store, body) => getShardIterator(store, body),
-  GetRecords: (store, body) => getRecords(store, body),
+  TransactWriteItems: handleTransactWriteItems,
+  TransactGetItems: handleTransactGetItems,
 };
 
 export function dispatch(store: ItemStore, target: string, body: Record<string, unknown>): { status: number; body: object } {

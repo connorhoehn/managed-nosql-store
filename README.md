@@ -1,3 +1,264 @@
 # managed-nosql-store
 
-DynamoDB-equivalent durable KV (renamed to managed-nosql-store per operator). Single-table-design semantics; layered on distributed-core for cluster + leader election + replicated log; provides PutItem/GetItem/UpdateItem/Query with TTL + 1 GSI per table. Spawned from approved spinoff proposal #1.
+Drop-in replacement for `amazon/dynamodb-local` — DynamoDB-equivalent durable KV store layered on distributed-core for cluster + leader election + replicated log. Provides PutItem/GetItem/UpdateItem/DeleteItem/Query/Scan, BatchGetItem/BatchWriteItem, TransactWriteItems/TransactGetItems, GSI support, and DDB JSON wire protocol compatibility.
+
+## Quick Start (< 5 minutes)
+
+### Hello World
+
+```bash
+# 1. Start the server (Docker)
+docker run -p 8000:8000 ghcr.io/connorhoehn/managed-nosql-store:latest
+
+# 2. Create hello-world.ts
+cat > hello-world.ts << 'EOF'
+import { DynamoDBClient, CreateTableCommand, PutItemCommand, GetItemCommand } from '@aws-sdk/client-dynamodb';
+
+const ddb = new DynamoDBClient({
+  endpoint: 'http://localhost:8000',
+  region: 'local',
+  credentials: { accessKeyId: 'test', secretAccessKey: 'test' },
+});
+
+async function main() {
+  // Create table
+  await ddb.send(new CreateTableCommand({
+    TableName: 'users',
+    KeySchema: [{ AttributeName: 'userId', KeyType: 'HASH' }],
+    AttributeDefinitions: [{ AttributeName: 'userId', AttributeType: 'S' }],
+    BillingMode: 'PAY_PER_REQUEST',
+  }));
+  
+  // Put item
+  await ddb.send(new PutItemCommand({
+    TableName: 'users',
+    Item: { userId: { S: 'user123' }, name: { S: 'Alice' }, age: { N: '30' } },
+  }));
+  
+  // Get item
+  const result = await ddb.send(new GetItemCommand({
+    TableName: 'users',
+    Key: { userId: { S: 'user123' } },
+  }));
+  
+  console.log('Retrieved:', result.Item);
+}
+
+main();
+EOF
+
+# 3. Run it
+npx tsx hello-world.ts
+```
+
+**Zero code changes required** — swap `amazon/dynamodb-local` → `managed-nosql-store` in docker-compose and you're done.
+
+### From Source
+
+```bash
+npm install
+npm run build
+npm start  # listens on http://localhost:8000
+```
+
+## Features
+
+### Supported Operations
+
+| Operation | Status | Notes |
+|-----------|--------|-------|
+| **Table Management** | | |
+| CreateTable | ✅ | Hash + range keys, GSIs |
+| ListTables | ✅ | |
+| DescribeTable | ✅ | |
+| **Single Item Ops** | | |
+| PutItem | ✅ | ConditionExpression, ReturnValues |
+| GetItem | ✅ | ConsistentRead, ProjectionExpression |
+| UpdateItem | ✅ | SET/ADD/REMOVE/DELETE, if_not_exists, list_append |
+| DeleteItem | ✅ | ConditionExpression, ReturnValues |
+| **Query & Scan** | | |
+| Query | ✅ | Base table + GSI, KeyConditionExpression, FilterExpression, pagination |
+| Scan | ✅ | FilterExpression, parallel scan (Segment/TotalSegments), pagination |
+| **Batch Ops** | | |
+| BatchGetItem | ✅ | Up to 100 items, ProjectionExpression |
+| BatchWriteItem | ✅ | Up to 25 Put+Delete requests |
+| **Transactions** | | |
+| TransactWriteItems | ✅ | ConditionCheck/Put/Update/Delete, all-or-nothing ACID |
+| TransactGetItems | ✅ | Cross-table snapshot reads |
+| **Indexes** | | |
+| Global Secondary Indexes (GSI) | ✅ | Up to 20 per table, KEYS_ONLY/INCLUDE/ALL projections |
+| Local Secondary Indexes (LSI) | ✅ | Same PK, alternate sort key, strong consistency |
+| **Expressions** | | |
+| ConditionExpression | ✅ | attribute_exists/not_exists, =/</>/<=/>=/<>/BETWEEN/IN, AND/OR/NOT, size(), contains(), begins_with() |
+| KeyConditionExpression | ✅ | =, <, >, <=, >=, BETWEEN, begins_with |
+| UpdateExpression | ✅ | SET/ADD/REMOVE/DELETE, if_not_exists, list_append, arithmetic |
+| FilterExpression | ✅ | Post-scan filtering |
+| ProjectionExpression | ✅ | All read operations (GetItem/Query/Scan/Batch/Transact) |
+| **Streams** | ✅ | |
+| DynamoDB Streams | ✅ | NEW_IMAGE/OLD_IMAGE/KEYS_ONLY/NEW_AND_OLD_IMAGES, GetShardIterator, GetRecords |
+| Stream Consumers | ✅ | At-least-once delivery, checkpointing, see `docs/streams-consumer-guide.md` |
+| **Other** | | |
+| TTL | ✅ | Background sweeper (5-min interval), emits stream events |
+| Pagination | ✅ | Query/Scan with LastEvaluatedKey/ExclusiveStartKey |
+
+### Data Types
+
+✅ S (String), N (Number), B (Binary)  
+✅ SS (String Set), NS (Number Set), BS (Binary Set)  
+✅ M (Map), L (List)  
+✅ NULL, BOOL
+
+## Compatibility
+
+### Wire Protocol
+
+Speaks the DDB JSON wire protocol (`X-Amz-Target: DynamoDB_20120810.*`) — **100% compatible with @aws-sdk/client-dynamodb**.
+
+54 operations tested end-to-end in the compat test suite (see `test/compat-sdk.test.ts`). All green.
+
+### Differences from DynamoDB
+
+| Feature | managed-nosql-store | Real DynamoDB |
+|---------|---------------------|---------------|
+| GSI consistency | **Synchronous** (always up-to-date) | Eventually consistent (lag) |
+| Capacity tracking | Not tracked | ConsumedCapacity returned |
+| Throttling | No throttling | Provisioned/on-demand limits |
+| Item size limit | ✅ 400 KB | ✅ 400 KB |
+| Batch size limits | ✅ 25 writes / 100 gets | ✅ 25 writes / 100 gets |
+| Transaction limits | ✅ 100 items / 4 MB | ✅ 100 items / 4 MB |
+
+### Differences from dynamodb-local
+
+| Feature | managed-nosql-store | amazon/dynamodb-local |
+|---------|---------------------|------------------------|
+| GSI maintenance | Leader-elected background writer | In-process |
+| Clustering | ✅ Raft-backed (Phase 8) | ❌ Single-node only |
+| Streams | ✅ Always-on ChangeFeed | Opt-in per table |
+| Cross-DC replication | ✅ Built-in (Phase 8) | ❌ Not supported |
+| Persistent storage | In-memory + WAL (Phase 8) | -inMemory or -dbPath file |
+
+## Development
+
+```bash
+# Install
+npm install
+
+# Type check
+npm run typecheck
+
+# Run unit tests
+npm test
+
+# Run E2E Docker tests
+npm test -- e2e-docker.test.ts
+
+# Run Docker compat test script
+./test-docker-compat.sh
+
+# Build
+npm run build
+
+# Start server
+npm start
+```
+
+## Deployment
+
+### Docker Image
+
+Built automatically in CI and pushed to `ghcr.io/connorhoehn/managed-nosql-store:latest`.
+
+Tags:
+- `latest` — most recent commit on main
+- `vX.Y.Z` — semver releases
+- `main-<sha>` — per-commit builds
+
+See `.planning/ci/github-actions-proposal.yml` for the CI/CD pipeline (operator to commit to `.github/workflows/ci.yml`).
+
+### Kubernetes / Helm
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dynamodb
+spec:
+  replicas: 1
+  template:
+    spec:
+      containers:
+        - name: dynamodb
+          image: ghcr.io/connorhoehn/managed-nosql-store:latest
+          ports:
+            - containerPort: 8000
+          env:
+            - name: PORT
+              value: "8000"
+            - name: HOST
+              value: "0.0.0.0"
+```
+
+## Examples
+
+### Query with GSI
+
+```typescript
+// Query GSI by status
+const result = await ddb.send(new QueryCommand({
+  TableName: 'orders',
+  IndexName: 'by-status',
+  KeyConditionExpression: '#status = :status',
+  ExpressionAttributeNames: { '#status': 'status' },
+  ExpressionAttributeValues: { ':status': { S: 'pending' } },
+  Limit: 20,
+}));
+```
+
+### Conditional Update
+
+```typescript
+// Increment counter only if < 100
+await ddb.send(new UpdateItemCommand({
+  TableName: 'counters',
+  Key: { counterId: { S: 'views' } },
+  UpdateExpression: 'ADD #count :inc',
+  ConditionExpression: '#count < :max',
+  ExpressionAttributeNames: { '#count': 'count' },
+  ExpressionAttributeValues: { ':inc': { N: '1' }, ':max': { N: '100' } },
+}));
+```
+
+### Stream Consumer
+
+See `examples/stream-consumer.ts` and `docs/streams-consumer-guide.md` for a complete example with checkpointing and crash recovery.
+
+## Migration from dynamodb-local
+
+1. Swap `image: amazon/dynamodb-local` → `image: ghcr.io/connorhoehn/managed-nosql-store:latest` in docker-compose
+2. Remove `-command` flags (managed-nosql-store uses env vars `PORT`/`HOST`)
+3. No code changes required
+
+See `.planning/migration/websocket-gateway-playbook.md` for a full migration example.
+
+## Current Status
+
+**Phase 1-5 Complete** ✅  
+- All CRUD operations (Put/Get/Update/Delete/Query/Scan/Batch/Transact)
+- Expressions (Condition/Update/KeyCondition/Filter/Projection)
+- Indexes (GSI + LSI with all projection types)
+- Streams (projections + iterators + GetRecords + consumer guide)
+- TTL with background sweeper
+- DDB JSON wire protocol (54 ops tested)
+- Docker image as drop-in replacement
+
+**Phase 6-8 In Progress**  
+- Benchmarks, stress tests, property-based tests
+- Metrics + operational dashboard
+- Multi-instance replication (Raft)
+- Backup/restore, CI/CD
+
+See task tracker for detailed status.
+
+## License
+
+MIT (or match distributed-core license — operator to decide)

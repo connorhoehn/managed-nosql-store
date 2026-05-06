@@ -1,6 +1,7 @@
 import { AttributeValue, Item, Key, TableSchema } from '../types';
 import { ResourceNotFoundException, ResourceInUseException, ValidationException } from '../errors';
 import { StreamManager } from '../streams/StreamManager';
+import { ChangeFeedEntry } from '../streams/projections';
 
 function keyString(schema: TableSchema, key: Key): string {
   const hv = key[schema.hashKey.name];

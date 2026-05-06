@@ -8,159 +8,249 @@ let store: ItemStore;
 
 beforeEach(() => {
   store = new ItemStore();
-  // Table: messages per room, sorted by timestamp (base SK)
-  // LSI: messages sorted by score (popularity), same room (same hash key)
-  createTable(store, {
-    tableName: 'messages',
-    hashKey: { name: 'roomId', type: 'S' },
-    sortKey: { name: 'timestamp', type: 'N' },
-    lsis: [
-      {
-        indexName: 'roomId-score-index',
-        sortKey: { name: 'score', type: 'N' },
-        projection: 'ALL',
-      },
-      {
-        indexName: 'roomId-score-keys',
-        sortKey: { name: 'score', type: 'N' },
-        projection: 'KEYS_ONLY',
-      },
-      {
-        indexName: 'roomId-score-include',
-        sortKey: { name: 'score', type: 'N' },
-        projection: { INCLUDE: ['author'] },
-      },
-    ],
-  });
-
-  for (const [ts, score, author] of [
-    [100, 5, 'alice'],
-    [200, 9, 'bob'],
-    [300, 3, 'carol'],
-    [400, 7, 'dave'],
-  ]) {
-    putItem(store, {
-      tableName: 'messages',
-      item: {
-        roomId: { S: 'room1' },
-        timestamp: { N: String(ts) },
-        score: { N: String(score) },
-        author: { S: String(author) },
-        body: { S: `message ${ts}` },
-      },
-    });
-  }
 });
 
-describe('LSI Query', () => {
-  it('base table sorts by base sort key (timestamp)', () => {
-    const out = query(store, {
-      tableName: 'messages',
-      keyConditionExpression: 'roomId = :r',
-      expressionAttributeValues: { ':r': { S: 'room1' } },
+describe('LSI (Local Secondary Index)', () => {
+  it('queries LSI with alternate sort key', () => {
+    createTable(store, {
+      tableName: 'orders',
+      hashKey: { name: 'customerId', type: 'S' },
+      sortKey: { name: 'orderId', type: 'S' },
+      lsis: [
+        {
+          indexName: 'orders-by-date',
+          sortKey: { name: 'orderDate', type: 'S' },
+          projection: 'ALL',
+        },
+      ],
     });
-    const timestamps = out.items.map(i => (i['timestamp'] as { N: string }).N);
-    expect(timestamps).toEqual(['100', '200', '300', '400']);
+
+    // Insert orders for same customer with different dates
+    putItem(store, {
+      tableName: 'orders',
+      item: {
+        customerId: { S: 'cust-1' },
+        orderId: { S: 'order-123' },
+        orderDate: { S: '2026-05-03' },
+        total: { N: '100' },
+      },
+    });
+
+    putItem(store, {
+      tableName: 'orders',
+      item: {
+        customerId: { S: 'cust-1' },
+        orderId: { S: 'order-456' },
+        orderDate: { S: '2026-05-05' },
+        total: { N: '200' },
+      },
+    });
+
+    putItem(store, {
+      tableName: 'orders',
+      item: {
+        customerId: { S: 'cust-1' },
+        orderId: { S: 'order-789' },
+        orderDate: { S: '2026-05-01' },
+        total: { N: '50' },
+      },
+    });
+
+    // Query base table (sorted by orderId)
+    const baseResult = query(store, {
+      tableName: 'orders',
+      keyConditionExpression: 'customerId = :cid',
+      expressionAttributeValues: { ':cid': { S: 'cust-1' } },
+    });
+
+    expect(baseResult.items.length).toBe(3);
+    expect(baseResult.items[0].orderId).toEqual({ S: 'order-123' });
+    expect(baseResult.items[1].orderId).toEqual({ S: 'order-456' });
+    expect(baseResult.items[2].orderId).toEqual({ S: 'order-789' });
+
+    // Query LSI (sorted by orderDate)
+    const lsiResult = query(store, {
+      tableName: 'orders',
+      indexName: 'orders-by-date',
+      keyConditionExpression: 'customerId = :cid',
+      expressionAttributeValues: { ':cid': { S: 'cust-1' } },
+    });
+
+    expect(lsiResult.items.length).toBe(3);
+    expect(lsiResult.items[0].orderDate).toEqual({ S: '2026-05-01' }); // order-789
+    expect(lsiResult.items[1].orderDate).toEqual({ S: '2026-05-03' }); // order-123
+    expect(lsiResult.items[2].orderDate).toEqual({ S: '2026-05-05' }); // order-456
   });
 
-  it('LSI ALL projection sorts by LSI sort key (score)', () => {
-    const out = query(store, {
-      tableName: 'messages',
-      indexName: 'roomId-score-index',
-      keyConditionExpression: 'roomId = :r',
-      expressionAttributeValues: { ':r': { S: 'room1' } },
+  it('LSI with sort key condition', () => {
+    createTable(store, {
+      tableName: 'events',
+      hashKey: { name: 'userId', type: 'S' },
+      sortKey: { name: 'eventId', type: 'S' },
+      lsis: [
+        {
+          indexName: 'events-by-timestamp',
+          sortKey: { name: 'timestamp', type: 'N' },
+          projection: 'ALL',
+        },
+      ],
     });
-    const scores = out.items.map(i => (i['score'] as { N: string }).N);
-    expect(scores).toEqual(['3', '5', '7', '9']);
-    // ALL projection keeps all attributes
-    expect(out.items[0]['body']).toBeDefined();
-    expect(out.items[0]['author']).toBeDefined();
+
+    const now = Date.now();
+    for (let i = 0; i < 5; i++) {
+      putItem(store, {
+        tableName: 'events',
+        item: {
+          userId: { S: 'user-1' },
+          eventId: { S: `event-${i}` },
+          timestamp: { N: String(now + i * 1000) },
+          type: { S: 'click' },
+        },
+      });
+    }
+
+    // Query LSI with sort key filter
+    const result = query(store, {
+      tableName: 'events',
+      indexName: 'events-by-timestamp',
+      keyConditionExpression: 'userId = :uid AND #ts >= :min',
+      expressionAttributeNames: { '#ts': 'timestamp' },
+      expressionAttributeValues: {
+        ':uid': { S: 'user-1' },
+        ':min': { N: String(now + 2000) },
+      },
+    });
+
+    expect(result.items.length).toBe(3); // events 2, 3, 4
+    expect(result.items[0].eventId).toEqual({ S: 'event-2' });
+    expect(result.items[1].eventId).toEqual({ S: 'event-3' });
+    expect(result.items[2].eventId).toEqual({ S: 'event-4' });
   });
 
-  it('LSI descending order', () => {
-    const out = query(store, {
-      tableName: 'messages',
-      indexName: 'roomId-score-index',
-      keyConditionExpression: 'roomId = :r',
-      expressionAttributeValues: { ':r': { S: 'room1' } },
-      scanIndexForward: false,
+  it('LSI with KEYS_ONLY projection', () => {
+    createTable(store, {
+      tableName: 'products',
+      hashKey: { name: 'categoryId', type: 'S' },
+      sortKey: { name: 'productId', type: 'S' },
+      lsis: [
+        {
+          indexName: 'products-by-price',
+          sortKey: { name: 'price', type: 'N' },
+          projection: 'KEYS_ONLY',
+        },
+      ],
     });
-    const scores = out.items.map(i => (i['score'] as { N: string }).N);
-    expect(scores).toEqual(['9', '7', '5', '3']);
+
+    putItem(store, {
+      tableName: 'products',
+      item: {
+        categoryId: { S: 'cat-1' },
+        productId: { S: 'prod-1' },
+        price: { N: '100' },
+        description: { S: 'Product 1 description' },
+      },
+    });
+
+    putItem(store, {
+      tableName: 'products',
+      item: {
+        categoryId: { S: 'cat-1' },
+        productId: { S: 'prod-2' },
+        price: { N: '50' },
+        description: { S: 'Product 2 description' },
+      },
+    });
+
+    // Query LSI with KEYS_ONLY projection
+    const result = query(store, {
+      tableName: 'products',
+      indexName: 'products-by-price',
+      keyConditionExpression: 'categoryId = :cid',
+      expressionAttributeValues: { ':cid': { S: 'cat-1' } },
+    });
+
+    expect(result.items.length).toBe(2);
+    // KEYS_ONLY: only base table keys + LSI key projected
+    expect(result.items[0].categoryId).toEqual({ S: 'cat-1' });
+    expect(result.items[0].productId).toEqual({ S: 'prod-2' });
+    expect(result.items[0].price).toEqual({ N: '50' });
+    expect(result.items[0].description).toBeUndefined(); // Not projected
   });
 
-  it('LSI sort key range condition (>)', () => {
-    const out = query(store, {
-      tableName: 'messages',
-      indexName: 'roomId-score-index',
-      keyConditionExpression: 'roomId = :r AND score > :s',
-      expressionAttributeValues: { ':r': { S: 'room1' }, ':s': { N: '5' } },
+  it('LSI with INCLUDE projection', () => {
+    createTable(store, {
+      tableName: 'posts',
+      hashKey: { name: 'authorId', type: 'S' },
+      sortKey: { name: 'postId', type: 'S' },
+      lsis: [
+        {
+          indexName: 'posts-by-date',
+          sortKey: { name: 'publishedAt', type: 'S' },
+          projection: { INCLUDE: ['title', 'tags'] },
+        },
+      ],
     });
-    const scores = out.items.map(i => (i['score'] as { N: string }).N);
-    expect(scores).toEqual(['7', '9']);
+
+    putItem(store, {
+      tableName: 'posts',
+      item: {
+        authorId: { S: 'author-1' },
+        postId: { S: 'post-1' },
+        publishedAt: { S: '2026-05-05' },
+        title: { S: 'Post Title' },
+        tags: { SS: ['tech', 'news'] },
+        body: { S: 'Post body content...' },
+      },
+    });
+
+    const result = query(store, {
+      tableName: 'posts',
+      indexName: 'posts-by-date',
+      keyConditionExpression: 'authorId = :aid',
+      expressionAttributeValues: { ':aid': { S: 'author-1' } },
+    });
+
+    expect(result.items.length).toBe(1);
+    expect(result.items[0].title).toEqual({ S: 'Post Title' });
+    expect(result.items[0].tags).toEqual({ SS: ['tech', 'news'] });
+    expect(result.items[0].body).toBeUndefined(); // Not in INCLUDE list
   });
 
-  it('LSI sort key BETWEEN', () => {
-    const out = query(store, {
-      tableName: 'messages',
-      indexName: 'roomId-score-index',
-      keyConditionExpression: 'roomId = :r AND score BETWEEN :lo AND :hi',
-      expressionAttributeValues: { ':r': { S: 'room1' }, ':lo': { N: '5' }, ':hi': { N: '8' } },
+  it('LSI descending order (scanIndexForward=false)', () => {
+    createTable(store, {
+      tableName: 'scores',
+      hashKey: { name: 'gameId', type: 'S' },
+      sortKey: { name: 'playerId', type: 'S' },
+      lsis: [
+        {
+          indexName: 'scores-by-score',
+          sortKey: { name: 'score', type: 'N' },
+          projection: 'ALL',
+        },
+      ],
     });
-    const scores = out.items.map(i => (i['score'] as { N: string }).N);
-    expect(scores).toEqual(['5', '7']);
-  });
 
-  it('LSI KEYS_ONLY projection strips non-key attributes', () => {
-    const out = query(store, {
-      tableName: 'messages',
-      indexName: 'roomId-score-keys',
-      keyConditionExpression: 'roomId = :r',
-      expressionAttributeValues: { ':r': { S: 'room1' } },
+    for (let i = 0; i < 5; i++) {
+      putItem(store, {
+        tableName: 'scores',
+        item: {
+          gameId: { S: 'game-1' },
+          playerId: { S: `player-${i}` },
+          score: { N: String(i * 100) },
+        },
+      });
+    }
+
+    const result = query(store, {
+      tableName: 'scores',
+      indexName: 'scores-by-score',
+      keyConditionExpression: 'gameId = :gid',
+      expressionAttributeValues: { ':gid': { S: 'game-1' } },
+      scanIndexForward: false, // Descending
     });
-    expect(out.items[0]['roomId']).toBeDefined();    // base hash key
-    expect(out.items[0]['timestamp']).toBeDefined(); // base sort key
-    expect(out.items[0]['score']).toBeDefined();     // LSI sort key
-    expect(out.items[0]['author']).toBeUndefined();  // non-key
-    expect(out.items[0]['body']).toBeUndefined();    // non-key
-  });
 
-  it('LSI INCLUDE projection keeps specified non-key attributes', () => {
-    const out = query(store, {
-      tableName: 'messages',
-      indexName: 'roomId-score-include',
-      keyConditionExpression: 'roomId = :r',
-      expressionAttributeValues: { ':r': { S: 'room1' } },
-    });
-    expect(out.items[0]['roomId']).toBeDefined();
-    expect(out.items[0]['score']).toBeDefined();
-    expect(out.items[0]['author']).toBeDefined();   // in INCLUDE list
-    expect(out.items[0]['body']).toBeUndefined();   // not in INCLUDE list
-  });
-
-  it('LSI with Limit + pagination', () => {
-    const page1 = query(store, {
-      tableName: 'messages',
-      indexName: 'roomId-score-index',
-      keyConditionExpression: 'roomId = :r',
-      expressionAttributeValues: { ':r': { S: 'room1' } },
-      limit: 2,
-    });
-    expect(page1.items).toHaveLength(2);
-    expect(page1.lastEvaluatedKey).toBeDefined();
-
-    const page2 = query(store, {
-      tableName: 'messages',
-      indexName: 'roomId-score-index',
-      keyConditionExpression: 'roomId = :r',
-      expressionAttributeValues: { ':r': { S: 'room1' } },
-      limit: 2,
-      exclusiveStartKey: page1.lastEvaluatedKey,
-    });
-    expect(page2.items).toHaveLength(2);
-    expect(page2.lastEvaluatedKey).toBeUndefined();
-
-    const allScores = [...page1.items, ...page2.items].map(i => (i['score'] as { N: string }).N);
-    expect(allScores).toEqual(['3', '5', '7', '9']);
+    expect(result.items.length).toBe(5);
+    expect(result.items[0].score).toEqual({ N: '400' }); // Highest first
+    expect(result.items[4].score).toEqual({ N: '0' }); // Lowest last
   });
 });

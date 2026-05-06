@@ -70,6 +70,8 @@ function compareAttrs(a: AttributeValue, b: AttributeValue): number {
   if (ta !== tb) throw new ValidationException('Type mismatch in comparison');
   if ('S' in a && 'S' in b) return a.S < b.S ? -1 : a.S > b.S ? 1 : 0;
   if ('N' in a && 'N' in b) return parseFloat(a.N) < parseFloat(b.N) ? -1 : parseFloat(a.N) > parseFloat(b.N) ? 1 : 0;
+  if ('BOOL' in a && 'BOOL' in b) return a.BOOL === b.BOOL ? 0 : (a.BOOL ? 1 : -1);
+  if ('NULL' in a && 'NULL' in b) return 0; // Both NULL
   throw new ValidationException(`Cannot compare type ${ta}`);
 }
 
