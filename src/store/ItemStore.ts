@@ -1,7 +1,7 @@
+import { MemoryKVStore } from 'distributed-core';
 import { AttributeValue, Item, Key, TableSchema, GSISchema } from '../types';
 import { ResourceNotFoundException, ResourceInUseException, ValidationException } from '../errors';
 import { StreamManager } from '../streams/StreamManager';
-import { ChangeFeedEntry } from '../streams/projections';
 
 function keyString(schema: TableSchema, key: Key): string {
   const hv = key[schema.hashKey.name];
@@ -22,85 +22,107 @@ function extractKey(schema: TableSchema, item: Item): Key {
 }
 
 /**
- * Sorted map for GSI entries. Uses a sorted array for O(log n) range scans.
- * Keys are string-serialized as JSON.stringify([gsiHashKey, gsiSortKey?, basePK]).
+ * Sync facade over distributed-core's `MemoryKVStore<string, V>`.
+ *
+ * Why: `MemoryKVStore` is the canonical ordered KV from distributed-core, but
+ * its public methods return Promises (for KVStore interface conformance — it
+ * never actually awaits). `ItemStore`'s public API is synchronous and used
+ * pervasively across `src/operations/*`; switching the operations layer to
+ * async would force every callsite (and many shadow tests) async-color.
+ *
+ * How: `MemoryKVStore` keeps state in two regular instance fields: `values`
+ * (a `Map`) and `sortedKeys` (a sorted array maintained by binary insertion
+ * via the caller-supplied comparator). TS `private` is erased at runtime, so
+ * we read those fields directly. All mutations still flow through the public
+ * Promise-returning methods to keep `MemoryKVStore`'s invariants intact;
+ * since the bodies execute synchronously, the underlying state is updated
+ * before the (already-fulfilled) Promise is returned. Reads bypass the Promise
+ * by inspecting the underlying state directly.
+ *
+ * Trade-off: this binds us to the current `MemoryKVStore` field layout. If
+ * upstream renames `values`/`sortedKeys` we'll need to track it. The class
+ * doc explicitly notes the structure ("Backed by Map + sorted key array")
+ * and the snapshot/restore impl publicly relies on the same shape, so this
+ * is reasonably stable.
  */
-class SortedMap {
-  private entries: Array<{ key: string; value: Item }> = [];
+class SyncKV<V> {
+  private readonly kv: MemoryKVStore<string, V>;
+  private readonly underlying: { values: Map<string, V>; sortedKeys: string[] };
 
-  put(key: string, value: Item): void {
-    const idx = this.findIndex(key);
-    if (idx >= 0 && this.entries[idx].key === key) {
-      this.entries[idx].value = value;
-    } else {
-      // Insert at correct sorted position
-      const insertIdx = idx >= 0 ? idx : this.findInsertIndex(key);
-      this.entries.splice(insertIdx, 0, { key, value });
-    }
+  constructor() {
+    this.kv = new MemoryKVStore<string, V>({ compare: (a, b) => (a < b ? -1 : a > b ? 1 : 0) });
+    // Reach into the runtime instance — TS `private` is compile-time only.
+    this.underlying = this.kv as unknown as { values: Map<string, V>; sortedKeys: string[] };
   }
 
-  delete(key: string): void {
-    const idx = this.findIndex(key);
-    if (idx >= 0 && this.entries[idx].key === key) {
-      this.entries.splice(idx, 1);
-    }
+  get(key: string): V | undefined {
+    return this.underlying.values.get(key);
+  }
+
+  has(key: string): boolean {
+    return this.underlying.values.has(key);
   }
 
   /**
-   * Range scan: returns all entries where lo <= key < hi (lexicographic).
-   * This is O(log n + k) where k is the number of results.
+   * Put. Mutation flows through `MemoryKVStore.put` so insert-into-sorted-keys
+   * stays correct. Since the body is sync, state is updated before the
+   * fulfilled promise is returned — we discard it.
    */
-  range(lo: string, hi: string): Array<{ key: string; value: Item }> {
-    const startIdx = this.lowerBound(lo);
-    const results: Array<{ key: string; value: Item }> = [];
-    for (let i = startIdx; i < this.entries.length; i++) {
-      if (this.entries[i].key >= hi) break;
-      results.push(this.entries[i]);
-    }
-    return results;
+  put(key: string, value: V): void {
+    void this.kv.put(key, value);
   }
 
-  get size(): number {
-    return this.entries.length;
+  delete(key: string): void {
+    void this.kv.delete(key);
   }
 
-  private findIndex(key: string): number {
-    let lo = 0, hi = this.entries.length - 1;
-    while (lo <= hi) {
-      const mid = (lo + hi) >>> 1;
-      const cmp = this.entries[mid].key.localeCompare(key);
-      if (cmp === 0) return mid;
-      if (cmp < 0) lo = mid + 1;
-      else hi = mid - 1;
-    }
-    return -1;
+  size(): number {
+    return this.underlying.values.size;
   }
 
-  private findInsertIndex(key: string): number {
-    let lo = 0, hi = this.entries.length;
-    while (lo < hi) {
-      const mid = (lo + hi) >>> 1;
-      if (this.entries[mid].key.localeCompare(key) < 0) lo = mid + 1;
-      else hi = mid;
-    }
-    return lo;
+  values(): IterableIterator<V> {
+    return this.underlying.values.values();
   }
 
-  private lowerBound(key: string): number {
-    let lo = 0, hi = this.entries.length;
-    while (lo < hi) {
-      const mid = (lo + hi) >>> 1;
-      if (this.entries[mid].key.localeCompare(key) < 0) lo = mid + 1;
-      else hi = mid;
-    }
-    return lo;
+  entries(): IterableIterator<[string, V]> {
+    return this.underlying.values.entries();
   }
+
+  /**
+   * Range scan: returns all live entries with `lo <= key < hi`.
+   * O(log n + k). Implemented against the sorted-key array directly so we
+   * avoid the AsyncIterable wrapper for the GSI hot path.
+   */
+  range(lo: string, hi: string): Array<{ key: string; value: V }> {
+    const keys = this.underlying.sortedKeys;
+    const values = this.underlying.values;
+    const startIdx = lowerBoundString(keys, lo);
+    const out: Array<{ key: string; value: V }> = [];
+    for (let i = startIdx; i < keys.length; i++) {
+      const k = keys[i];
+      if (k >= hi) break;
+      const v = values.get(k);
+      if (v !== undefined) out.push({ key: k, value: v });
+    }
+    return out;
+  }
+}
+
+function lowerBoundString(arr: string[], key: string): number {
+  let lo = 0;
+  let hi = arr.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (arr[mid] < key) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
 }
 
 interface TableData {
   schema: TableSchema;
-  items: Map<string, Item>;
-  gsiStores: Map<string, SortedMap>;
+  items: SyncKV<Item>;
+  gsiStores: Map<string, SyncKV<Item>>;
 }
 
 export class ItemStore {
@@ -115,12 +137,12 @@ export class ItemStore {
     if (this.tables.has(schema.tableName)) {
       throw new ResourceInUseException(schema.tableName);
     }
-    // Create a SortedMap per GSI for O(log n) range scans
-    const gsiStores = new Map<string, SortedMap>();
+    // One MemoryKVStore-backed sorted store per GSI for O(log n) range scans
+    const gsiStores = new Map<string, SyncKV<Item>>();
     for (const gsi of schema.gsis ?? []) {
-      gsiStores.set(gsi.indexName, new SortedMap());
+      gsiStores.set(gsi.indexName, new SyncKV<Item>());
     }
-    this.tables.set(schema.tableName, { schema, items: new Map(), gsiStores });
+    this.tables.set(schema.tableName, { schema, items: new SyncKV<Item>(), gsiStores });
     if (schema.streamEnabled) {
       this.streams.enableStream(schema.tableName, schema);
     }
@@ -148,7 +170,7 @@ export class ItemStore {
     const td = this.getTable(tableName);
     const k = keyString(td.schema, item as Key);
     const old = td.items.get(k);
-    td.items.set(k, { ...item });
+    td.items.put(k, { ...item });
 
     // Maintain GSI stores
     for (const gsi of td.schema.gsis ?? []) {
@@ -208,7 +230,9 @@ export class ItemStore {
 
   scan(tableName: string): Item[] {
     const td = this.getTable(tableName);
-    return Array.from(td.items.values()).map(i => ({ ...i }));
+    const out: Item[] = [];
+    for (const v of td.items.values()) out.push({ ...v });
+    return out;
   }
 
   /** Returns all items with matching hash key, sorted by sort key string. */
@@ -222,7 +246,7 @@ export class ItemStore {
   }
 
   /**
-   * Query a GSI using O(log n) range scan on the GSI's SortedMap.
+   * Query a GSI using O(log n) range scan on the GSI's KVStore.
    * Returns items matching the GSI hash key, with projection applied.
    */
   queryGSI(tableName: string, indexName: string, gsiHashKeyValue: AttributeValue): Item[] {
@@ -270,7 +294,7 @@ export class ItemStore {
     if (existing.some(g => g.indexName === gsi.indexName)) {
       throw new ResourceInUseException(`GSI ${gsi.indexName} already exists`);
     }
-    const gsiStore = new SortedMap();
+    const gsiStore = new SyncKV<Item>();
     for (const [k, item] of td.items.entries()) {
       const gsiKey = buildGSIKey(gsi, item, k);
       if (gsiKey !== null) {
