@@ -2,6 +2,8 @@ import fs from 'fs';
 import path from 'path';
 import { ItemStore } from '../store/ItemStore';
 import { scan } from '../operations/scan';
+import { createTable } from '../operations/create-table';
+import { putItem } from '../operations/put-item';
 
 /**
  * Snapshot-based backup manager
@@ -134,6 +136,40 @@ export class SnapshotManager {
     if (fs.existsSync(metadataPath)) {
       fs.unlinkSync(metadataPath);
     }
+  }
+
+  /**
+   * Reconstruct an ItemStore from snapshot data (returned by restoreSnapshot).
+   */
+  rebuildStore(data: SnapshotData): ItemStore {
+    const store = new ItemStore();
+    for (const table of data.tables) {
+      createTable(store, {
+        tableName: table.schema.tableName,
+        hashKey: table.schema.hashKey,
+        sortKey: table.schema.sortKey,
+        gsis: table.schema.gsis?.map((g: any) => ({
+          indexName: g.indexName,
+          hashKey: g.hashKey,
+          sortKey: g.sortKey,
+          projection: g.projection?.type === 'INCLUDE'
+            ? { INCLUDE: g.projection.nonKeyAttributes ?? [] }
+            : (g.projection?.type ?? 'ALL'),
+        })),
+        lsis: table.schema.lsis?.map((l: any) => ({
+          indexName: l.indexName,
+          sortKey: l.sortKey,
+          projection: l.projection?.type === 'INCLUDE'
+            ? { INCLUDE: l.projection.nonKeyAttributes ?? [] }
+            : (l.projection?.type ?? 'ALL'),
+        })),
+        ttlAttribute: table.schema.ttlAttribute,
+      });
+      for (const item of table.items) {
+        putItem(store, { tableName: table.schema.tableName, item });
+      }
+    }
+    return store;
   }
 
   /**
