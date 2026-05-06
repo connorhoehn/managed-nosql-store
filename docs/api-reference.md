@@ -1,0 +1,343 @@
+# API Reference
+
+managed-nosql-store speaks the **DynamoDB JSON wire protocol** (`X-Amz-Target: DynamoDB_20120810.*`). All operations are invoked via HTTP POST with `Content-Type: application/x-amz-json-1.0`.
+
+The easiest way to use the API is through `@aws-sdk/client-dynamodb` — point it at `http://localhost:8000` and use any DDB SDK command as you normally would.
+
+---
+
+## Table Operations
+
+### CreateTable
+
+Creates a table with optional GSIs, LSIs, TTL, and Streams.
+
+```json
+POST /
+X-Amz-Target: DynamoDB_20120810.CreateTable
+
+{
+  "TableName": "orders",
+  "KeySchema": [
+    { "AttributeName": "orderId", "KeyType": "HASH" },
+    { "AttributeName": "createdAt", "KeyType": "RANGE" }
+  ],
+  "AttributeDefinitions": [
+    { "AttributeName": "orderId", "AttributeType": "S" },
+    { "AttributeName": "createdAt", "AttributeType": "S" },
+    { "AttributeName": "status", "AttributeType": "S" }
+  ],
+  "BillingMode": "PAY_PER_REQUEST",
+  "GlobalSecondaryIndexes": [
+    {
+      "IndexName": "by-status",
+      "KeySchema": [{ "AttributeName": "status", "KeyType": "HASH" }],
+      "Projection": { "ProjectionType": "ALL" }
+    }
+  ],
+  "StreamSpecification": {
+    "StreamEnabled": true,
+    "StreamViewType": "NEW_AND_OLD_IMAGES"
+  }
+}
+```
+
+**Limits**: max 20 GSIs, max 5 LSIs.  
+**GSI projection types**: `ALL`, `KEYS_ONLY`, `INCLUDE` (with `NonKeyAttributes`).
+
+### DescribeTable / ListTables / DeleteTable
+
+Standard DynamoDB shapes. See [AWS docs](https://docs.aws.amazon.com/amazondynamodb/latest/APIReference/).
+
+---
+
+## Item Operations
+
+### PutItem
+
+```json
+{
+  "TableName": "orders",
+  "Item": {
+    "orderId": { "S": "order-123" },
+    "createdAt": { "S": "2026-05-06T00:00:00Z" },
+    "status": { "S": "pending" },
+    "amount": { "N": "99.99" }
+  },
+  "ConditionExpression": "attribute_not_exists(orderId)",
+  "ReturnValues": "ALL_OLD"
+}
+```
+
+**Supported `ConditionExpression` functions**: `attribute_exists`, `attribute_not_exists`, `begins_with`, `contains`, `size`.  
+**Supported operators**: `=`, `<>`, `<`, `<=`, `>`, `>=`, `BETWEEN`, `IN`, `AND`, `OR`, `NOT`.
+
+### GetItem
+
+```json
+{
+  "TableName": "orders",
+  "Key": { "orderId": { "S": "order-123" }, "createdAt": { "S": "2026-05-06T00:00:00Z" } },
+  "ConsistentRead": true,
+  "ProjectionExpression": "orderId, #s",
+  "ExpressionAttributeNames": { "#s": "status" }
+}
+```
+
+### UpdateItem
+
+```json
+{
+  "TableName": "orders",
+  "Key": { "orderId": { "S": "order-123" }, "createdAt": { "S": "2026-05-06T00:00:00Z" } },
+  "UpdateExpression": "SET #s = :s, attempts = if_not_exists(attempts, :zero) + :one",
+  "ConditionExpression": "#s <> :done",
+  "ExpressionAttributeNames": { "#s": "status" },
+  "ExpressionAttributeValues": {
+    ":s": { "S": "shipped" },
+    ":done": { "S": "shipped" },
+    ":zero": { "N": "0" },
+    ":one": { "N": "1" }
+  },
+  "ReturnValues": "ALL_NEW"
+}
+```
+
+**Supported UpdateExpression clauses**: `SET`, `ADD`, `REMOVE`, `DELETE`.  
+**Supported SET functions**: `if_not_exists`, `list_append`.
+
+### DeleteItem
+
+```json
+{
+  "TableName": "orders",
+  "Key": { "orderId": { "S": "order-123" }, "createdAt": { "S": "2026-05-06T00:00:00Z" } },
+  "ConditionExpression": "attribute_exists(orderId)",
+  "ReturnValues": "ALL_OLD"
+}
+```
+
+---
+
+## Query & Scan
+
+### Query
+
+```json
+{
+  "TableName": "orders",
+  "IndexName": "by-status",
+  "KeyConditionExpression": "#s = :status AND createdAt >= :since",
+  "FilterExpression": "amount > :min",
+  "ExpressionAttributeNames": { "#s": "status" },
+  "ExpressionAttributeValues": {
+    ":status": { "S": "pending" },
+    ":since": { "S": "2026-01-01" },
+    ":min": { "N": "10" }
+  },
+  "Limit": 20,
+  "ScanIndexForward": false,
+  "ExclusiveStartKey": { "orderId": { "S": "order-99" }, "createdAt": { "S": "..." } }
+}
+```
+
+**KeyConditionExpression operators**: `=`, `<`, `<=`, `>`, `>=`, `BETWEEN`, `begins_with`.
+
+### Scan
+
+```json
+{
+  "TableName": "orders",
+  "FilterExpression": "amount > :min",
+  "ExpressionAttributeValues": { ":min": { "N": "100" } },
+  "Limit": 100,
+  "Segment": 0,
+  "TotalSegments": 4
+}
+```
+
+Parallel scan supported via `Segment` / `TotalSegments`.
+
+---
+
+## Batch Operations
+
+### BatchGetItem
+
+Up to 100 items across multiple tables per call.
+
+```json
+{
+  "RequestItems": {
+    "orders": {
+      "Keys": [
+        { "orderId": { "S": "order-1" }, "createdAt": { "S": "2026-05-06" } }
+      ],
+      "ProjectionExpression": "orderId, status"
+    }
+  }
+}
+```
+
+### BatchWriteItem
+
+Up to 25 put/delete requests per call.
+
+```json
+{
+  "RequestItems": {
+    "orders": [
+      { "PutRequest": { "Item": { "orderId": { "S": "order-2" }, "createdAt": { "S": "2026-05-06" }, "status": { "S": "new" } } } },
+      { "DeleteRequest": { "Key": { "orderId": { "S": "order-1" }, "createdAt": { "S": "2026-05-06" } } } }
+    ]
+  }
+}
+```
+
+---
+
+## Transactions
+
+### TransactWriteItems
+
+All-or-nothing across up to 100 items (4MB total). Supports `ConditionCheck`, `Put`, `Update`, `Delete`.
+
+```json
+{
+  "TransactItems": [
+    {
+      "ConditionCheck": {
+        "TableName": "inventory",
+        "Key": { "itemId": { "S": "widget" } },
+        "ConditionExpression": "stock > :zero",
+        "ExpressionAttributeValues": { ":zero": { "N": "0" } }
+      }
+    },
+    {
+      "Put": {
+        "TableName": "orders",
+        "Item": { "orderId": { "S": "order-123" }, "createdAt": { "S": "2026-05-06" } }
+      }
+    },
+    {
+      "Update": {
+        "TableName": "inventory",
+        "Key": { "itemId": { "S": "widget" } },
+        "UpdateExpression": "ADD stock :dec",
+        "ExpressionAttributeValues": { ":dec": { "N": "-1" } }
+      }
+    }
+  ]
+}
+```
+
+### TransactGetItems
+
+Cross-table snapshot reads up to 100 items.
+
+---
+
+## Streams
+
+### ListStreams
+
+```json
+{ "TableName": "orders" }
+```
+
+### DescribeStream
+
+```json
+{ "StreamArn": "arn:aws:dynamodb:local:000000000000:table/orders/stream/..." }
+```
+
+### GetShardIterator
+
+```json
+{
+  "StreamArn": "arn:...",
+  "ShardId": "shardId-000000000000",
+  "ShardIteratorType": "AFTER_SEQUENCE_NUMBER",
+  "SequenceNumber": "000000000000000000009"
+}
+```
+
+**Iterator types**: `TRIM_HORIZON`, `LATEST`, `AT_SEQUENCE_NUMBER`, `AFTER_SEQUENCE_NUMBER`.
+
+### GetRecords
+
+```json
+{
+  "ShardIterator": "...",
+  "Limit": 100
+}
+```
+
+**Response `Records[].dynamodb`**:
+
+| Field | Description |
+|-------|-------------|
+| `Keys` | Primary key attributes |
+| `NewImage` | Item after the operation (INSERT/MODIFY) |
+| `OldImage` | Item before the operation (MODIFY/REMOVE) |
+| `SequenceNumber` | 21-digit zero-padded integer (use for checkpointing) |
+| `StreamViewType` | Reflects table's stream view type |
+
+---
+
+## TTL
+
+### UpdateTimeToLive
+
+```json
+{
+  "TableName": "sessions",
+  "TimeToLiveSpecification": {
+    "Enabled": true,
+    "AttributeName": "expiresAt"
+  }
+}
+```
+
+Items with `expiresAt` (Unix timestamp, `N` type) older than `now` are swept every 5 minutes by the background sweeper. Swept items emit `REMOVE` stream events if streams are enabled.
+
+---
+
+## Data Types
+
+| DDB Type | Description |
+|----------|-------------|
+| `S` | String |
+| `N` | Number (stored as string, compared numerically) |
+| `B` | Binary (base64) |
+| `SS` | String Set |
+| `NS` | Number Set |
+| `BS` | Binary Set |
+| `M` | Map |
+| `L` | List |
+| `BOOL` | Boolean |
+| `NULL` | Null |
+
+---
+
+## Dashboard & Metrics
+
+| Endpoint | Description |
+|----------|-------------|
+| `GET /dashboard` | HTML dashboard with real-time metrics |
+| `GET /dashboard/metrics` | JSON metrics snapshot |
+
+See `docs/dashboard-guide.md` for the full metrics schema.
+
+---
+
+## Error Codes
+
+| Code | HTTP Status | Meaning |
+|------|-------------|---------|
+| `ConditionalCheckFailedException` | 400 | ConditionExpression evaluated to false |
+| `ResourceNotFoundException` | 400 | Table or stream not found |
+| `ResourceInUseException` | 400 | Table already exists |
+| `ValidationException` | 400 | Invalid input (missing key, bad expression, etc.) |
+| `TransactionCanceledException` | 400 | One or more TransactWriteItems conditions failed |
+| `TransactionConflictException` | 400 | Concurrent transaction conflict |

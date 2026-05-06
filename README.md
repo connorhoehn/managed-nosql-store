@@ -287,24 +287,47 @@ Example output:
 
 See `.planning/migration/websocket-gateway-playbook.md` for a full migration example.
 
+## Documentation
+
+| Doc | Description |
+|-----|-------------|
+| [API Reference](docs/api-reference.md) | All operations with request/response shapes |
+| [Streams Consumer Guide](docs/streams-consumer-guide.md) | At-least-once delivery, checkpointing, crash recovery |
+| [Dashboard Guide](docs/dashboard-guide.md) | Operational dashboard and metrics API |
+| [Benchmark Results](docs/benchmark-results.md) | Throughput + latency vs dynamodb-local |
+| [Stress Test Results](docs/stress-test-results.md) | Hot partition, high-cardinality GSI, large items |
+| [Cluster Replication Design](docs/cluster-replication-design.md) | Multi-node replication architecture |
+| [Backup & PITR Design](docs/backup-pitr-design.md) | Snapshot + WAL design |
+
+### Architecture Decision Records
+
+| ADR | Decision |
+|-----|----------|
+| [ADR-001](docs/adr/ADR-001-in-memory-storage.md) | In-memory Map storage |
+| [ADR-002](docs/adr/ADR-002-synchronous-gsi-writes.md) | Synchronous GSI writes (always 0ms lag) |
+| [ADR-003](docs/adr/ADR-003-ddb-json-wire-protocol.md) | DynamoDB JSON wire protocol compatibility |
+| [ADR-004](docs/adr/ADR-004-stream-sequence-numbers.md) | Stream sequence number design |
+| [ADR-005](docs/adr/ADR-005-in-process-cluster.md) | In-process cluster vs distributed Raft |
+
 ## Current Status
 
-**Phase 1-5 Complete** ✅  
+**Phase 1-7 Complete** ✅
 - All CRUD operations (Put/Get/Update/Delete/Query/Scan/Batch/Transact)
 - Expressions (Condition/Update/KeyCondition/Filter/Projection)
-- Indexes (GSI + LSI with all projection types)
-- Streams (projections + iterators + GetRecords + consumer guide)
+- Indexes (GSI up to 20 + LSI up to 5, all projection types)
+- Streams (projections + iterators + GetRecords + at-least-once consumer guide)
 - TTL with background sweeper
 - DDB JSON wire protocol (54 ops tested)
 - Docker image as drop-in replacement
+- Operational dashboard + metrics API
+- Benchmark harness + stress tests
+- Property-based consistency tests (1000 random seeds)
+- Multi-node in-process cluster with leader failover
 
-**Phase 6-8 In Progress**  
-- Benchmarks, stress tests, property-based tests
-- Metrics + operational dashboard
-- Multi-instance replication (Raft)
-- Backup/restore, CI/CD
-
-See task tracker for detailed status.
+**Phase 8 In Progress**
+- Backup/restore + point-in-time recovery
+- Distributed Raft consensus (production deployment path)
+- CI/CD pipeline
 
 ## License
 
