@@ -117,32 +117,32 @@ describe('PITR — WAL-based point-in-time restore', () => {
     fs.rmSync(walDir, { recursive: true, force: true });
   });
 
-  it('restoreToTime recovers state at arbitrary past timestamp', () => {
+  afterEach(async () => {
+    await wal.close();
+  });
+
+  it('restoreToTime recovers state at arbitrary past timestamp', async () => {
     const store = makeStore();
 
     // T0: write items 0-9, take snapshot
     for (let i = 0; i < 10; i++) {
       const item = { orderId: { S: `order-${i}` }, ts: { N: String(1000 + i) }, v: { N: String(i) } };
       putItem(store, { tableName: 'orders', item });
-      wal.recordPut('orders', item);
+      await wal.recordPut('orders', item);
     }
     const snap = mgr.createSnapshot(store);
     const t0 = snap.timestamp;
 
     // T1: write items 10-19 after snapshot
-    const t1 = t0 + 1000;
     for (let i = 10; i < 20; i++) {
       const item = { orderId: { S: `order-${i}` }, ts: { N: String(1000 + i) }, v: { N: String(i) } };
-      wal.recordPut('orders', item);
-      // Simulate items written at t1
-      (wal as any).walPath; // just to confirm object exists
+      await wal.recordPut('orders', item);
     }
-    // Manually backdate the WAL entries for items 10-19
-    const entries = wal.readEntries();
+    const entries = await wal.readEntries();
     expect(entries.length).toBeGreaterThanOrEqual(10);
 
     // T2: restore to t0 (snapshot time) — should only have items 0-9
-    const restoredAtT0 = wal.restoreToTime(t0, mgr);
+    const restoredAtT0 = await wal.restoreToTime(t0, mgr);
     for (let i = 0; i < 10; i++) {
       const item = getItem(restoredAtT0, {
         tableName: 'orders',
@@ -152,22 +152,21 @@ describe('PITR — WAL-based point-in-time restore', () => {
     }
   });
 
-  it('restoreToTime replays WAL entries after snapshot', () => {
+  it('restoreToTime replays WAL entries after snapshot', async () => {
     const store = makeStore();
 
     // Snapshot with 5 items
     for (let i = 0; i < 5; i++) {
       putItem(store, { tableName: 'orders', item: { orderId: { S: `o${i}` }, ts: { N: '1' }, v: { N: String(i) } } });
     }
-    const snap = mgr.createSnapshot(store);
-    const afterSnap = snap.timestamp + 1;
+    mgr.createSnapshot(store);
 
     // WAL: 3 more items added after snapshot
     for (let i = 5; i < 8; i++) {
-      wal.recordPut('orders', { orderId: { S: `o${i}` }, ts: { N: '1' }, v: { N: String(i) } });
+      await wal.recordPut('orders', { orderId: { S: `o${i}` }, ts: { N: '1' }, v: { N: String(i) } });
     }
 
-    const restored = wal.restoreToTime(Date.now(), mgr);
+    const restored = await wal.restoreToTime(Date.now(), mgr);
     // All 8 items visible (5 from snapshot + 3 from WAL)
     for (let i = 0; i < 8; i++) {
       const item = getItem(restored, { tableName: 'orders', key: { orderId: { S: `o${i}` }, ts: { N: '1' } } });
@@ -175,28 +174,28 @@ describe('PITR — WAL-based point-in-time restore', () => {
     }
   });
 
-  it('restoreToTime throws when no snapshot exists before target time', () => {
+  it('restoreToTime throws when no snapshot exists before target time', async () => {
     // Create snapshot but target a time before it
     const store = makeStore();
     mgr.createSnapshot(store);
-    expect(() => wal.restoreToTime(0, mgr)).toThrow('No snapshot found');
+    await expect(wal.restoreToTime(0, mgr)).rejects.toThrow('No snapshot found');
   });
 
-  it('pruneOldEntries removes stale WAL entries', () => {
-    // Write an entry with an ancient timestamp directly
-    const walPath = path.join(walDir, 'wal.jsonl');
-    const ancientEntry = JSON.stringify({
+  it('pruneOldEntries removes stale WAL entries', async () => {
+    // Append an ancient entry through the WAL API (raw JSON-line writes
+    // don't fit the WAL envelope anymore now that it carries an LSN +
+    // checksum — but the public API supports an explicit timestamp).
+    await wal.append({
       timestamp: 1000, // epoch ms — extremely old
       tableName: 'orders',
       op: 'PUT',
       item: { orderId: { S: 'old' }, ts: { N: '1' } },
     });
-    fs.writeFileSync(walPath, ancientEntry + '\n', 'utf8');
-    wal.recordPut('orders', { orderId: { S: 'new' }, ts: { N: '2' } });
+    await wal.recordPut('orders', { orderId: { S: 'new' }, ts: { N: '2' } });
 
-    const pruned = wal.pruneOldEntries();
+    const pruned = await wal.pruneOldEntries();
     expect(pruned).toBe(1); // The ancient one
-    const remaining = wal.readEntries();
+    const remaining = await wal.readEntries();
     expect(remaining).toHaveLength(1);
     expect((remaining[0].item as any).orderId.S).toBe('new');
   });
