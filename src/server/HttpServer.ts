@@ -3,7 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import { ItemStore } from '../store/ItemStore';
 import { dispatch } from './handlers';
-import { LocalMetrics, OperationName } from '../metrics/LocalMetrics';
+import { StoreMetrics, OperationName } from '../metrics/StoreMetrics';
 import {
   RequestThrottle,
   RequestThrottleConfig,
@@ -64,13 +64,13 @@ export class HttpServer {
   private server: http.Server;
   private store: ItemStore;
   private sweepTimer: ReturnType<typeof setInterval> | undefined;
-  readonly metrics: LocalMetrics;
+  readonly metrics: StoreMetrics;
   private readonly throttle: RequestThrottle;
   private readonly bodyLimits: RequestBodyLimits;
 
   constructor(store?: ItemStore, private options: HttpServerOptions = {}) {
     this.store = store ?? new ItemStore();
-    this.metrics = new LocalMetrics();
+    this.metrics = new StoreMetrics();
     const envCfg = loadThrottleConfigFromEnv();
     const cfg: RequestThrottleConfig = { ...envCfg, ...(options.throttle ?? {}) };
     this.throttle = new RequestThrottle(cfg);
@@ -268,7 +268,7 @@ export class HttpServer {
   }
 
   private serveMetrics(res: http.ServerResponse): void {
-    const snap = this.metrics.snapshot();
+    const snap = this.metrics.dashboardSnapshot();
     res.writeHead(200, {
       'Content-Type': 'application/json',
       'Access-Control-Allow-Origin': '*',
