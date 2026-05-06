@@ -20,56 +20,34 @@
 
 import { HybridLogicalClock } from 'distributed-core';
 import type { HLCTimestamp } from 'distributed-core';
+// `LWWRegister` isn't re-exported from the package root; pull it via the
+// `./dist/*` wildcard subpath export (see distributed-core/package.json).
+import { LWWRegister } from 'distributed-core/dist/crdt/LWWRegister';
 import type { DurableItemStore } from '../store/DurableItemStore';
 import type { Item, Key, AttributeValue } from '../types';
 
 /**
- * Simple LWW (Last-Write-Wins) Register for conflict resolution.
- * Uses HybridLogicalClock for total ordering of concurrent writes.
+ * Convert a local `bigint` timestamp (the historical type used by this
+ * scaffolding) into the upstream `LWWRegister`'s `number` timestamp.
+ *
+ * Audit handoff S-2 in `docs/audits/2026-05-06-cluster-distributed-core-audit.md`
+ * flags the type mismatch between this module's `bigint` ts and
+ * distributed-core's `number` ts (and `HLCTimestamp.l: number`). Until
+ * upstream offers a generic `LWWRegister<T, TS extends number | bigint>`,
+ * we narrow at the boundary. This is safe in practice — HLC physical-time
+ * components are Unix-ms `number`s and never exceed `Number.MAX_SAFE_INTEGER`.
  */
-class LWWRegister<T> {
-  private value: T;
-  private timestamp: bigint;
-  private nodeId: string;
-
-  constructor(initialValue: T, timestamp: bigint, nodeId: string) {
-    this.value = initialValue;
-    this.timestamp = timestamp;
-    this.nodeId = nodeId;
-  }
-
-  /**
-   * Update with new value and timestamp.
-   * Returns true if update was accepted (newer timestamp wins).
-   */
-  update(newValue: T, newTimestamp: bigint, sourceNode: string): boolean {
-    if (newTimestamp > this.timestamp) {
-      this.value = newValue;
-      this.timestamp = newTimestamp;
-      this.nodeId = sourceNode;
-      return true;
-    } else if (newTimestamp === this.timestamp) {
-      // Tie-break by node ID (lexicographic)
-      if (sourceNode > this.nodeId) {
-        this.value = newValue;
-        this.nodeId = sourceNode;
-        return true;
-      }
-    }
-    return false;
-  }
-
-  getValue(): T {
-    return this.value;
-  }
-
-  getTimestamp(): bigint {
-    return this.timestamp;
-  }
+function bigintTsToNumber(ts: bigint): number {
+  // `Number(bigint)` is exact below 2^53; HLC ms-since-epoch is well under that.
+  return Number(ts);
 }
 
 /**
  * Per-attribute LWW conflict resolution for DynamoDB items.
+ *
+ * Wraps one upstream {@link LWWRegister} per attribute so that we get
+ * the upstream `(ts, nodeId)` tie-break, the `Crdt<S,V>` interface
+ * conformance, and the versioned wire encode/decode for free.
  */
 class ItemLWWState {
   private attributes: Map<string, LWWRegister<AttributeValue>>;
@@ -83,23 +61,32 @@ class ItemLWWState {
    */
   merge(item: Item, timestamp: bigint, sourceNode: string): Item {
     const merged: Item = {};
+    const ts = bigintTsToNumber(timestamp);
 
     // Merge incoming attributes
     for (const [attrName, attrValue] of Object.entries(item)) {
       let register = this.attributes.get(attrName);
       if (!register) {
-        register = new LWWRegister(attrValue, timestamp, sourceNode);
+        register = new LWWRegister<AttributeValue>(sourceNode);
         this.attributes.set(attrName, register);
-      } else {
-        register.update(attrValue, timestamp, sourceNode);
       }
-      merged[attrName] = register.getValue();
+      // Use a state-merge so the writer's nodeId (sourceNode) is what
+      // participates in the (ts, nodeId) tiebreak — `set()` would stamp
+      // the local replica's nodeId instead.
+      register.merge({ v: attrValue, ts, node: sourceNode });
+      const winner = register.get();
+      if (winner !== null) {
+        merged[attrName] = winner;
+      }
     }
 
     // Include local attributes not in incoming item
     for (const [attrName, register] of this.attributes.entries()) {
       if (!(attrName in merged)) {
-        merged[attrName] = register.getValue();
+        const v = register.get();
+        if (v !== null) {
+          merged[attrName] = v;
+        }
       }
     }
 
@@ -109,7 +96,10 @@ class ItemLWWState {
   getItem(): Item {
     const item: Item = {};
     for (const [attrName, register] of this.attributes.entries()) {
-      item[attrName] = register.getValue();
+      const v = register.get();
+      if (v !== null) {
+        item[attrName] = v;
+      }
     }
     return item;
   }
