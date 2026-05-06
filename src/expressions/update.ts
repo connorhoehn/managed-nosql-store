@@ -12,14 +12,47 @@ function resolveValue(placeholder: string, ctx: ExpressionContext): AttributeVal
   return v;
 }
 
+function isNumberAttr(v: AttributeValue | undefined): v is { N: string } {
+  return !!v && typeof v === 'object' && 'N' in v;
+}
+
 function addNumbers(a: AttributeValue, b: AttributeValue): AttributeValue {
-  if (!('N' in a) || !('N' in b)) throw new ValidationException('ADD on non-numeric value');
+  if (!isNumberAttr(a) || !isNumberAttr(b)) {
+    throw new ValidationException('Arithmetic on non-numeric value');
+  }
   return { N: String(parseFloat(a.N) + parseFloat(b.N)) };
 }
 
+function subtractNumbers(a: AttributeValue, b: AttributeValue): AttributeValue {
+  if (!isNumberAttr(a) || !isNumberAttr(b)) {
+    throw new ValidationException('Arithmetic on non-numeric value');
+  }
+  return { N: String(parseFloat(a.N) - parseFloat(b.N)) };
+}
+
+/**
+ * Find the index of `op` in `s` at paren-depth 0. Returns -1 if not found.
+ * Used so that arithmetic operators inside `if_not_exists(a, b)` aren't matched.
+ */
+function findTopLevel(s: string, op: '+' | '-'): number {
+  let depth = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (c === '(') depth++;
+    else if (c === ')') depth--;
+    else if (depth === 0 && c === op) return i;
+  }
+  return -1;
+}
+
 function resolveOperand(token: string, item: Item, ctx: ExpressionContext): AttributeValue {
-  if (token.startsWith(':')) return resolveValue(token, ctx);
-  return item[resolveName(token, ctx)] as AttributeValue;
+  const t = token.trim();
+  // function call inside an operand: only if_not_exists / list_append are valid
+  if (/^[a-z_]+\(/i.test(t)) {
+    return resolveSetValue(t, item, ctx);
+  }
+  if (t.startsWith(':')) return resolveValue(t, ctx);
+  return item[resolveName(t, ctx)] as AttributeValue;
 }
 
 /** Parse and apply a DDB UpdateExpression against item (mutates a copy). */
@@ -68,42 +101,53 @@ function applySet(body: string, item: Item, ctx: ExpressionContext): void {
   }
 }
 
-function resolveSetValue(raw: string, item: Item, ctx: ExpressionContext): AttributeValue {
+function resolveSetValue(rawIn: string, item: Item, ctx: ExpressionContext): AttributeValue {
+  const raw = rawIn.trim();
+
+  // Arithmetic must be parsed BEFORE function-call patterns, but only when the
+  // operator is at paren-depth 0 — otherwise `if_not_exists(a, :b) + :c` gets
+  // mis-split as `if_not_exists(a` + ` :b) + :c`, which triggers the
+  // 'Cannot use in operator on undefined' crash (Bug A from shadow recon).
+  const plusAt = findTopLevel(raw, '+');
+  if (plusAt >= 0) {
+    const a = resolveOperand(raw.slice(0, plusAt), item, ctx);
+    const b = resolveOperand(raw.slice(plusAt + 1), item, ctx);
+    return addNumbers(a, b);
+  }
+  const minusAt = findTopLevel(raw, '-');
+  if (minusAt > 0) {
+    // require >0 so a leading '-' on a number isn't treated as binary minus
+    const a = resolveOperand(raw.slice(0, minusAt), item, ctx);
+    const b = resolveOperand(raw.slice(minusAt + 1), item, ctx);
+    return subtractNumbers(a, b);
+  }
+
   // if_not_exists(path, value)
-  const ifMatch = raw.match(/^if_not_exists\(([^,]+),\s*([^)]+)\)$/);
+  const ifMatch = raw.match(/^if_not_exists\(\s*([^,]+?)\s*,\s*(.+)\s*\)$/i);
   if (ifMatch) {
     const path = resolveName(ifMatch[1].trim(), ctx);
     const fallback = resolveOperand(ifMatch[2].trim(), item, ctx);
     return item[path] ?? fallback;
   }
   // list_append(a, b)
-  const listMatch = raw.match(/^list_append\(([^,]+),\s*([^)]+)\)$/);
+  const listMatch = raw.match(/^list_append\(\s*(.+?)\s*,\s*(.+)\s*\)$/i);
   if (listMatch) {
     const a = resolveOperand(listMatch[1].trim(), item, ctx);
     const b = resolveOperand(listMatch[2].trim(), item, ctx);
-    if (!('L' in a) || !('L' in b)) throw new ValidationException('list_append requires List type');
+    if (!a || !('L' in a) || !b || !('L' in b)) {
+      throw new ValidationException('list_append requires List type');
+    }
     return { L: [...a.L, ...b.L] };
   }
-  // arithmetic: operand + operand or operand - operand
-  const addMatch = raw.match(/^(.+?)\s*\+\s*(.+)$/);
-  if (addMatch) {
-    const a = resolveOperand(addMatch[1].trim(), item, ctx);
-    const b = resolveOperand(addMatch[2].trim(), item, ctx);
-    return addNumbers(a, b);
-  }
-  const subMatch = raw.match(/^(.+?)\s*-\s*(.+)$/);
-  if (subMatch) {
-    const a = resolveOperand(subMatch[1].trim(), item, ctx);
-    const b = resolveOperand(subMatch[2].trim(), item, ctx);
-    if (!('N' in a) || !('N' in b)) throw new ValidationException('Subtraction requires Number type');
-    return { N: String(parseFloat(a.N) - parseFloat(b.N)) };
-  }
+
   return resolveOperand(raw, item, ctx);
 }
 
 function applyRemove(body: string, item: Item, ctx: ExpressionContext): void {
   for (const raw of splitOnCommas(body)) {
-    delete item[resolveName(raw.trim(), ctx)];
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    delete item[resolveName(trimmed, ctx)];
   }
 }
 
