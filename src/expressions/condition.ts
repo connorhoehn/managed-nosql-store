@@ -167,8 +167,9 @@ class ConditionParser {
     const lhVal = this.parseOperand();
 
     const op = this.peek();
-    if (!op || op.type !== 'OP') throw new ValidationException(`Expected operator, got: ${op?.value}`);
-    const opStr = op.value;
+    const isOp = op && (op.type === 'OP' || op.value === 'BETWEEN' || op.value === 'IN');
+    if (!isOp) throw new ValidationException(`Expected operator, got: ${op?.value}`);
+    const opStr = op!.value;
     this.consume();
 
     if (opStr === 'BETWEEN') {
@@ -245,9 +246,11 @@ class ConditionParser {
     if (!t) throw new ValidationException('Unexpected end of expression');
     return t;
   }
-  private expect(value: string): void {
+  private expect(typeOrValue: string): void {
     const t = this.consume();
-    if (t.value !== value) throw new ValidationException(`Expected '${value}', got '${t.value}'`);
+    if (t.type !== typeOrValue && t.value !== typeOrValue) {
+      throw new ValidationException(`Expected '${typeOrValue}', got '${t.value}'`);
+    }
   }
 }
 

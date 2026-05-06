@@ -81,11 +81,12 @@ describe('Scan', () => {
   it('parallel scan — two segments cover all items without overlap', () => {
     const seg0 = scan(store, { tableName: 'items', segment: 0, totalSegments: 2 });
     const seg1 = scan(store, { tableName: 'items', segment: 1, totalSegments: 2 });
-    const pks0 = seg0.items.map(i => JSON.stringify(i['pk']));
-    const pks1 = seg1.items.map(i => JSON.stringify(i['pk']));
-    const all = new Set([...pks0, ...pks1]);
-    expect(all.size).toBe(pks0.length + pks1.length); // no overlap
-    expect(seg0.items.length + seg1.items.length).toBe(5);
+    // Use composite key (pk+sk) so items with the same pk are still unique
+    const keys0 = seg0.items.map(i => JSON.stringify([i['pk'], i['sk']]));
+    const keys1 = seg1.items.map(i => JSON.stringify([i['pk'], i['sk']]));
+    const all = new Set([...keys0, ...keys1]);
+    expect(all.size).toBe(keys0.length + keys1.length); // no overlap
+    expect(seg0.items.length + seg1.items.length).toBe(5); // full coverage
   });
 
   it('parallel scan — segment only required with totalSegments', () => {
