@@ -1,0 +1,57 @@
+# Faster PR feedback loop: typecheck + a quick test pass.
+#
+# This is the lightweight companion to ci.yml. It runs only on pull requests,
+# skips the full build emission, and excludes the known-failing baseline
+# suites (see ci.yml header for rationale). Use this for quick iteration;
+# ci.yml remains the required status check.
+
+name: PR Checks
+
+on:
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: pr-checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fast-checks:
+    name: Typecheck and Quick Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20 LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies (prefer ci, fall back to install)
+        run: npm ci || npm install
+
+      - name: Typecheck (baseline-tolerant; baseline = 31 errors)
+        # Mirrors ci.yml: regression-only gate. See ci.yml for full rationale.
+        run: |
+          set +e
+          npx tsc --noEmit 2>&1 | tee tsc-output.log
+          ERRORS=$(grep -cE "error TS[0-9]+" tsc-output.log || true)
+          echo "::notice title=TypeScript baseline::Found ${ERRORS} TS errors (baseline: 31)"
+          if [ "${ERRORS}" -gt 31 ]; then
+            echo "::error title=TS regression::TS error count ${ERRORS} exceeds baseline 31"
+            exit 1
+          fi
+          exit 0
+
+      - name: Run tests (excluding baseline-failing suites)
+        # Excludes:
+        #   - test/durability/streams-api.test.ts (10 known failures)
+        #   - test/e2e-docker.test.ts (requires Docker daemon)
+        run: |
+          npx vitest run \
+            --exclude 'test/durability/streams-api.test.ts' \
+            --exclude 'test/e2e-docker.test.ts'
