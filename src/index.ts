@@ -14,6 +14,12 @@ export { evaluateCondition } from './expressions/condition';
 export { applyUpdateExpression } from './expressions/update';
 export { parseKeyCondition } from './expressions/key-condition';
 export { TTLSweeper, type TTLSweeperConfig } from './ttl/TTLSweeper';
+export {
+  AntiEntropySweeper,
+  type AntiEntropySweeperOptions,
+  type AntiEntropyDivergence,
+  ItemStoreKVAdapter,
+} from './cluster/antientropy';
 export { DistributedRaftNode, createRaftNodeFromEnv } from './cluster/raft';
 export type { DistributedRaftNodeConfig, RaftNodeRole } from './cluster/raft';
 export { DynamoStateMachine } from './cluster/raft';
