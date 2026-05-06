@@ -89,15 +89,23 @@ export function query(store: ItemStore, input: QueryInput): QueryOutput {
     });
   }
 
-  const scannedCount = candidates.length;
-  if (filterExpression) {
-    candidates = candidates.filter(item => evaluateCondition(filterExpression, item, ctx));
-  }
+  // DynamoDB semantics: Limit bounds items EXAMINED (pre-filter), not just returned.
+  //   - No FilterExpression: ScannedCount == Count == min(matches, Limit)
+  //   - With FilterExpression: ScannedCount = items examined (≤ Limit); Count = items kept (≤ ScannedCount)
+  // Cap at `limit` BEFORE applying FilterExpression so ScannedCount never exceeds Limit.
+  // Ref: https://docs.aws.amazon.com/amazondynamodb/latest/APIReference/API_Query.html
+  // (mirrors amazon/dynamodb-local; previously ScannedCount could exceed Limit.)
+  const totalAvailable = candidates.length;
+  const examined = limit !== undefined ? candidates.slice(0, limit) : candidates;
+  const scannedCount = examined.length;
+
+  candidates = filterExpression
+    ? examined.filter(item => evaluateCondition(filterExpression, item, ctx))
+    : examined;
 
   let lastEvaluatedKey: Key | undefined;
-  if (limit !== undefined && candidates.length > limit) {
-    candidates = candidates.slice(0, limit);
-    const last = candidates[candidates.length - 1];
+  if (limit !== undefined && totalAvailable > limit) {
+    const last = examined[examined.length - 1];
     if (last) lastEvaluatedKey = store.extractKey(tableName, last);
   }
 

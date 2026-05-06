@@ -150,4 +150,85 @@ describe('Query', () => {
     expect(out.items[0]['author']).toBeUndefined();
     expect(out.items[0]['roomId']).toBeDefined();
   });
+
+  // --- DynamoDB ScannedCount/Limit parity (regression for shadow-recon bug) ---
+  // DDB: ScannedCount is items examined PRE-filter, but BOTH ScannedCount and Count
+  // are bounded by Limit. amazon/dynamodb-local caps ScannedCount at Limit.
+  // Ref: https://docs.aws.amazon.com/amazondynamodb/latest/APIReference/API_Query.html
+  describe('ScannedCount honors Limit (DDB parity)', () => {
+    it('Limit + no filter: ScannedCount == Count == Limit', () => {
+      const out = query(store, {
+        tableName: 'posts',
+        keyConditionExpression: 'roomId = :r',
+        expressionAttributeValues: { ':r': { S: 'room1' } },
+        limit: 3,
+      });
+      expect(out.scannedCount).toBe(3);
+      expect(out.count).toBe(3);
+      expect(out.scannedCount).toBeLessThanOrEqual(3);
+    });
+
+    it('Limit + filter that drops items: ScannedCount == Limit, Count <= ScannedCount', () => {
+      // 5 room1 items: alice, bob, alice, carol, alice. Limit=3 examines first 3
+      // (alice, bob, alice); filter keeps alice -> Count=2, ScannedCount=3.
+      const out = query(store, {
+        tableName: 'posts',
+        keyConditionExpression: 'roomId = :r',
+        filterExpression: 'author = :a',
+        expressionAttributeValues: { ':r': { S: 'room1' }, ':a': { S: 'alice' } },
+        limit: 3,
+      });
+      expect(out.scannedCount).toBe(3);
+      expect(out.count).toBe(2);
+      expect(out.count).toBeLessThanOrEqual(out.scannedCount);
+    });
+
+    it('Limit + filter that keeps all items: ScannedCount == Count == Limit', () => {
+      const out = query(store, {
+        tableName: 'posts',
+        keyConditionExpression: 'roomId = :r',
+        filterExpression: 'score >= :s',
+        expressionAttributeValues: { ':r': { S: 'room1' }, ':s': { N: '0' } },
+        limit: 4,
+      });
+      expect(out.scannedCount).toBe(4);
+      expect(out.count).toBe(4);
+    });
+
+    it('No Limit + filter: ScannedCount = matches, Count = post-filter', () => {
+      const out = query(store, {
+        tableName: 'posts',
+        keyConditionExpression: 'roomId = :r',
+        filterExpression: 'author = :a',
+        expressionAttributeValues: { ':r': { S: 'room1' }, ':a': { S: 'alice' } },
+      });
+      expect(out.scannedCount).toBe(5);
+      expect(out.count).toBe(3);
+    });
+
+    it('Limit larger than matches: ScannedCount = matches, no LastEvaluatedKey', () => {
+      const out = query(store, {
+        tableName: 'posts',
+        keyConditionExpression: 'roomId = :r',
+        expressionAttributeValues: { ':r': { S: 'room1' } },
+        limit: 100,
+      });
+      expect(out.scannedCount).toBe(5);
+      expect(out.count).toBe(5);
+      expect(out.lastEvaluatedKey).toBeUndefined();
+    });
+
+    it('Limit + filter that drops everything: ScannedCount == Limit, Count == 0, LastEvaluatedKey set', () => {
+      const out = query(store, {
+        tableName: 'posts',
+        keyConditionExpression: 'roomId = :r',
+        filterExpression: 'author = :a',
+        expressionAttributeValues: { ':r': { S: 'room1' }, ':a': { S: 'nobody' } },
+        limit: 2,
+      });
+      expect(out.scannedCount).toBe(2);
+      expect(out.count).toBe(0);
+      expect(out.lastEvaluatedKey).toBeDefined();
+    });
+  });
 });
