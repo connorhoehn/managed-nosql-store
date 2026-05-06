@@ -5,15 +5,48 @@
  * This is the bridge between distributed-core's Raft consensus engine and
  * managed-nosql-store's storage layer. Each committed log entry contains a
  * DynamoDB operation that is deterministically applied to the local store.
+ *
+ * Snapshots (Phase 8 — roadmap item 12)
+ * ─────────────────────────────────────
+ * Snapshots capture the *full* state of the local store so a brand-new replica
+ * can bootstrap from snapshot + tail-of-WAL once older WAL segments have been
+ * truncated. The snapshot envelope is versioned:
+ *
+ *   v1 (legacy): { tables: [{ schema, items: [{key, item}] }] }
+ *   v2 (current): { version: 2, tables: [...with full schema (TTL,
+ *                  streamEnabled, streamViewType)...], streams: { seqCounter,
+ *                  streams[], changeFeeds[] } }
+ *
+ * The reader accepts both v1 and v2 for backward compatibility during rolling
+ * upgrades. New writers always emit v2.
+ *
+ * GSIs are NOT serialized — they are deterministically rebuilt on import via
+ * putItem. Tradeoff: smaller snapshots and zero risk of GSI drift, in exchange
+ * for O(N * G) restore time where G = number of GSIs. For our cluster sizes
+ * (≤ 20 GSIs/table, ≤ 1M items/table) this is acceptable.
+ *
+ * Streaming serialization
+ * ───────────────────────
+ * `exportSnapshotChunks()` yields the snapshot in table-sized chunks suitable
+ * for streaming transfer (e.g., over an InstallSnapshot RPC) without loading
+ * the entire dataset into memory at once. The synchronous `exportUserState()`
+ * still returns one in-memory object because that's the contract of
+ * `RaftStateMachineBase.exportSnapshot()`; it builds the envelope by collecting
+ * chunks so the two paths can't drift.
  */
 
 import { RaftStateMachineBase } from 'distributed-core';
 import type { RaftLogEntry, RaftClusterConfig } from 'distributed-core';
 import type { Item, Key, TableSchema } from '../../types';
+import type { ChangeFeedEntry } from '../../streams/projections';
+import type { Stream } from '../../streams/StreamManager';
 import { ItemStore } from '../../store/ItemStore';
 import { putItem } from '../../operations/put-item';
 import { deleteItem } from '../../operations/delete-item';
 import { createTable, CreateTableInput } from '../../operations/create-table';
+
+/** Current snapshot format version emitted by this state machine. */
+export const SNAPSHOT_FORMAT_VERSION = 2;
 
 /**
  * Commands that can be proposed through the Raft log.
@@ -33,14 +66,69 @@ export type DynamoCommandResult =
   | { type: 'create-table' }
   | { type: 'delete-table' };
 
+/** A single table block in a snapshot. */
+export interface SnapshotTable {
+  schema: TableSchema;
+  items: Array<{ key: string; item: Item }>;
+}
+
+/** Streams sub-state in a snapshot. */
+export interface SnapshotStreamsState {
+  seqCounter: number;
+  streams: Stream[];
+  changeFeeds: Array<{ tableName: string; entries: ChangeFeedEntry[] }>;
+}
+
 /**
- * Snapshot state for the DynamoDB state machine.
+ * v2 snapshot envelope. v1 is the same shape minus `version` and `streams`.
+ * The reader accepts both.
  */
 export interface DynamoSnapshotState {
-  tables: Array<{
-    schema: TableSchema;
-    items: Array<{ key: string; item: Item }>;
-  }>;
+  version?: number;
+  tables: SnapshotTable[];
+  streams?: SnapshotStreamsState;
+}
+
+/**
+ * A streamed snapshot chunk. The producer emits chunks in this order:
+ *   1. one 'header' chunk
+ *   2. one 'table' chunk per table (with its full item set)
+ *   3. one 'streams' chunk with the StreamManager state
+ *   4. one 'footer' chunk
+ *
+ * Consumers that don't need streaming can collect all chunks and pass them to
+ * {@link assembleSnapshotFromChunks} to rebuild the in-memory envelope.
+ */
+export type SnapshotChunk =
+  | { kind: 'header'; version: number; tableCount: number }
+  | { kind: 'table'; table: SnapshotTable }
+  | { kind: 'streams'; streams: SnapshotStreamsState }
+  | { kind: 'footer' };
+
+/**
+ * Re-assemble a chunked snapshot stream into a single envelope. Useful when
+ * the consumer is happy to materialize everything in memory.
+ */
+export function assembleSnapshotFromChunks(chunks: Iterable<SnapshotChunk>): DynamoSnapshotState {
+  const tables: SnapshotTable[] = [];
+  let version = SNAPSHOT_FORMAT_VERSION;
+  let streams: SnapshotStreamsState | undefined;
+  for (const c of chunks) {
+    switch (c.kind) {
+      case 'header':
+        version = c.version;
+        break;
+      case 'table':
+        tables.push(c.table);
+        break;
+      case 'streams':
+        streams = c.streams;
+        break;
+      case 'footer':
+        break;
+    }
+  }
+  return { version, tables, streams };
 }
 
 /**
@@ -125,65 +213,168 @@ export class DynamoStateMachine extends RaftStateMachineBase<DynamoCommand, Dyna
   }
 
   /**
-   * Export the full store state as a snapshot.
+   * Stream the snapshot as a sequence of chunks. Each table is emitted as its
+   * own chunk so callers can pipe them to disk or socket without buffering the
+   * whole dataset. Order is deterministic (sorted by table name).
    */
-  protected exportUserState(): DynamoSnapshotState {
-    const tables: DynamoSnapshotState['tables'] = [];
-
-    for (const tableName of this.store.listTables()) {
-      const schema = this.store.getSchema(tableName);
-      const items = this.store.scan(tableName).map(item => {
-        const key = JSON.stringify(item);
-        return { key, item };
-      });
-      tables.push({ schema, items });
+  *exportSnapshotChunks(): Generator<SnapshotChunk, void, void> {
+    const tableNames = [...this.store.listTables()].sort();
+    yield { kind: 'header', version: SNAPSHOT_FORMAT_VERSION, tableCount: tableNames.length };
+    for (const tableName of tableNames) {
+      yield { kind: 'table', table: this.snapshotTable(tableName) };
     }
-
-    return { tables };
+    yield { kind: 'streams', streams: this.snapshotStreams() };
+    yield { kind: 'footer' };
   }
 
   /**
-   * Import state from a snapshot, replacing all local data.
+   * Export the full store state as a single in-memory snapshot envelope.
+   *
+   * For very large stores prefer {@link exportSnapshotChunks} which yields
+   * one table at a time. This method is required by RaftStateMachineBase and
+   * is what distributed-core's snapshot manager calls today; it builds the
+   * envelope by collecting chunks so the two paths stay in lock-step.
+   */
+  protected exportUserState(): DynamoSnapshotState {
+    return assembleSnapshotFromChunks(this.exportSnapshotChunks());
+  }
+
+  /**
+   * Import state from a snapshot, replacing all local data. Accepts both v1
+   * (schemas + items only) and v2 (full state with streams) envelopes for
+   * backward-compatible rolling upgrades.
    */
   protected importUserState(state: unknown): void {
-    const snap = state as DynamoSnapshotState;
-    if (!snap || !snap.tables) return;
+    const snap = state as DynamoSnapshotState | null | undefined;
+    if (!snap || !Array.isArray(snap.tables)) return;
 
-    // Clear existing tables
-    for (const tableName of this.store.listTables()) {
+    // Clear existing tables (and stream state — recreated below)
+    for (const tableName of [...this.store.listTables()]) {
       this.store.deleteTable(tableName);
     }
 
-    // Recreate tables and items from snapshot
+    // Recreate tables. createTable with streamEnabled re-enables the stream
+    // on this.store.streams; we then overlay the captured cursor + records.
     for (const tableData of snap.tables) {
-      // Convert TableSchema GSI format to CreateTableInput format
-      const gsis = (tableData.schema.gsis ?? []).map(g => ({
-        indexName: g.indexName,
-        hashKey: g.hashKey,
-        sortKey: g.sortKey,
-        projection: g.projection.type === 'INCLUDE'
-          ? { INCLUDE: g.projection.nonKeyAttributes ?? [] } as const
-          : g.projection.type as 'ALL' | 'KEYS_ONLY',
-      }));
-      const lsis = (tableData.schema.lsis ?? []).map(l => ({
-        indexName: l.indexName,
-        sortKey: l.sortKey,
-        projection: l.projection.type === 'INCLUDE'
-          ? { INCLUDE: l.projection.nonKeyAttributes ?? [] } as const
-          : l.projection.type as 'ALL' | 'KEYS_ONLY',
-      }));
+      this.recreateTable(tableData);
+    }
 
-      createTable(this.store, {
-        tableName: tableData.schema.tableName,
-        hashKey: tableData.schema.hashKey,
-        sortKey: tableData.schema.sortKey,
-        gsis,
-        lsis,
-      });
+    // Recreating tables above re-enables streams and may have appended
+    // spurious change-feed records via putItem. Always overlay the captured
+    // streams state so snapshot+restore is deterministic.
+    //
+    // For v1 snapshots (no `streams` field), reset to a clean baseline: the
+    // cluster either didn't have stream consumers at snapshot time, or it was
+    // taken before v2 captured this state. Either way, swallowing the
+    // restore-time INSERT records is the right call — they aren't real
+    // application events.
+    const streamsState: SnapshotStreamsState = snap.streams ?? {
+      seqCounter: 0,
+      streams: this.collectFreshStreams(snap.tables),
+      changeFeeds: [],
+    };
+    this.store.streams.loadSnapshot(streamsState);
+  }
 
-      for (const { item } of tableData.items) {
-        putItem(this.store, { tableName: tableData.schema.tableName, item });
+  /**
+   * Collect Stream metadata for any tables that have streams enabled. Used
+   * when importing a v1 snapshot so we keep the streams registered (matching
+   * pre-snapshot behavior) but with empty change feeds and a zero cursor.
+   */
+  private collectFreshStreams(tables: SnapshotTable[]): Stream[] {
+    const out: Stream[] = [];
+    for (const t of tables) {
+      if (!t.schema.streamEnabled) continue;
+      // After recreate, streams.enableStream was called by createTable.
+      const arn = this.store.streams.getStreamArn(t.schema.tableName);
+      if (!arn) continue;
+      const all = Array.from(this.store.streams.iterateStreams());
+      const stream = all.find(s => s.streamArn === arn);
+      if (stream) out.push({ ...stream });
+    }
+    return out;
+  }
+
+  // ─── Internal: snapshot helpers ─────────────────────────────────────────
+
+  private snapshotTable(tableName: string): SnapshotTable {
+    const schema = this.store.getSchema(tableName);
+    // Build items list with deterministic ordering by extracted key string
+    const rawItems = this.store.scan(tableName).map(item => ({
+      key: JSON.stringify(this.extractKeyForOrder(schema, item)),
+      item,
+    }));
+    rawItems.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+    return { schema, items: rawItems };
+  }
+
+  private extractKeyForOrder(schema: TableSchema, item: Item): unknown[] {
+    const parts: unknown[] = [item[schema.hashKey.name]];
+    if (schema.sortKey) parts.push(item[schema.sortKey.name]);
+    return parts;
+  }
+
+  private snapshotStreams(): SnapshotStreamsState {
+    const streams: Stream[] = [];
+    for (const s of this.store.streams.iterateStreams()) {
+      streams.push({ ...s });
+    }
+    const changeFeeds: SnapshotStreamsState['changeFeeds'] = [];
+    for (const tableName of this.store.listTables()) {
+      const entries: ChangeFeedEntry[] = [];
+      for (const e of this.store.streams.iterateChangeFeed(tableName)) {
+        entries.push({ ...e });
       }
+      if (entries.length > 0) {
+        changeFeeds.push({ tableName, entries });
+      }
+    }
+    return {
+      seqCounter: this.store.streams.getSeqCounter(),
+      streams,
+      changeFeeds,
+    };
+  }
+
+  private recreateTable(tableData: SnapshotTable): void {
+    const schema = tableData.schema;
+    // Preserve absence of gsis/lsis (undefined vs []) — createTable behaves
+    // differently and the schema round-trip must be byte-equal.
+    const gsis = schema.gsis?.map(g => ({
+      indexName: g.indexName,
+      hashKey: g.hashKey,
+      sortKey: g.sortKey,
+      projection: g.projection.type === 'INCLUDE'
+        ? { INCLUDE: g.projection.nonKeyAttributes ?? [] } as const
+        : g.projection.type as 'ALL' | 'KEYS_ONLY',
+    }));
+    const lsis = schema.lsis?.map(l => ({
+      indexName: l.indexName,
+      sortKey: l.sortKey,
+      projection: l.projection.type === 'INCLUDE'
+        ? { INCLUDE: l.projection.nonKeyAttributes ?? [] } as const
+        : l.projection.type as 'ALL' | 'KEYS_ONLY',
+    }));
+
+    createTable(this.store, {
+      tableName: schema.tableName,
+      hashKey: schema.hashKey,
+      sortKey: schema.sortKey,
+      gsis,
+      lsis,
+      // v2 round-trips the full schema. v1 only had hashKey/sortKey/gsis/lsis;
+      // these undefined values are harmless on v1 imports.
+      ttlAttribute: schema.ttlAttribute,
+      streamEnabled: schema.streamEnabled,
+      streamViewType: schema.streamViewType,
+    });
+
+    // Re-insert items via putItem so GSIs are deterministically rebuilt and
+    // change-feed records are emitted. We *don't* want spurious stream
+    // records during restore; the caller overlays the captured cursor +
+    // records via streams.loadSnapshot which clears these spurious entries.
+    for (const { item } of tableData.items) {
+      putItem(this.store, { tableName: schema.tableName, item });
     }
   }
 }

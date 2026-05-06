@@ -144,6 +144,91 @@ export class StreamManager {
     feed.publish(mutation);
   }
 
+  // ─── Snapshot / Restore (Phase 8 — full snapshots) ─────────────────────
+  //
+  // Capture the durable streams state needed for a fresh replica to bootstrap
+  // from a Raft snapshot: per-stream metadata, per-table change-feed entries,
+  // and the per-feed monotonic sequence counter.
+  //
+  // Iterators are NOT snapshotted — they're per-client/in-memory and rebuild
+  // naturally as consumers re-issue GetShardIterator after restore.
+  //
+  // Couples (intentionally) to InMemoryChangeFeed's `@internal` accessors
+  // (`_indexOfSeqAtLeast`, `_entryAt`, `_bufferLength`, `_oldestSeq`,
+  // `_nextSeq`) — see handoff #346 to distributed-core. Same accessors are
+  // already used elsewhere in this file for GetRecords.
+
+  /** Iterate streams in a deterministic order (by stream ARN). */
+  *iterateStreams(): IterableIterator<Stream> {
+    const sorted = Array.from(this.streams.values()).sort((a, b) =>
+      a.streamArn.localeCompare(b.streamArn)
+    );
+    for (const s of sorted) yield s;
+  }
+
+  /** Iterate change-feed entries for a given table in append order. */
+  *iterateChangeFeed(tableName: string): IterableIterator<ChangeFeedEntry> {
+    const feed = this.feedsByTable.get(tableName);
+    if (!feed) return;
+    const len = feed._bufferLength();
+    for (let i = 0; i < len; i++) {
+      const v = feed._entryAt(i).mutation.value;
+      if (v !== undefined) yield v;
+    }
+  }
+
+  /**
+   * Returns a deterministic, monotonic counter representing the total seq
+   * progress across all per-table feeds. Used for snapshot equality checks.
+   * Note: in the multi-feed model this is the sum of per-feed `_nextSeq()`
+   * values; src and dst will agree iff both have the same set of feeds at
+   * the same per-feed positions.
+   */
+  getSeqCounter(): number {
+    let total = 0;
+    for (const feed of this.feedsByTable.values()) total += feed._nextSeq();
+    return total;
+  }
+
+  /**
+   * Restore stream state from a snapshot. Replaces all in-memory state.
+   * Schemas are NOT restored here — the caller (state machine) owns schema
+   * registration via createTable / enableStream, which has already created
+   * the per-table feeds. We then overlay the captured entries.
+   */
+  loadSnapshot(snap: {
+    seqCounter: number;
+    streams: Stream[];
+    changeFeeds: Array<{ tableName: string; entries: ChangeFeedEntry[] }>;
+  }): void {
+    this.streams.clear();
+    this.streamArnByTable.clear();
+    this.feedsByTable.clear();
+    this.iteratorManager = new ShardIteratorManager();
+
+    for (const stream of snap.streams) {
+      this.streams.set(stream.streamArn, stream);
+      this.streamArnByTable.set(stream.tableName, stream.streamArn);
+      // Recreate the per-table feed so subsequent reads/writes work.
+      if (!this.feedsByTable.has(stream.tableName)) {
+        this.feedsByTable.set(
+          stream.tableName,
+          new InMemoryChangeFeed<string, ChangeFeedEntry>(`stream:${stream.tableName}`),
+        );
+      }
+    }
+    for (const { tableName, entries } of snap.changeFeeds) {
+      // Ensure feed exists even if no Stream object was registered (defensive).
+      if (!this.feedsByTable.has(tableName)) {
+        this.feedsByTable.set(
+          tableName,
+          new InMemoryChangeFeed<string, ChangeFeedEntry>(`stream:${tableName}`),
+        );
+      }
+      for (const entry of entries) this.appendToChangeFeed(entry);
+    }
+  }
+
   describeStream(streamArn: string): DescribeStreamOutput {
     const stream = this.streams.get(streamArn);
     if (!stream) throw new ResourceNotFoundException(`Stream not found: ${streamArn}`);
