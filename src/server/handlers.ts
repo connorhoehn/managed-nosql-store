@@ -10,7 +10,8 @@ import { getItem } from '../operations/get-item';
 import { updateItem } from '../operations/update-item';
 import { deleteItem } from '../operations/delete-item';
 import { query } from '../operations/query';
-import { Item, Key } from '../types';
+import { evaluateCondition } from '../expressions/condition';
+import { Item, Key, ExpressionContext } from '../types';
 import { ConditionalCheckFailedException, ResourceNotFoundException, ResourceInUseException, ValidationException } from '../errors';
 
 function mapError(err: unknown): { status: number; body: object } {
@@ -131,8 +132,16 @@ function handleQuery(store: ItemStore, body: Record<string, unknown>): object {
 
 function handleScan(store: ItemStore, body: Record<string, unknown>): object {
   const b = body as any;
-  const items = store.scan(b.TableName);
-  return { Items: items, Count: items.length, ScannedCount: items.length };
+  let items = store.scan(b.TableName);
+  const scannedCount = items.length;
+  if (b.FilterExpression) {
+    const ctx: ExpressionContext = {
+      expressionAttributeNames: b.ExpressionAttributeNames,
+      expressionAttributeValues: b.ExpressionAttributeValues,
+    };
+    items = items.filter((item: Item) => evaluateCondition(b.FilterExpression, item, ctx));
+  }
+  return { Items: items, Count: items.length, ScannedCount: scannedCount };
 }
 
 function handleDescribeTable(store: ItemStore, body: Record<string, unknown>): object {
