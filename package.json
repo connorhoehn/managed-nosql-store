@@ -1,0 +1,21 @@
+{
+  "name": "managed-nosql-store",
+  "version": "0.1.0",
+  "description": "DynamoDB-equivalent durable KV store layered on distributed-core",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "build": "tsc",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "distributed-core": "github:connorhoehn/distributed-core#v0.14.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.7.9",
+    "typescript": "~5.6.3",
+    "vitest": "^2.1.9"
+  }
+}

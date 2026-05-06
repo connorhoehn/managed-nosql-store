@@ -1,0 +1,62 @@
+import { Item, Key, ExpressionContext } from '../types';
+import { ItemStore } from '../store/ItemStore';
+import { evaluateCondition } from '../expressions/condition';
+import { applyUpdateExpression } from '../expressions/update';
+import { ConditionalCheckFailedException, ValidationException } from '../errors';
+
+export interface UpdateItemInput {
+  tableName: string;
+  key: Key;
+  updateExpression: string;
+  conditionExpression?: string;
+  returnValues?: 'NONE' | 'ALL_OLD' | 'ALL_NEW' | 'UPDATED_OLD' | 'UPDATED_NEW';
+  expressionAttributeNames?: Record<string, string>;
+  expressionAttributeValues?: Record<string, Item[string]>;
+}
+
+export interface UpdateItemOutput {
+  attributes?: Item;
+}
+
+export function updateItem(store: ItemStore, input: UpdateItemInput): UpdateItemOutput {
+  const { tableName, key, updateExpression, conditionExpression, returnValues = 'NONE' } = input;
+  const ctx: ExpressionContext = {
+    expressionAttributeNames: input.expressionAttributeNames,
+    expressionAttributeValues: input.expressionAttributeValues,
+  };
+
+  const existing = store.get(tableName, key);
+  const base: Item = existing ? { ...existing } : { ...key };
+
+  if (conditionExpression) {
+    if (!evaluateCondition(conditionExpression, base, ctx)) {
+      throw new ConditionalCheckFailedException();
+    }
+  }
+
+  const updated = applyUpdateExpression(updateExpression, base, ctx);
+
+  // Ensure key attributes are preserved
+  const schema = store.getSchema(tableName);
+  updated[schema.hashKey.name] = key[schema.hashKey.name];
+  if (schema.sortKey) updated[schema.sortKey.name] = key[schema.sortKey.name];
+
+  store.put(tableName, updated);
+
+  switch (returnValues) {
+    case 'ALL_OLD': return { attributes: existing };
+    case 'ALL_NEW': return { attributes: { ...updated } };
+    case 'UPDATED_OLD': return { attributes: diffKeys(existing, updated, base) };
+    case 'UPDATED_NEW': return { attributes: diffKeys(undefined, updated, base) };
+    default: return {};
+  }
+}
+
+function diffKeys(old: Item | undefined, updated: Item, base: Item): Item {
+  const result: Item = {};
+  for (const k of Object.keys(updated)) {
+    const wasChanged = JSON.stringify(base[k]) !== JSON.stringify(updated[k]);
+    if (wasChanged) result[k] = old ? (old[k] ?? updated[k]) : updated[k];
+  }
+  return result;
+}
