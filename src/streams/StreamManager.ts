@@ -91,7 +91,7 @@ export class StreamManager {
       streamDescription: {
         streamArn: stream.streamArn,
         streamLabel: stream.streamLabel,
-        streamStatus: stream.streamStatus,
+        streamStatus: stream.streamStatus === 'ENABLING' || stream.streamStatus === 'ENABLED' ? 'ENABLED' : 'DISABLED',
         streamViewType: stream.streamViewType,
         creationRequestDateTime: stream.creationRequestDateTime,
         tableName: stream.tableName,
