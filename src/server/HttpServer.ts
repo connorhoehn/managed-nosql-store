@@ -5,11 +5,14 @@ import { dispatch } from './handlers';
 export interface HttpServerOptions {
   port?: number;
   host?: string;
+  /** TTL sweep interval in seconds (default 300). Set to 0 to disable. */
+  ttlSweepIntervalSeconds?: number;
 }
 
 export class HttpServer {
   private server: http.Server;
   private store: ItemStore;
+  private sweepTimer: ReturnType<typeof setInterval> | undefined;
 
   constructor(store?: ItemStore, private options: HttpServerOptions = {}) {
     this.store = store ?? new ItemStore();
@@ -21,6 +24,11 @@ export class HttpServer {
   start(): Promise<void> {
     const port = this.options.port ?? 8000;
     const host = this.options.host ?? '127.0.0.1';
+    const sweepInterval = (this.options.ttlSweepIntervalSeconds ?? 300) * 1000;
+    if (sweepInterval > 0) {
+      this.sweepTimer = setInterval(() => this.store.sweepExpired(), sweepInterval);
+      if (this.sweepTimer.unref) this.sweepTimer.unref(); // don't keep process alive
+    }
     return new Promise((resolve, reject) => {
       this.server.once('error', reject);
       this.server.listen(port, host, () => resolve());
@@ -28,6 +36,7 @@ export class HttpServer {
   }
 
   stop(): Promise<void> {
+    if (this.sweepTimer) { clearInterval(this.sweepTimer); this.sweepTimer = undefined; }
     return new Promise((resolve, reject) => this.server.close(err => err ? reject(err) : resolve()));
   }
 
