@@ -24,50 +24,30 @@ function extractKey(schema: TableSchema, item: Item): Key {
 /**
  * Sync facade over distributed-core's `MemoryKVStore<string, V>`.
  *
- * Why: `MemoryKVStore` is the canonical ordered KV from distributed-core, but
- * its public methods return Promises (for KVStore interface conformance — it
- * never actually awaits). `ItemStore`'s public API is synchronous and used
- * pervasively across `src/operations/*`; switching the operations layer to
- * async would force every callsite (and many shadow tests) async-color.
- *
- * How: `MemoryKVStore` keeps state in two regular instance fields: `values`
- * (a `Map`) and `sortedKeys` (a sorted array maintained by binary insertion
- * via the caller-supplied comparator). TS `private` is erased at runtime, so
- * we read those fields directly. All mutations still flow through the public
- * Promise-returning methods to keep `MemoryKVStore`'s invariants intact;
- * since the bodies execute synchronously, the underlying state is updated
- * before the (already-fulfilled) Promise is returned. Reads bypass the Promise
- * by inspecting the underlying state directly.
- *
- * Trade-off: this binds us to the current `MemoryKVStore` field layout. If
- * upstream renames `values`/`sortedKeys` we'll need to track it. The class
- * doc explicitly notes the structure ("Backed by Map + sorted key array")
- * and the snapshot/restore impl publicly relies on the same shape, so this
- * is reasonably stable.
+ * `MemoryKVStore` is the canonical ordered KV from distributed-core; its
+ * `KVStore` interface methods return Promises but the in-memory impl never
+ * actually awaits. `ItemStore`'s public API is synchronous and pervasive
+ * across `src/operations/*`, so we adopt the synchronous read API
+ * (`peek`/`peekRange`/`peekEntries`/`peekSize`) added in distributed-core to
+ * close the consumer reach-around (see hub#346). Mutations still flow
+ * through the Promise-returning methods (their bodies execute synchronously,
+ * so state is updated before the fulfilled promise is returned).
  */
 class SyncKV<V> {
   private readonly kv: MemoryKVStore<string, V>;
-  private readonly underlying: { values: Map<string, V>; sortedKeys: string[] };
 
   constructor() {
     this.kv = new MemoryKVStore<string, V>({ compare: (a, b) => (a < b ? -1 : a > b ? 1 : 0) });
-    // Reach into the runtime instance — TS `private` is compile-time only.
-    this.underlying = this.kv as unknown as { values: Map<string, V>; sortedKeys: string[] };
   }
 
   get(key: string): V | undefined {
-    return this.underlying.values.get(key);
+    return this.kv.peek(key);
   }
 
   has(key: string): boolean {
-    return this.underlying.values.has(key);
+    return this.kv.peek(key) !== undefined;
   }
 
-  /**
-   * Put. Mutation flows through `MemoryKVStore.put` so insert-into-sorted-keys
-   * stays correct. Since the body is sync, state is updated before the
-   * fulfilled promise is returned — we discard it.
-   */
   put(key: string, value: V): void {
     void this.kv.put(key, value);
   }
@@ -77,46 +57,24 @@ class SyncKV<V> {
   }
 
   size(): number {
-    return this.underlying.values.size;
+    return this.kv.peekSize();
   }
 
-  values(): IterableIterator<V> {
-    return this.underlying.values.values();
+  *values(): IterableIterator<V> {
+    for (const [, v] of this.kv.peekEntries()) yield v;
   }
 
   entries(): IterableIterator<[string, V]> {
-    return this.underlying.values.entries();
+    return this.kv.peekEntries();
   }
 
   /**
    * Range scan: returns all live entries with `lo <= key < hi`.
-   * O(log n + k). Implemented against the sorted-key array directly so we
-   * avoid the AsyncIterable wrapper for the GSI hot path.
+   * Backed by `MemoryKVStore.peekRange` — O(log n + k).
    */
   range(lo: string, hi: string): Array<{ key: string; value: V }> {
-    const keys = this.underlying.sortedKeys;
-    const values = this.underlying.values;
-    const startIdx = lowerBoundString(keys, lo);
-    const out: Array<{ key: string; value: V }> = [];
-    for (let i = startIdx; i < keys.length; i++) {
-      const k = keys[i];
-      if (k >= hi) break;
-      const v = values.get(k);
-      if (v !== undefined) out.push({ key: k, value: v });
-    }
-    return out;
+    return this.kv.peekRange(lo, hi).map(([key, value]) => ({ key, value }));
   }
-}
-
-function lowerBoundString(arr: string[], key: string): number {
-  let lo = 0;
-  let hi = arr.length;
-  while (lo < hi) {
-    const mid = (lo + hi) >>> 1;
-    if (arr[mid] < key) lo = mid + 1;
-    else hi = mid;
-  }
-  return lo;
 }
 
 interface TableData {
