@@ -42,11 +42,19 @@ export function query(store: ItemStore, input: QueryInput): QueryOutput {
   const schema = store.getSchema(tableName);
   const { hashKeyName, hashKeyValue, sortKeyFilter } = parseKeyCondition(keyConditionExpression, ctx);
 
-  // Fetch all items matching the hash key
-  let candidates = store.queryByHashKey(tableName, hashKeyName, hashKeyValue);
+  // Fetch all items matching the hash key (base table or GSI)
+  let candidates: Item[];
+  let gsiSortKeyName: string | undefined;
+  if (input.indexName) {
+    const gsiSchema = store.getGSISchema(tableName, input.indexName);
+    candidates = store.queryGSIByHashKey(tableName, input.indexName, hashKeyName, hashKeyValue);
+    gsiSortKeyName = gsiSchema.sortKey?.name;
+  } else {
+    candidates = store.queryByHashKey(tableName, hashKeyName, hashKeyValue);
+  }
 
-  // Sort by sort key
-  const sortKeyName = schema.sortKey?.name ?? '';
+  // Sort by sort key (GSI sort key or base table sort key)
+  const sortKeyName = gsiSortKeyName ?? schema.sortKey?.name ?? '';
   if (sortKeyName) {
     candidates = sortItems(candidates, sortKeyName, scanIndexForward);
   }

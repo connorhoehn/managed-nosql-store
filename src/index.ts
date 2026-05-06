@@ -10,3 +10,5 @@ export { query } from './operations/query';
 export { evaluateCondition } from './expressions/condition';
 export { applyUpdateExpression } from './expressions/update';
 export { parseKeyCondition } from './expressions/key-condition';
+export { HttpServer } from './server/HttpServer';
+export type { HttpServerOptions } from './server/HttpServer';
