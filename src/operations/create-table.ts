@@ -1,5 +1,9 @@
 import { TableSchema } from '../types';
 import { ItemStore } from '../store/ItemStore';
+import { ValidationException } from '../errors';
+
+const MAX_GSIS = 20;
+const MAX_LSIS = 5;
 
 export interface CreateTableInput {
   tableName: string;
@@ -22,6 +26,12 @@ export interface CreateTableInput {
 }
 
 export function createTable(store: ItemStore, input: CreateTableInput): void {
+  if (input.gsis && input.gsis.length > MAX_GSIS) {
+    throw new ValidationException(`Too many global secondary indexes: ${input.gsis.length}. Maximum allowed is ${MAX_GSIS}.`);
+  }
+  if (input.lsis && input.lsis.length > MAX_LSIS) {
+    throw new ValidationException(`Too many local secondary indexes: ${input.lsis.length}. Maximum allowed is ${MAX_LSIS}.`);
+  }
   const schema: TableSchema = {
     tableName: input.tableName,
     hashKey: input.hashKey,

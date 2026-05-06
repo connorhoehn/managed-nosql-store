@@ -176,4 +176,34 @@ describe('Multi-GSI stress test', () => {
     });
     expect(byTimestamp.items).toHaveLength(1);
   });
+
+  it('enforces 20-GSI limit', () => {
+    const gsis = Array.from({ length: 21 }, (_, i) => ({
+      indexName: `gsi-${i}`,
+      hashKey: { name: `attr${i}`, type: 'S' as const },
+      projection: 'ALL' as const,
+    }));
+    expect(() =>
+      createTable(new ItemStore(), {
+        tableName: 'too-many-gsis',
+        hashKey: { name: 'pk', type: 'S' },
+        gsis,
+      })
+    ).toThrow('Too many global secondary indexes');
+  });
+
+  it('accepts exactly 20 GSIs', () => {
+    const gsis = Array.from({ length: 20 }, (_, i) => ({
+      indexName: `gsi-${i}`,
+      hashKey: { name: `attr${i}`, type: 'S' as const },
+      projection: 'KEYS_ONLY' as const,
+    }));
+    expect(() =>
+      createTable(new ItemStore(), {
+        tableName: 'max-gsis',
+        hashKey: { name: 'pk', type: 'S' },
+        gsis,
+      })
+    ).not.toThrow();
+  });
 });
