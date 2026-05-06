@@ -137,6 +137,7 @@ export class ItemStore {
   deleteTable(tableName: string): void {
     this.requireTable(tableName);
     this.tables.delete(tableName);
+    this.streams.removeStream(tableName);
   }
 
   getSchema(tableName: string): TableSchema {
@@ -253,6 +254,42 @@ export class ItemStore {
   setTtlAttribute(tableName: string, attributeName: string | undefined): void {
     const td = this.getTable(tableName);
     td.schema = { ...td.schema, ttlAttribute: attributeName };
+  }
+
+  getTtlAttribute(tableName: string): string | undefined {
+    return this.getTable(tableName).schema.ttlAttribute;
+  }
+
+  /**
+   * Add a GSI to an existing table and backfill it from existing items.
+   * Throws if a GSI with the same name already exists.
+   */
+  addGSI(tableName: string, gsi: GSISchema): void {
+    const td = this.getTable(tableName);
+    const existing = td.schema.gsis ?? [];
+    if (existing.some(g => g.indexName === gsi.indexName)) {
+      throw new ResourceInUseException(`GSI ${gsi.indexName} already exists`);
+    }
+    const gsiStore = new SortedMap();
+    for (const [k, item] of td.items.entries()) {
+      const gsiKey = buildGSIKey(gsi, item, k);
+      if (gsiKey !== null) {
+        gsiStore.put(gsiKey, projectForGSI(td.schema, gsi, item));
+      }
+    }
+    td.gsiStores.set(gsi.indexName, gsiStore);
+    td.schema = { ...td.schema, gsis: [...existing, gsi] };
+  }
+
+  /** Remove a GSI from an existing table. Throws if it doesn't exist. */
+  removeGSI(tableName: string, indexName: string): void {
+    const td = this.getTable(tableName);
+    const existing = td.schema.gsis ?? [];
+    if (!existing.some(g => g.indexName === indexName)) {
+      throw new ResourceNotFoundException(`GSI ${indexName}`);
+    }
+    td.gsiStores.delete(indexName);
+    td.schema = { ...td.schema, gsis: existing.filter(g => g.indexName !== indexName) };
   }
 
   /** Sweep items that have expired TTL. Returns count of deleted items. */

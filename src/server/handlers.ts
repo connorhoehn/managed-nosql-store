@@ -12,6 +12,9 @@ import { deleteItem } from '../operations/delete-item';
 import { query } from '../operations/query';
 import { batchGetItem, batchWriteItem } from '../operations/batch';
 import { transactWriteItems, transactGetItems } from '../operations/transact';
+import { deleteTable } from '../operations/delete-table';
+import { updateTable, GSIUpdate } from '../operations/update-table';
+import { listStreams, describeStream, getShardIterator, getRecords, updateTimeToLive } from '../operations/streams';
 import { evaluateCondition } from '../expressions/condition';
 import { Item, Key, ExpressionContext } from '../types';
 import { ConditionalCheckFailedException, ResourceNotFoundException, ResourceInUseException, ValidationException, TransactionCanceledException } from '../errors';
@@ -269,6 +272,101 @@ function handleTransactGetItems(store: ItemStore, body: Record<string, unknown>)
   return { Responses: out.responses.map(r => (r.item ? { Item: r.item } : {})) };
 }
 
+function handleDeleteTable(store: ItemStore, body: Record<string, unknown>): object {
+  const { TableName } = body as { TableName: string };
+  const schema = store.describeTable(TableName);
+  const out = deleteTable(store, { tableName: TableName });
+  return {
+    TableDescription: {
+      TableName: schema.tableName,
+      TableStatus: out.tableDescription.tableStatus,
+      KeySchema: buildKeySchema(schema),
+      GlobalSecondaryIndexes: schema.gsis?.map(g => ({
+        IndexName: g.indexName,
+        KeySchema: buildGSIKeySchema(g),
+        Projection: g.projection,
+        IndexStatus: 'DELETING',
+      })) ?? [],
+    },
+  };
+}
+
+function handleUpdateTable(store: ItemStore, body: Record<string, unknown>): object {
+  const b = body as any;
+  const TableName: string = b.TableName;
+  const attrDefs: Array<{ AttributeName: string; AttributeType: string }> = b.AttributeDefinitions ?? [];
+  const attrType = (name: string) => attrDefs.find(a => a.AttributeName === name)?.AttributeType ?? 'S';
+
+  const gsiUpdates: GSIUpdate[] = (b.GlobalSecondaryIndexUpdates ?? []).map((u: any) => {
+    if (u.Create) {
+      const gsiHash = u.Create.KeySchema.find((k: any) => k.KeyType === 'HASH');
+      const gsiRange = u.Create.KeySchema.find((k: any) => k.KeyType === 'RANGE');
+      const proj = u.Create.Projection?.ProjectionType ?? 'ALL';
+      return {
+        Create: {
+          indexName: u.Create.IndexName,
+          hashKey: { name: gsiHash.AttributeName, type: attrType(gsiHash.AttributeName) as any },
+          sortKey: gsiRange ? { name: gsiRange.AttributeName, type: attrType(gsiRange.AttributeName) as any } : undefined,
+          projection: proj === 'INCLUDE' ? { INCLUDE: u.Create.Projection?.NonKeyAttributes ?? [] } : proj,
+        },
+      };
+    }
+    if (u.Delete) {
+      return { Delete: { indexName: u.Delete.IndexName } };
+    }
+    if (u.Update) {
+      return { Update: { indexName: u.Update.IndexName } };
+    }
+    throw new ValidationException('GlobalSecondaryIndexUpdate must specify Create, Update, or Delete');
+  });
+
+  const out = updateTable(store, { tableName: TableName, gsiUpdates });
+  const schema = out.tableDescription;
+  return {
+    TableDescription: {
+      TableName: schema.tableName,
+      TableStatus: schema.tableStatus,
+      KeySchema: buildKeySchema(schema),
+      GlobalSecondaryIndexes: schema.gsis?.map(g => ({
+        IndexName: g.indexName,
+        KeySchema: buildGSIKeySchema(g),
+        Projection: g.projection,
+        IndexStatus: 'ACTIVE',
+      })) ?? [],
+    },
+  };
+}
+
+function handleDescribeTimeToLive(store: ItemStore, body: Record<string, unknown>): object {
+  const { TableName } = body as { TableName: string };
+  const attr = store.getTtlAttribute(TableName);
+  return {
+    TimeToLiveDescription: attr
+      ? { TimeToLiveStatus: 'ENABLED', AttributeName: attr }
+      : { TimeToLiveStatus: 'DISABLED' },
+  };
+}
+
+function handleUpdateTimeToLive(store: ItemStore, body: Record<string, unknown>): object {
+  return updateTimeToLive(store, body);
+}
+
+function handleListStreams(store: ItemStore, body: Record<string, unknown>): object {
+  return listStreams(store, body);
+}
+
+function handleDescribeStream(store: ItemStore, body: Record<string, unknown>): object {
+  return describeStream(store, body);
+}
+
+function handleGetShardIterator(store: ItemStore, body: Record<string, unknown>): object {
+  return getShardIterator(store, body);
+}
+
+function handleGetRecords(store: ItemStore, body: Record<string, unknown>): object {
+  return getRecords(store, body);
+}
+
 const HANDLERS: Record<string, Handler> = {
   CreateTable: handleCreateTable,
   PutItem: handlePutItem,
@@ -279,10 +377,18 @@ const HANDLERS: Record<string, Handler> = {
   Scan: handleScan,
   DescribeTable: handleDescribeTable,
   ListTables: handleListTables,
+  DeleteTable: handleDeleteTable,
+  UpdateTable: handleUpdateTable,
   BatchGetItem: handleBatchGetItem,
   BatchWriteItem: handleBatchWriteItem,
   TransactWriteItems: handleTransactWriteItems,
   TransactGetItems: handleTransactGetItems,
+  UpdateTimeToLive: handleUpdateTimeToLive,
+  DescribeTimeToLive: handleDescribeTimeToLive,
+  ListStreams: handleListStreams,
+  DescribeStream: handleDescribeStream,
+  GetShardIterator: handleGetShardIterator,
+  GetRecords: handleGetRecords,
 };
 
 export function dispatch(store: ItemStore, target: string, body: Record<string, unknown>): { status: number; body: object } {
