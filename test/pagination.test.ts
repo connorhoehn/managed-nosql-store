@@ -63,7 +63,7 @@ describe('Query Pagination', () => {
     expect(allItems[99]).toBe('post099');
   });
 
-  it('handles limit exactly equal to result count', () => {
+  it('handles limit exactly equal to result count (DDB parity: LEK is set)', () => {
     // Insert exactly 10 items
     for (let i = 0; i < 10; i++) {
       putItem(store, {
@@ -83,7 +83,19 @@ describe('Query Pagination', () => {
     });
 
     expect(res1.items).toHaveLength(10);
-    expect(res1.lastEvaluatedKey).toBeUndefined(); // No more pages
+    // DDB-local sets LEK whenever the page filled to Limit, even when the
+    // dataset ended exactly at Limit. Resuming returns 0 items and clears LEK.
+    expect(res1.lastEvaluatedKey).toBeDefined();
+
+    const res2 = query(store, {
+      tableName: 'pagination-test',
+      keyConditionExpression: 'roomId = :room',
+      expressionAttributeValues: { ':room': { S: 'room2' } },
+      limit: 10,
+      exclusiveStartKey: res1.lastEvaluatedKey,
+    });
+    expect(res2.items).toHaveLength(0);
+    expect(res2.lastEvaluatedKey).toBeUndefined();
   });
 
   it('handles limit greater than result count', () => {
@@ -216,7 +228,7 @@ describe('Scan Pagination', () => {
     expect(new Set(allItems).size).toBe(100); // No duplicates
   });
 
-  it('handles limit exactly equal to result count', () => {
+  it('handles limit exactly equal to result count (DDB parity: LEK is set)', () => {
     createTable(store, {
       tableName: 'scan-test-exact',
       hashKey: { name: 'id', type: 'S' },
@@ -235,7 +247,17 @@ describe('Scan Pagination', () => {
     });
 
     expect(res.items).toHaveLength(20);
-    expect(res.lastEvaluatedKey).toBeUndefined();
+    // DDB-local sets LEK whenever the page filled to Limit, even when the
+    // dataset ended exactly at Limit. Resuming returns 0 items and clears LEK.
+    expect(res.lastEvaluatedKey).toBeDefined();
+
+    const res2 = scan(store, {
+      tableName: 'scan-test-exact',
+      limit: 20,
+      exclusiveStartKey: res.lastEvaluatedKey,
+    });
+    expect(res2.items).toHaveLength(0);
+    expect(res2.lastEvaluatedKey).toBeUndefined();
   });
 
   it('pagination after FilterExpression', () => {
@@ -367,6 +389,41 @@ describe('LastEvaluatedKey regression (shadow recon parity)', () => {
       });
       expect(res.items).toHaveLength(5);
       expect(res.lastEvaluatedKey).toBeUndefined();
+    });
+
+    it('emits LEK when Count == Limit exactly (DDB-local boundary parity)', () => {
+      // Insert exactly 3 items; query with Limit=3. DDB-local emits LEK
+      // whenever the page filled to Limit, even when no further candidates
+      // exist. Pre-fix this returned undefined (the residual bug behind 772
+      // shadow-recon divergences in websocket-gateway).
+      for (let i = 0; i < 3; i++) {
+        putItem(store, {
+          tableName: 'pagination-test',
+          item: { roomId: { S: 'exact3' }, postId: { S: `p${i}` } },
+        });
+      }
+      const res = query(store, {
+        tableName: 'pagination-test',
+        keyConditionExpression: 'roomId = :r',
+        expressionAttributeValues: { ':r': { S: 'exact3' } },
+        limit: 3,
+      });
+      expect(res.items).toHaveLength(3);
+      expect(res.scannedCount).toBe(3);
+      // Was undefined before the fix; DDB-local sets it.
+      expect(res.lastEvaluatedKey).toBeDefined();
+      expect(res.lastEvaluatedKey!['postId']).toEqual({ S: 'p2' });
+
+      // Resuming returns 0 items and clears LEK — caller terminates naturally.
+      const res2 = query(store, {
+        tableName: 'pagination-test',
+        keyConditionExpression: 'roomId = :r',
+        expressionAttributeValues: { ':r': { S: 'exact3' } },
+        limit: 3,
+        exclusiveStartKey: res.lastEvaluatedKey,
+      });
+      expect(res2.items).toHaveLength(0);
+      expect(res2.lastEvaluatedKey).toBeUndefined();
     });
 
     it('emits LEK when Limit caps and FilterExpression discards items in the page', () => {
