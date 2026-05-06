@@ -93,6 +93,14 @@ export class StreamManager {
     return this.streamArnByTable.get(tableName);
   }
 
+  removeStream(tableName: string): void {
+    const arn = this.streamArnByTable.get(tableName);
+    if (arn) this.streams.delete(arn);
+    this.streamArnByTable.delete(tableName);
+    this.changeFeedsByTable.delete(tableName);
+    this.schemasByTable.delete(tableName);
+  }
+
   listStreams(): Array<{ streamArn: string; tableName: string; streamLabel: string }> {
     return Array.from(this.streams.values()).map(s => ({
       streamArn: s.streamArn,

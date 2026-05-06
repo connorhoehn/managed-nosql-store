@@ -1,0 +1,319 @@
+import { describe, it, expect, beforeEach } from 'vitest';
+import { ItemStore } from '../src/store/ItemStore';
+import { createTable } from '../src/operations/create-table';
+import { putItem } from '../src/operations/put-item';
+import { updateTable } from '../src/operations/update-table';
+import { ResourceInUseException, ResourceNotFoundException, ValidationException } from '../src/errors';
+
+let store: ItemStore;
+
+beforeEach(() => {
+  store = new ItemStore();
+  createTable(store, {
+    tableName: 'foo',
+    hashKey: { name: 'id', type: 'S' },
+  });
+});
+
+describe('UpdateTable operation', () => {
+  it('adds a GSI and backfills existing items', () => {
+    putItem(store, { tableName: 'foo', item: { id: { S: '1' }, gk: { S: 'a' }, v: { S: 'x' } } });
+    putItem(store, { tableName: 'foo', item: { id: { S: '2' }, gk: { S: 'a' }, v: { S: 'y' } } });
+
+    const out = updateTable(store, {
+      tableName: 'foo',
+      gsiUpdates: [{
+        Create: { indexName: 'gsi1', hashKey: { name: 'gk', type: 'S' }, projection: 'ALL' },
+      }],
+    });
+
+    expect(out.tableDescription.tableStatus).toBe('UPDATING');
+    expect(out.tableDescription.gsis?.map(g => g.indexName)).toContain('gsi1');
+
+    const items = store.queryGSI('foo', 'gsi1', { S: 'a' });
+    expect(items).toHaveLength(2);
+  });
+
+  it('removes a GSI', () => {
+    updateTable(store, {
+      tableName: 'foo',
+      gsiUpdates: [{ Create: { indexName: 'gsi1', hashKey: { name: 'gk', type: 'S' }, projection: 'ALL' } }],
+    });
+    const out = updateTable(store, {
+      tableName: 'foo',
+      gsiUpdates: [{ Delete: { indexName: 'gsi1' } }],
+    });
+    expect(out.tableDescription.gsis ?? []).toHaveLength(0);
+    expect(() => store.queryGSI('foo', 'gsi1', { S: 'a' })).toThrow();
+  });
+
+  it('rejects creating a GSI that already exists', () => {
+    updateTable(store, {
+      tableName: 'foo',
+      gsiUpdates: [{ Create: { indexName: 'gsi1', hashKey: { name: 'gk', type: 'S' }, projection: 'ALL' } }],
+    });
+    expect(() => updateTable(store, {
+      tableName: 'foo',
+      gsiUpdates: [{ Create: { indexName: 'gsi1', hashKey: { name: 'gk', type: 'S' }, projection: 'ALL' } }],
+    })).toThrow(ResourceInUseException);
+  });
+
+  it('rejects deleting a GSI that does not exist', () => {
+    expect(() => updateTable(store, {
+      tableName: 'foo',
+      gsiUpdates: [{ Delete: { indexName: 'gsi-nope' } }],
+    })).toThrow(ResourceNotFoundException);
+  });
+
+  it('rejects an update with both Create and Delete', () => {
+    expect(() => updateTable(store, {
+      tableName: 'foo',
+      gsiUpdates: [{
+        Create: { indexName: 'gsi1', hashKey: { name: 'gk', type: 'S' } },
+        Delete: { indexName: 'gsi2' },
+      }],
+    })).toThrow(ValidationException);
+  });
+
+  it('rejects an empty update entry', () => {
+    expect(() => updateTable(store, {
+      tableName: 'foo',
+      gsiUpdates: [{}],
+    })).toThrow(ValidationException);
+  });
+
+  it('rejects exceeding the 20-GSI limit', () => {
+    const updates = Array.from({ length: 21 }, (_, i) => ({
+      Create: {
+        indexName: `gsi-${i}`,
+        hashKey: { name: `gk${i}`, type: 'S' as const },
+        projection: 'ALL' as const,
+      },
+    }));
+    expect(() => updateTable(store, { tableName: 'foo', gsiUpdates: updates })).toThrow(ValidationException);
+  });
+
+  it('throws ResourceNotFoundException for missing table', () => {
+    expect(() => updateTable(store, { tableName: 'nope', gsiUpdates: [] })).toThrow(ResourceNotFoundException);
+  });
+
+  it('handles INCLUDE projection on Create', () => {
+    putItem(store, { tableName: 'foo', item: { id: { S: '1' }, gk: { S: 'a' }, extra: { S: 'kept' }, omitted: { S: 'no' } } });
+    updateTable(store, {
+      tableName: 'foo',
+      gsiUpdates: [{
+        Create: { indexName: 'gsi1', hashKey: { name: 'gk', type: 'S' }, projection: { INCLUDE: ['extra'] } },
+      }],
+    });
+    const items = store.queryGSI('foo', 'gsi1', { S: 'a' });
+    expect(items[0]['extra']).toEqual({ S: 'kept' });
+    expect(items[0]['omitted']).toBeUndefined();
+  });
+});
+
+describe('UpdateTable HTTP wire shape', () => {
+  it('end-to-end through dispatcher', async () => {
+    const { HttpServer } = await import('../src/server/HttpServer');
+    const http = await import('http');
+
+    const srv = new HttpServer(undefined, { port: 0 });
+    await srv.start();
+    const addr = (srv as any).server.address();
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    const post = (target: string, body: object): Promise<{ status: number; data: any }> =>
+      new Promise((resolve, reject) => {
+        const payload = JSON.stringify(body);
+        const url = new URL(baseUrl);
+        const req = http.request({
+          hostname: url.hostname,
+          port: parseInt(url.port),
+          path: '/',
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/x-amz-json-1.0',
+            'X-Amz-Target': `DynamoDB_20120810.${target}`,
+            'Content-Length': Buffer.byteLength(payload),
+          },
+        }, res => {
+          let raw = '';
+          res.on('data', d => { raw += d; });
+          res.on('end', () => resolve({ status: res.statusCode ?? 0, data: JSON.parse(raw) }));
+        });
+        req.on('error', reject);
+        req.write(payload);
+        req.end();
+      });
+
+    try {
+      await post('CreateTable', {
+        TableName: 'wire-foo',
+        KeySchema: [{ AttributeName: 'id', KeyType: 'HASH' }],
+        AttributeDefinitions: [{ AttributeName: 'id', AttributeType: 'S' }],
+      });
+
+      const create = await post('UpdateTable', {
+        TableName: 'wire-foo',
+        AttributeDefinitions: [{ AttributeName: 'gk', AttributeType: 'S' }],
+        GlobalSecondaryIndexUpdates: [{
+          Create: {
+            IndexName: 'gsi1',
+            KeySchema: [{ AttributeName: 'gk', KeyType: 'HASH' }],
+            Projection: { ProjectionType: 'ALL' },
+          },
+        }],
+      });
+      expect(create.status).toBe(200);
+      expect(create.data.TableDescription.GlobalSecondaryIndexes).toHaveLength(1);
+
+      const drop = await post('UpdateTable', {
+        TableName: 'wire-foo',
+        GlobalSecondaryIndexUpdates: [{ Delete: { IndexName: 'gsi1' } }],
+      });
+      expect(drop.status).toBe(200);
+      expect(drop.data.TableDescription.GlobalSecondaryIndexes).toHaveLength(0);
+
+      const del = await post('DeleteTable', { TableName: 'wire-foo' });
+      expect(del.status).toBe(200);
+      expect(del.data.TableDescription.TableStatus).toBe('DELETING');
+
+      const list = await post('ListTables', {});
+      expect(list.data.TableNames).not.toContain('wire-foo');
+    } finally {
+      await srv.stop();
+    }
+  });
+
+  it('wires DescribeTimeToLive and UpdateTimeToLive', async () => {
+    const { HttpServer } = await import('../src/server/HttpServer');
+    const http = await import('http');
+
+    const srv = new HttpServer(undefined, { port: 0 });
+    await srv.start();
+    const addr = (srv as any).server.address();
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    const post = (target: string, body: object): Promise<{ status: number; data: any }> =>
+      new Promise((resolve, reject) => {
+        const payload = JSON.stringify(body);
+        const url = new URL(baseUrl);
+        const req = http.request({
+          hostname: url.hostname,
+          port: parseInt(url.port),
+          path: '/',
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/x-amz-json-1.0',
+            'X-Amz-Target': `DynamoDB_20120810.${target}`,
+            'Content-Length': Buffer.byteLength(payload),
+          },
+        }, res => {
+          let raw = '';
+          res.on('data', d => { raw += d; });
+          res.on('end', () => resolve({ status: res.statusCode ?? 0, data: JSON.parse(raw) }));
+        });
+        req.on('error', reject);
+        req.write(payload);
+        req.end();
+      });
+
+    try {
+      await post('CreateTable', {
+        TableName: 'ttl-foo',
+        KeySchema: [{ AttributeName: 'id', KeyType: 'HASH' }],
+        AttributeDefinitions: [{ AttributeName: 'id', AttributeType: 'S' }],
+      });
+
+      const initial = await post('DescribeTimeToLive', { TableName: 'ttl-foo' });
+      expect(initial.data.TimeToLiveDescription.TimeToLiveStatus).toBe('DISABLED');
+
+      const enable = await post('UpdateTimeToLive', {
+        TableName: 'ttl-foo',
+        TimeToLiveSpecification: { Enabled: true, AttributeName: 'expiresAt' },
+      });
+      expect(enable.status).toBe(200);
+
+      const after = await post('DescribeTimeToLive', { TableName: 'ttl-foo' });
+      expect(after.data.TimeToLiveDescription.TimeToLiveStatus).toBe('ENABLED');
+      expect(after.data.TimeToLiveDescription.AttributeName).toBe('expiresAt');
+    } finally {
+      await srv.stop();
+    }
+  });
+
+  it('wires ListStreams, DescribeStream, GetShardIterator, GetRecords (both target prefixes)', async () => {
+    const { HttpServer } = await import('../src/server/HttpServer');
+    const http = await import('http');
+
+    const srv = new HttpServer(undefined, { port: 0 });
+    await srv.start();
+    const addr = (srv as any).server.address();
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    const post = (prefix: string, op: string, body: object): Promise<{ status: number; data: any }> =>
+      new Promise((resolve, reject) => {
+        const payload = JSON.stringify(body);
+        const url = new URL(baseUrl);
+        const req = http.request({
+          hostname: url.hostname,
+          port: parseInt(url.port),
+          path: '/',
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/x-amz-json-1.0',
+            'X-Amz-Target': `${prefix}.${op}`,
+            'Content-Length': Buffer.byteLength(payload),
+          },
+        }, res => {
+          let raw = '';
+          res.on('data', d => { raw += d; });
+          res.on('end', () => resolve({ status: res.statusCode ?? 0, data: JSON.parse(raw) }));
+        });
+        req.on('error', reject);
+        req.write(payload);
+        req.end();
+      });
+
+    try {
+      await post('DynamoDB_20120810', 'CreateTable', {
+        TableName: 'stream-foo',
+        KeySchema: [{ AttributeName: 'id', KeyType: 'HASH' }],
+        AttributeDefinitions: [{ AttributeName: 'id', AttributeType: 'S' }],
+        StreamSpecification: { StreamEnabled: true, StreamViewType: 'NEW_AND_OLD_IMAGES' },
+      });
+
+      srv.itemStore.streams.enableStream('stream-foo', srv.itemStore.describeTable('stream-foo'));
+
+      await post('DynamoDB_20120810', 'PutItem', {
+        TableName: 'stream-foo',
+        Item: { id: { S: '1' }, v: { S: 'a' } },
+      });
+
+      const list = await post('DynamoDBStreams_20120810', 'ListStreams', {});
+      expect(list.status).toBe(200);
+      expect(list.data.Streams.length).toBeGreaterThan(0);
+      const arn = list.data.Streams[0].StreamArn;
+
+      const desc = await post('DynamoDBStreams_20120810', 'DescribeStream', { StreamArn: arn });
+      expect(desc.status).toBe(200);
+      expect(desc.data.StreamDescription.TableName).toBe('stream-foo');
+      const shardId = desc.data.StreamDescription.Shards[0].ShardId;
+
+      const iter = await post('DynamoDBStreams_20120810', 'GetShardIterator', {
+        StreamArn: arn,
+        ShardId: shardId,
+        ShardIteratorType: 'TRIM_HORIZON',
+      });
+      expect(iter.status).toBe(200);
+      expect(iter.data.ShardIterator).toBeTruthy();
+
+      const records = await post('DynamoDBStreams_20120810', 'GetRecords', {
+        ShardIterator: iter.data.ShardIterator,
+      });
+      expect(records.status).toBe(200);
+      expect(Array.isArray(records.data.Records)).toBe(true);
+    } finally {
+      await srv.stop();
+    }
+  });
+});
