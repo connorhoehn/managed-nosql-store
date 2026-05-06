@@ -2,7 +2,7 @@ import { Item, Key, ExpressionContext } from '../types';
 import { ItemStore } from '../store/ItemStore';
 import { evaluateCondition } from '../expressions/condition';
 import { applyUpdateExpression } from '../expressions/update';
-import { TransactionCanceledException, ConditionalCheckFailedException } from '../errors';
+import { TransactionCanceledException, ConditionalCheckFailedException, ValidationException } from '../errors';
 
 // ── TransactWriteItems ────────────────────────────────────────────────────────
 
@@ -53,6 +53,14 @@ export interface TransactWriteItemsInput {
 
 export function transactWriteItems(store: ItemStore, input: TransactWriteItemsInput): void {
   const { transactItems } = input;
+
+  // E3: TransactWriteItems max 100 items validation
+  if (transactItems.length > 100) {
+    throw new ValidationException(
+      `Member must have length less than or equal to 100`
+    );
+  }
+
   const cancellationReasons: Array<{ code: string; message: string }> = [];
 
   // Phase 1: evaluate all conditions, collect failures

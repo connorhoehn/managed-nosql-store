@@ -1,7 +1,7 @@
 import { Item, Key, ExpressionContext } from '../types';
-import { ItemStore } from '../store/ItemStore';
+import { DurableItemStore } from '../store/DurableItemStore';
 import { evaluateCondition } from '../expressions/condition';
-import { ConditionalCheckFailedException } from '../errors';
+import { ConditionalCheckFailedException, ValidationException } from '../errors';
 
 export interface PutItemInput {
   tableName: string;
@@ -16,25 +16,33 @@ export interface PutItemOutput {
   attributes?: Item;
 }
 
-export function putItem(store: ItemStore, input: PutItemInput): PutItemOutput {
+export async function putItem(store: DurableItemStore, input: PutItemInput): Promise<PutItemOutput> {
   const { tableName, item, conditionExpression, returnValues = 'NONE' } = input;
   const ctx: ExpressionContext = {
     expressionAttributeNames: input.expressionAttributeNames,
     expressionAttributeValues: input.expressionAttributeValues,
   };
 
+  // E1: Item size validation (400KB limit)
+  const itemSize = JSON.stringify(item).length;
+  if (itemSize > 400 * 1024) {
+    throw new ValidationException(
+      `Item size has exceeded the maximum allowed size of 400 KB`
+    );
+  }
+
   const schema = store.getSchema(tableName);
   const key: Key = { [schema.hashKey.name]: item[schema.hashKey.name] };
   if (schema.sortKey) key[schema.sortKey.name] = item[schema.sortKey.name];
 
   if (conditionExpression) {
-    const existing = store.get(tableName, key) ?? {} as Item;
+    const existing = await store.get(tableName, key) ?? {} as Item;
     if (!evaluateCondition(conditionExpression, existing, ctx)) {
       throw new ConditionalCheckFailedException();
     }
   }
 
-  const old = store.put(tableName, item);
+  const old = await store.put(tableName, item);
 
   return {
     attributes: returnValues === 'ALL_OLD' ? old : undefined,

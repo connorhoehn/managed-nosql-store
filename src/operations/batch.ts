@@ -3,6 +3,7 @@ import { ItemStore } from '../store/ItemStore';
 import { getItem } from './get-item';
 import { putItem } from './put-item';
 import { deleteItem } from './delete-item';
+import { ValidationException } from '../errors';
 
 // ── BatchGetItem ──────────────────────────────────────────────────────────────
 
@@ -23,6 +24,17 @@ export interface BatchGetItemOutput {
 }
 
 export function batchGetItem(store: ItemStore, input: BatchGetItemInput): BatchGetItemOutput {
+  // E2: BatchGetItem max 100 keys validation
+  let totalKeys = 0;
+  for (const req of Object.values(input.requestItems)) {
+    totalKeys += req.keys.length;
+  }
+  if (totalKeys > 100) {
+    throw new ValidationException(
+      `Too many items requested for the BatchGetItem call. Maximum: 100`
+    );
+  }
+
   const responses: Record<string, Item[]> = {};
 
   for (const [tableName, req] of Object.entries(input.requestItems)) {
@@ -59,6 +71,17 @@ export interface BatchWriteItemOutput {
 }
 
 export function batchWriteItem(store: ItemStore, input: BatchWriteItemInput): BatchWriteItemOutput {
+  // E2: BatchWriteItem max 25 items validation
+  let totalRequests = 0;
+  for (const requests of Object.values(input.requestItems)) {
+    totalRequests += requests.length;
+  }
+  if (totalRequests > 25) {
+    throw new ValidationException(
+      `Too many items requested for the BatchWriteItem call. Maximum: 25`
+    );
+  }
+
   for (const [tableName, requests] of Object.entries(input.requestItems)) {
     for (const req of requests) {
       if ('PutRequest' in req) {
