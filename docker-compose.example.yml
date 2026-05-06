@@ -1,0 +1,22 @@
+# Drop-in replacement for amazon/dynamodb-local.
+# Swap this in wherever you have:
+#   image: amazon/dynamodb-local
+#   command: ["-jar", "DynamoDBLocal.jar", "-inMemory", "-port", "8000"]
+#
+# Usage: set AWS_ENDPOINT_URL=http://localhost:8000 (or endpoint option in SDK)
+
+version: "3.9"
+services:
+  dynamodb-local:
+    image: ghcr.io/connorhoehn/managed-nosql-store:latest
+    container_name: managed-nosql-store
+    ports:
+      - "8000:8000"
+    environment:
+      PORT: "8000"
+      HOST: "0.0.0.0"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8000/ --post-data '{}' --header 'X-Amz-Target: DynamoDB_20120810.ListTables' --header 'Content-Type: application/x-amz-json-1.0' || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
