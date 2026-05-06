@@ -71,6 +71,8 @@ npm start  # listens on http://localhost:8000
 | CreateTable | ✅ | Hash + range keys, GSIs |
 | ListTables | ✅ | |
 | DescribeTable | ✅ | |
+| DeleteTable | ✅ | Drops items, GSI keyspaces, stream/TTL state |
+| UpdateTable | ✅ | `GlobalSecondaryIndexUpdates` (Create/Delete), 20-GSI cap enforced |
 | **Single Item Ops** | | |
 | PutItem | ✅ | ConditionExpression, ReturnValues |
 | GetItem | ✅ | ConsistentRead, ProjectionExpression |
@@ -122,7 +124,7 @@ Speaks the DDB JSON wire protocol (`X-Amz-Target: DynamoDB_20120810.*`) — **10
 |---------|---------------------|---------------|
 | GSI consistency | **Synchronous** (always up-to-date) | Eventually consistent (lag) |
 | Capacity tracking | Not tracked | ConsumedCapacity returned |
-| Throttling | No throttling | Provisioned/on-demand limits |
+| Throttling | Admission-control (in-flight ceiling, returns `ProvisionedThroughputExceededException` / HTTP 429) | Provisioned/on-demand WCU/RCU limits |
 | Item size limit | ✅ 400 KB | ✅ 400 KB |
 | Batch size limits | ✅ 25 writes / 100 gets | ✅ 25 writes / 100 gets |
 | Transaction limits | ✅ 100 items / 4 MB | ✅ 100 items / 4 MB |
@@ -311,23 +313,32 @@ See `.planning/migration/websocket-gateway-playbook.md` for a full migration exa
 
 ## Current Status
 
+**v0.1.0** — first semver release. See [CHANGELOG.md](CHANGELOG.md) for the
+full breakdown.
+
 **Phase 1-7 Complete** ✅
 - All CRUD operations (Put/Get/Update/Delete/Query/Scan/Batch/Transact)
 - Expressions (Condition/Update/KeyCondition/Filter/Projection)
 - Indexes (GSI up to 20 + LSI up to 5, all projection types)
-- Streams (projections + iterators + GetRecords + at-least-once consumer guide)
-- TTL with background sweeper
+- Streams (projections + iterators + GetRecords + at-least-once consumer guide), wired over the wire
+- TTL with background sweeper (O(log N + k)), `UpdateTimeToLive` / `DescribeTimeToLive` wired
+- Table management: Create / Describe / List / Delete / Update (GSI add/remove)
 - DDB JSON wire protocol (54 ops tested)
 - Docker image as drop-in replacement
-- Operational dashboard + metrics API
+- Operational dashboard + metrics API (now includes throttling + backpressure stats)
 - Benchmark harness + stress tests
 - Property-based consistency tests (1000 random seeds)
 - Multi-node in-process cluster with leader failover
 
-**Phase 8 In Progress**
+**Phase 8 — Mostly Landed**
 - Backup/restore + point-in-time recovery
 - Distributed Raft consensus (production deployment path)
+- Backpressure / admission control (HTTP 429 + `ProvisionedThroughputExceededException`)
+- Anti-entropy / replica repair (background `MerkleSyncer`, opt-in)
 - CI/CD pipeline
+
+**Deferred to v0.1.1**
+- Snapshot/restore expansion (full table data in Raft snapshots; currently schemas only)
 
 ## License
 
