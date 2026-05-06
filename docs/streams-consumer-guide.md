@@ -2,6 +2,32 @@
 
 This guide explains how to consume DDB Streams from managed-nosql-store with at-least-once delivery guarantees.
 
+## Implementation: InMemoryChangeFeed
+
+Under the hood, `StreamManager` (`src/streams/StreamManager.ts`) backs each
+streamed table with one `InMemoryChangeFeed` from distributed-core — a
+bounded in-memory ring of mutations. Wire-level `SequenceNumber`s are minted
+from the feed's monotonic per-table seq, projected to the DDB
+21-digit zero-padded decimal format. `appendToChangeFeed()` is preserved as a
+public surface for tests and for callers injecting pre-shaped entries (e.g.
+cross-DC replication).
+
+Because the feed is a bounded ring, **records that have been evicted before a
+consumer reads them are gone**. The HTTP `GetRecords` path detects this
+up-front and surfaces it as `ValidationException` with a message of the form:
+
+```
+Shard iterator points to evicted data (cursor=<N>, oldest=<M>)
+```
+
+When using `StreamManager` programmatically, the underlying primitive throws
+`CursorEvictedError` (re-exported from `managed-nosql-store/streams`); the
+HTTP layer translates this into the validation error above so AWS SDK
+clients see a familiar shape. A consumer that hits this should re-acquire a
+fresh iterator with `TRIM_HORIZON` (replay all retained data) or `LATEST`
+(skip to the live tail) and accept that the gap of evicted records will not
+be redelivered.
+
 ## At-Least-Once Delivery Pattern
 
 DDB Streams provide **at-least-once delivery**: the same record may be delivered multiple times (e.g., after consumer crash/restart). Consumers must implement **deduplication** to handle duplicate records idempotently.
@@ -177,7 +203,14 @@ When the consumer crashes:
 2. **Resume** using `AFTER_SEQUENCE_NUMBER` with checkpoint's sequence number
 3. **Reprocess** from that point forward
 
-If checkpoint is stale (> 15 minutes), the iterator may have expired. Start from `TRIM_HORIZON` or `LATEST` and accept some duplicate processing.
+If the checkpoint is stale (> 15 minutes), the iterator may have expired. Start from `TRIM_HORIZON` or `LATEST` and accept some duplicate processing.
+
+If the checkpoint points to a sequence number older than the change feed's
+oldest retained record, `GetRecords` raises `ValidationException("Shard
+iterator points to evicted data ...")` (the wire surface for the underlying
+`CursorEvictedError`). Treat this as "checkpoint too old" and recover by
+calling `GetShardIterator` with `TRIM_HORIZON` (or `LATEST`) and accepting
+that the evicted prefix will not be redelivered.
 
 ---
 

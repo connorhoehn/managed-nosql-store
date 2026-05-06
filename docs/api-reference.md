@@ -45,9 +45,51 @@ X-Amz-Target: DynamoDB_20120810.CreateTable
 **Limits**: max 20 GSIs, max 5 LSIs.  
 **GSI projection types**: `ALL`, `KEYS_ONLY`, `INCLUDE` (with `NonKeyAttributes`).
 
-### DescribeTable / ListTables / DeleteTable
+### DescribeTable / ListTables
 
 Standard DynamoDB shapes. See [AWS docs](https://docs.aws.amazon.com/amazondynamodb/latest/APIReference/).
+
+### DeleteTable
+
+Removes a table and all of its items. Returns the table description with `TableStatus: "DELETING"` (for AWS-SDK parity); the table is removed synchronously in this implementation.
+
+```json
+POST /
+X-Amz-Target: DynamoDB_20120810.DeleteTable
+
+{ "TableName": "orders" }
+```
+
+### UpdateTable
+
+Add or remove a Global Secondary Index on an existing table. Each `GlobalSecondaryIndexUpdates` entry must specify exactly one of `Create`, `Delete`, or `Update` (no-op).
+
+```json
+POST /
+X-Amz-Target: DynamoDB_20120810.UpdateTable
+
+{
+  "TableName": "orders",
+  "AttributeDefinitions": [
+    { "AttributeName": "customerId", "AttributeType": "S" }
+  ],
+  "GlobalSecondaryIndexUpdates": [
+    {
+      "Create": {
+        "IndexName": "by-customer",
+        "KeySchema": [{ "AttributeName": "customerId", "KeyType": "HASH" }],
+        "Projection": { "ProjectionType": "ALL" }
+      }
+    },
+    {
+      "Delete": { "IndexName": "old-index" }
+    }
+  ]
+}
+```
+
+**Limits**: total GSI count after update may not exceed 20 (raises `ValidationException`).
+**Backfill**: GSI creation is synchronous and includes existing rows — the new index is queryable immediately on success. The wire response sets `IndexStatus: "ACTIVE"` for current indexes.
 
 ---
 
@@ -301,6 +343,25 @@ Cross-table snapshot reads up to 100 items.
 
 Items with `expiresAt` (Unix timestamp, `N` type) older than `now` are swept every 5 minutes by the background sweeper. Swept items emit `REMOVE` stream events if streams are enabled.
 
+### DescribeTimeToLive
+
+```json
+{ "TableName": "sessions" }
+```
+
+Response:
+
+```json
+{
+  "TimeToLiveDescription": {
+    "TimeToLiveStatus": "ENABLED",
+    "AttributeName": "expiresAt"
+  }
+}
+```
+
+`TimeToLiveStatus` is `DISABLED` when no TTL attribute has been configured for the table. `AttributeName` is omitted in the disabled case.
+
 ---
 
 ## Data Types
@@ -341,3 +402,4 @@ See `docs/dashboard-guide.md` for the full metrics schema.
 | `ValidationException` | 400 | Invalid input (missing key, bad expression, etc.) |
 | `TransactionCanceledException` | 400 | One or more TransactWriteItems conditions failed |
 | `TransactionConflictException` | 400 | Concurrent transaction conflict |
+| `ProvisionedThroughputExceededException` | 400 | Admission control rejected the request (in-flight ceiling or queue depth exceeded — see `RequestThrottle` and `BACKPRESSURE_*` env vars). Retryable with the AWS SDK's default backoff. |

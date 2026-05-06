@@ -68,9 +68,11 @@ npm start  # listens on http://localhost:8000
 | Operation | Status | Notes |
 |-----------|--------|-------|
 | **Table Management** | | |
-| CreateTable | ✅ | Hash + range keys, GSIs |
+| CreateTable | ✅ | Hash + range keys, GSIs, LSIs, StreamSpecification, BillingMode |
 | ListTables | ✅ | |
 | DescribeTable | ✅ | |
+| DeleteTable | ✅ | Synchronous remove; returns `TableStatus: DELETING` for SDK parity |
+| UpdateTable | ✅ | Add/remove GSI via `GlobalSecondaryIndexUpdates` (Create/Delete/Update). Backfill is synchronous |
 | **Single Item Ops** | | |
 | PutItem | ✅ | ConditionExpression, ReturnValues |
 | GetItem | ✅ | ConsistentRead, ProjectionExpression |
@@ -95,11 +97,14 @@ npm start  # listens on http://localhost:8000
 | FilterExpression | ✅ | Post-scan filtering |
 | ProjectionExpression | ✅ | All read operations (GetItem/Query/Scan/Batch/Transact) |
 | **Streams** | ✅ | |
-| DynamoDB Streams | ✅ | NEW_IMAGE/OLD_IMAGE/KEYS_ONLY/NEW_AND_OLD_IMAGES, GetShardIterator, GetRecords |
+| DynamoDB Streams | ✅ | NEW_IMAGE/OLD_IMAGE/KEYS_ONLY/NEW_AND_OLD_IMAGES |
+| ListStreams / DescribeStream | ✅ | Per-table |
+| GetShardIterator / GetRecords | ✅ | TRIM_HORIZON / LATEST / AT_SEQUENCE_NUMBER / AFTER_SEQUENCE_NUMBER. Backed by `InMemoryChangeFeed` (bounded ring) — evicted-cursor reads raise `ValidationException` |
 | Stream Consumers | ✅ | At-least-once delivery, checkpointing, see `docs/streams-consumer-guide.md` |
 | **Other** | | |
-| TTL | ✅ | Background sweeper (5-min interval), emits stream events |
+| TTL (UpdateTimeToLive / DescribeTimeToLive) | ✅ | Background sweeper (5-min interval), emits `REMOVE` stream events |
 | Pagination | ✅ | Query/Scan with LastEvaluatedKey/ExclusiveStartKey |
+| Admission control / backpressure | ✅ | `RequestThrottle` returns `ProvisionedThroughputExceededException`; tunable via `BACKPRESSURE_*` env vars |
 
 ### Data Types
 
@@ -122,7 +127,7 @@ Speaks the DDB JSON wire protocol (`X-Amz-Target: DynamoDB_20120810.*`) — **10
 |---------|---------------------|---------------|
 | GSI consistency | **Synchronous** (always up-to-date) | Eventually consistent (lag) |
 | Capacity tracking | Not tracked | ConsumedCapacity returned |
-| Throttling | No throttling | Provisioned/on-demand limits |
+| Throttling | Admission control (`RequestThrottle`) returns `ProvisionedThroughputExceededException` | Provisioned/on-demand limits |
 | Item size limit | ✅ 400 KB | ✅ 400 KB |
 | Batch size limits | ✅ 25 writes / 100 gets | ✅ 25 writes / 100 gets |
 | Transaction limits | ✅ 100 items / 4 MB | ✅ 100 items / 4 MB |
@@ -132,10 +137,11 @@ Speaks the DDB JSON wire protocol (`X-Amz-Target: DynamoDB_20120810.*`) — **10
 | Feature | managed-nosql-store | amazon/dynamodb-local |
 |---------|---------------------|------------------------|
 | GSI maintenance | Leader-elected background writer | In-process |
-| Clustering | ✅ Raft-backed (Phase 8) | ❌ Single-node only |
-| Streams | ✅ Always-on ChangeFeed | Opt-in per table |
-| Cross-DC replication | ✅ Built-in (Phase 8) | ❌ Not supported |
-| Persistent storage | In-memory + WAL (Phase 8) | -inMemory or -dbPath file |
+| Clustering | ✅ Raft-backed (`RaftClusterServer`) + in-process `MultiNodeCluster` | ❌ Single-node only |
+| Anti-entropy | ✅ Periodic Merkle sync (`src/cluster/antientropy/`) | ❌ Not applicable |
+| Streams | ✅ `InMemoryChangeFeed`-backed, opt-in per table via `StreamSpecification` | Opt-in per table |
+| Cross-DC replication | ✅ `GlobalTables` + shard export (see `src/cluster/GlobalTables.ts`) | ❌ Not supported |
+| Persistent storage | In-memory + WAL + snapshots (PITR via `WalManager` + `SnapshotManager`) | -inMemory or -dbPath file |
 
 ## Development
 
@@ -353,10 +359,14 @@ See `.planning/migration/websocket-gateway-playbook.md` for a full migration exa
 - Property-based consistency tests (1000 random seeds)
 - Multi-node in-process cluster with leader failover
 
-**Phase 8 In Progress**
-- Backup/restore + point-in-time recovery
-- Distributed Raft consensus (production deployment path)
-- CI/CD pipeline
+**Phase 8 — Largely Landed**
+- ✅ Backup/restore + point-in-time recovery (`SnapshotManager` + `WalManager`)
+- ✅ Distributed Raft consensus (`RaftClusterServer`, `DynamoStateMachine`)
+- ✅ Anti-entropy / Merkle sync (`src/cluster/antientropy/`)
+- ✅ Global tables + partition routing (`GlobalTables`, `PartitionRouter`)
+- ✅ Admission control / backpressure (`RequestThrottle`)
+- ✅ DeleteTable / UpdateTable (add/remove GSI)
+- ⏳ CI/CD pipeline
 
 ## License
 
