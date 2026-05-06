@@ -62,6 +62,45 @@ metrics.setGSILag(0); // Synchronous GSI writes
 | `ddb_gsi_lag_ms` | Gauge | - | GSI lag in milliseconds (0 for synchronous writes) |
 | `ddb_errors_total` | Counter | - | Total errors |
 
+### LocalMetrics dashboard snapshot
+
+The HTTP server (`src/server/HttpServer.ts`) wires its `RequestThrottle` into
+`LocalMetrics`, which exposes two additional fields on the dashboard JSON
+snapshot at `GET /dashboard/metrics`:
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `throttled` | counter (number) | Cumulative count of requests rejected by the admission gate. Always present. Each rejection also increments `errors`. |
+| `backpressure` | object (optional) | Live `RequestThrottle.stats()` snapshot. Present when a provider is registered (true by default for the HTTP server). |
+
+`backpressure` shape:
+
+```json
+{
+  "enabled": true,
+  "inFlight": 12,
+  "maxInFlight": 1024,
+  "totalAccepted": 9421,
+  "totalRejected": 3
+}
+```
+
+### Backpressure / admission control
+
+`BackpressureController` (from distributed-core) is wrapped by
+`RequestThrottle` to gate the HTTP request path. When in-flight ≥
+`maxInFlight` or the controller's queue is at `maxQueueSize`, the request is
+rejected with `ProvisionedThroughputExceededException` (the AWS SDK retries
+this with default backoff) and `LocalMetrics.recordThrottled()` fires.
+
+Tunable via env vars:
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `BACKPRESSURE_ENABLED` | `1` | Set `0` / `false` to disable admission control entirely. |
+| `BACKPRESSURE_MAX_INFLIGHT` | `1024` | Hard ceiling on concurrent in-flight requests. |
+| `BACKPRESSURE_MAX_QUEUE` | = max-inflight | Soft admission queue depth. |
+
 ## Prometheus Scraping
 
 Add managed-nosql-store to your Prometheus scrape config:

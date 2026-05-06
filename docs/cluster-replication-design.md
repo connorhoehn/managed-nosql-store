@@ -265,21 +265,72 @@ assert(consistentRead.item.value.N === '42');
 
 **Recommendation**: Use replication for durability, not performance. For high throughput, shard across multiple clusters.
 
+## Anti-Entropy / Merkle Sync
+
+`MultiNodeCluster` constructs an `AntiEntropySweeper` (see
+`src/cluster/antientropy/`) that periodically Merkle-syncs every replica with
+every peer to catch divergence that Raft alone cannot heal — bit-rot, missed
+applies during partition, follower drift after recovery.
+
+### What it does
+
+- For each `(replica, table, peer)` tuple, builds a Merkle tree over the
+  per-replica `ItemStore` (via `ItemStoreKVAdapter`) and exchanges roots.
+- Repairs only the LOCAL replica with values pulled from the peer. The
+  exchange uses distributed-core's `MerkleSyncer` (the C1 contract).
+- Skips silently when both sides hash equal — a quiescent 1000-item table
+  costs two scans + two hashes per peer, well under 1 ms in practice.
+
+### Conflict resolution
+
+Default resolver is **leader-wins**: if the peer is the current leader and the
+local replica is not, the peer's value (including a tombstone, i.e.
+`undefined`) overwrites the local copy. If neither side is the leader (e.g.
+the leader was killed mid-sweep), the local value is kept — anti-entropy must
+not amplify follower-only corruption. Callers can override via the
+`resolverFactory` option.
+
+### Wiring
+
+```typescript
+const cluster = new MultiNodeCluster({
+  nodes: ['node-0', 'node-1', 'node-2'],
+  antiEntropy: {
+    intervalMs: 60_000,        // sweep cadence (default 60s)
+    leafSize: 64,              // Merkle leaf granularity
+    onDivergence: (info) => {  // alerts before convergence
+      log.warn(`drift: ${info.tableName} ${info.localNodeId}↔${info.peerNodeId} keys=${info.keysCompared} repaired=${info.keysRepaired}`);
+    },
+  },
+});
+cluster.startAntiEntropy(); // off by default to keep tests deterministic
+```
+
+The sweeper is constructed by default but **not** auto-started — call
+`startAntiEntropy()` (or run a one-shot `runAntiEntropySweep()` for tests).
+Pass `antiEntropy: false` to skip construction entirely.
+
+### What it does NOT do
+
+- It is out-of-band of Raft — it never appends to the log or interacts with
+  consensus. Repairs are direct writes to the local `ItemStore`.
+- Default behaviour logs every divergence (`alertOnDivergence: true`) so
+  operators get a signal *before* convergence happens silently.
+
 ## Phase 8 Roadmap
 
 1. ✅ Phase 6 complete (benchmarks, stress tests, metrics, dashboard)
 2. ✅ Phase 7 complete (backup + PITR design)
-3. **Phase 8.1**: Raft integration (ClusterManager skeleton)
-4. **Phase 8.2**: Leader election + heartbeats
-5. **Phase 8.3**: Log replication for writes
-6. **Phase 8.4**: ConsistentRead routing
-7. **Phase 8.5**: Kill-leader test
-8. **Phase 8.6**: Performance tuning (batching, pipelining)
+3. ✅ **Phase 8.1**: Raft integration — `ClusterManager`, `MultiNodeCluster`, `RaftClusterServer`, `DynamoStateMachine` are wired to distributed-core's `RaftStateMachineBase` (see `src/cluster/`).
+4. ✅ **Phase 8.2**: Leader election + heartbeats
+5. ✅ **Phase 8.3**: Log replication for writes
+6. ✅ **Phase 8.4**: ConsistentRead routing
+7. ✅ **Phase 8.5**: Kill-leader test (see cluster integration tests)
+8. ✅ **Phase 8.7**: Anti-entropy sweeper (`src/cluster/antientropy/`)
+9. **Phase 8.6**: Performance tuning (batching, pipelining) — partial
 
 ## Current Status
 
-**Design**: Complete  
-**Implementation**: Not started (blocked on Phase 6 completion)  
-**Next Step**: Implement ClusterManager with distributed-core RaftNode
-
-For Phase 8 implementation, operator should confirm priority vs. other projects (message-queue, websocket-gateway) given the significant performance tradeoffs.
+**Design**: Complete
+**Implementation**: In-process `MultiNodeCluster` + production `RaftClusterServer` are landed; anti-entropy sweeper is wired but disabled-by-default (call `startAntiEntropy()` to enable).
+**Next Step**: Pipelining/batching tuning under `RaftClusterServer`.
