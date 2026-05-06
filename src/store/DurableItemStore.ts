@@ -1,4 +1,4 @@
-import { AttributeValue, Item, Key, TableSchema } from '../types';
+import { AttributeValue, Item, Key, TableSchema, KeyDefinition, ProjectionType } from '../types';
 import { ResourceNotFoundException, ResourceInUseException, ValidationException } from '../errors';
 import { MemoryKVStore, WALWriterImpl, InMemoryChangeFeed } from 'distributed-core';
 import type { KVStore, EntityUpdate, ChangeFeed, Mutation } from 'distributed-core';
@@ -188,7 +188,7 @@ export class DurableItemStore {
   async updateTable(
     tableName: string,
     updates: {
-      addGSIs?: Array<{ indexName: string; hashKey: KeyDefinition; sortKey?: KeyDefinition; projection: { type: string; nonKeyAttributes?: string[] } }>;
+      addGSIs?: Array<{ indexName: string; hashKey: KeyDefinition; sortKey?: KeyDefinition; projection: { type: ProjectionType; nonKeyAttributes?: string[] } }>;
       removeGSIs?: string[]; // index names
     }
   ): Promise<void> {
