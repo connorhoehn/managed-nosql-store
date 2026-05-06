@@ -5,6 +5,7 @@
  */
 import { ItemStore } from '../store/ItemStore';
 import { createTable } from '../operations/create-table';
+import { deleteTable } from '../operations/delete-table';
 import { putItem } from '../operations/put-item';
 import { getItem } from '../operations/get-item';
 import { updateItem } from '../operations/update-item';
@@ -63,6 +64,12 @@ function handleCreateTable(store: ItemStore, body: Record<string, unknown>): obj
     }),
   });
   return { TableDescription: { TableName, TableStatus: 'ACTIVE' } };
+}
+
+function handleDeleteTable(store: ItemStore, body: Record<string, unknown>): object {
+  const { TableName } = body as any;
+  deleteTable(store, { tableName: TableName });
+  return { TableDescription: { TableName, TableStatus: 'DELETING' } };
 }
 
 function handlePutItem(store: ItemStore, body: Record<string, unknown>): object {
@@ -292,6 +299,7 @@ function handleUpdateTimeToLive(store: ItemStore, body: Record<string, unknown>)
 
 const HANDLERS: Record<string, Handler> = {
   CreateTable: handleCreateTable,
+  DeleteTable: handleDeleteTable,
   PutItem: handlePutItem,
   GetItem: handleGetItem,
   UpdateItem: handleUpdateItem,
