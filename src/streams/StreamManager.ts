@@ -116,9 +116,11 @@ export class StreamManager {
   addRecord(tableName: string, schema: TableSchema, eventName: EventName, newItem?: Item, oldItem?: Item): void {
     const feed = this.feedsByTable.get(tableName);
     if (!feed) return; // table has no stream — drop silently
-    // Mint sequence number from the feed's next seq so the wire-level
+    // Mint sequence number from the feed's latest cursor so the wire-level
     // SequenceNumber matches the cursor consumers later resume from.
-    const seq = feed._nextSeq();
+    // `latestCursor()` returns the cursor of the most-recently-published
+    // mutation (or '-1' on empty); +1 gives the seq the next publish will use.
+    const seq = decodeCursorSeq(feed.latestCursor()) + 1;
     if (!this.schemasByTable.has(tableName)) this.schemasByTable.set(tableName, schema);
     this.appendToChangeFeed({
       tableName,
@@ -152,11 +154,6 @@ export class StreamManager {
   //
   // Iterators are NOT snapshotted — they're per-client/in-memory and rebuild
   // naturally as consumers re-issue GetShardIterator after restore.
-  //
-  // Couples (intentionally) to InMemoryChangeFeed's `@internal` accessors
-  // (`_indexOfSeqAtLeast`, `_entryAt`, `_bufferLength`, `_oldestSeq`,
-  // `_nextSeq`) — see handoff #346 to distributed-core. Same accessors are
-  // already used elsewhere in this file for GetRecords.
 
   /** Iterate streams in a deterministic order (by stream ARN). */
   *iterateStreams(): IterableIterator<Stream> {
@@ -166,27 +163,35 @@ export class StreamManager {
     for (const s of sorted) yield s;
   }
 
-  /** Iterate change-feed entries for a given table in append order. */
+  /**
+   * Iterate change-feed entries for a given table in append order. Drains
+   * the entire retained buffer via `InMemoryChangeFeed.drain(null)`.
+   */
   *iterateChangeFeed(tableName: string): IterableIterator<ChangeFeedEntry> {
     const feed = this.feedsByTable.get(tableName);
     if (!feed) return;
-    const len = feed._bufferLength();
-    for (let i = 0; i < len; i++) {
-      const v = feed._entryAt(i).mutation.value;
-      if (v !== undefined) yield v;
+    // Drain from the oldest retained mutation. Use a large limit (the
+    // in-memory feed caps at 10k by default — match that here).
+    const { records } = feed.drain(null, 10_000);
+    for (const r of records) {
+      if (r.value !== undefined) yield r.value;
     }
   }
 
   /**
    * Returns a deterministic, monotonic counter representing the total seq
    * progress across all per-table feeds. Used for snapshot equality checks.
-   * Note: in the multi-feed model this is the sum of per-feed `_nextSeq()`
-   * values; src and dst will agree iff both have the same set of feeds at
-   * the same per-feed positions.
+   * In the multi-feed model this is the sum of per-feed nextSeq values;
+   * src and dst will agree iff both have the same set of feeds at the same
+   * per-feed positions.
    */
   getSeqCounter(): number {
     let total = 0;
-    for (const feed of this.feedsByTable.values()) total += feed._nextSeq();
+    for (const feed of this.feedsByTable.values()) {
+      // latestCursor() returns the seq of the most-recently published
+      // mutation (or -1 on empty). nextSeq is that + 1.
+      total += decodeCursorSeq(feed.latestCursor()) + 1;
+    }
     return total;
   }
 
@@ -233,7 +238,8 @@ export class StreamManager {
     const stream = this.streams.get(streamArn);
     if (!stream) throw new ResourceNotFoundException(`Stream not found: ${streamArn}`);
     const feed = this.feedsByTable.get(stream.tableName);
-    const hasRecords = feed ? feed._bufferLength() > 0 : false;
+    // `oldestCursor()` returns null iff the buffer is empty.
+    const hasRecords = feed ? feed.oldestCursor() !== null : false;
     return {
       streamDescription: {
         streamArn: stream.streamArn,
@@ -262,9 +268,12 @@ export class StreamManager {
     const stream = this.streams.get(input.streamArn);
     if (!stream) throw new ResourceNotFoundException(`Stream not found: ${input.streamArn}`);
     const feed = this.feedsByTable.get(stream.tableName);
+    // LATEST anchor = "next seq the publisher will assign" =
+    // decode(latestCursor()) + 1. On empty: latestCursor() = '-1' → 0.
+    const nextSeq = feed ? decodeCursorSeq(feed.latestCursor()) + 1 : 0;
     return this.iteratorManager.createIterator(
       stream.tableName, input.shardId, input.shardIteratorType, input.sequenceNumber,
-      0, feed ? feed._nextSeq() : 0,
+      0, nextSeq,
     );
   }
 
@@ -288,25 +297,26 @@ export class StreamManager {
     const feed = this.feedsByTable.get(iter.tableName);
     if (!feed) return { records: [], nextShardIterator: undefined };
 
-    // Detect cursor eviction up-front so the DDB-style error surface stays sync.
-    // (subscribe() would also throw CursorEvictedError, but its async iterator
-    //  doesn't fit the non-blocking GetRecords contract.)
-    const oldestSeq = feed._oldestSeq();
-    if (oldestSeq !== null && iter.position < oldestSeq) {
+    // Drain mutations from `iter.position` up to `limit`. The change-feed
+    // cursor convention is "resume strictly AFTER fromCursor", so we encode
+    // `iter.position - 1` to get records starting at iter.position.
+    const fromCursor = iter.position === 0 ? null : encodeCursorSeq(iter.position - 1);
+    const result = feed.drain(fromCursor, limit);
+
+    // Eviction surface: DDB-style sync ValidationException (subscribe()
+    // would throw CursorEvictedError, but its async iterator doesn't fit
+    // the non-blocking GetRecords contract).
+    if (result.evicted) {
+      const oldest = feed.oldestCursor();
+      const oldestSeq = oldest !== null ? decodeCursorSeq(oldest) : 'n/a';
       throw new ValidationException(
         `Shard iterator points to evicted data (cursor=${iter.position}, oldest=${oldestSeq})`,
       );
     }
 
-    // Drain available mutations from `iter.position` up to `limit`.
-    const startIdx = feed._indexOfSeqAtLeast(iter.position);
     const recordsToReturn: ChangeFeedEntry[] = [];
-    if (startIdx !== -1) {
-      const end = Math.min(feed._bufferLength(), startIdx + limit);
-      for (let i = startIdx; i < end; i++) {
-        const v = feed._entryAt(i).mutation.value;
-        if (v !== undefined) recordsToReturn.push(v);
-      }
+    for (const r of result.records) {
+      if (r.value !== undefined) recordsToReturn.push(r.value);
     }
 
     const records = recordsToReturn.map(e => projectStreamRecord(e, viewType, effectiveSchema));
@@ -319,4 +329,17 @@ export class StreamManager {
   private generateStreamArn(tableName: string): string {
     return `arn:aws:dynamodb:local:000000000000:table/${tableName}/stream/${new Date().toISOString()}`;
   }
+}
+
+// `InMemoryChangeFeed` cursors are decimal-string encodings of monotonic
+// per-feed sequence numbers (documented in `InMemoryChangeFeed.ts`). The
+// public API treats them as opaque, but for DDB Streams we need to convert
+// them to/from numeric seq to mint wire SequenceNumbers and to use as
+// iterator anchors. These two helpers concentrate that coupling.
+function decodeCursorSeq(cursor: string): number {
+  return Number.parseInt(cursor, 10);
+}
+
+function encodeCursorSeq(seq: number): string {
+  return String(seq);
 }
