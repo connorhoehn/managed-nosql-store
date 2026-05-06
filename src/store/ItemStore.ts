@@ -348,32 +348,6 @@ export class ItemStore {
     td.schema = { ...td.schema, gsis: existing.filter(g => g.indexName !== indexName) };
   }
 
-  /** Sweep items that have expired TTL. Returns count of deleted items. */
-  sweepExpired(): number {
-    const now = Math.floor(Date.now() / 1000);
-    let count = 0;
-    for (const [tableName, td] of this.tables.entries()) {
-      const ttlAttr = td.schema.ttlAttribute;
-      if (!ttlAttr) continue;
-      const toDelete: string[] = [];
-      for (const [k, item] of td.items.entries()) {
-        const ttlVal = item[ttlAttr];
-        if (ttlVal && 'N' in ttlVal) {
-          const expiry = parseInt(ttlVal.N, 10);
-          if (expiry <= now) {
-            toDelete.push(k);
-            if (td.schema.streamEnabled) {
-              this.streams.addRecord(tableName, td.schema, 'REMOVE', undefined, { ...item });
-            }
-          }
-        }
-      }
-      for (const k of toDelete) td.items.delete(k);
-      count += toDelete.length;
-    }
-    return count;
-  }
-
   private getTable(name: string): TableData {
     const td = this.tables.get(name);
     if (!td) throw new ResourceNotFoundException(name);
