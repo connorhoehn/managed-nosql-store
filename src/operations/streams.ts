@@ -8,29 +8,31 @@ export function listStreams(store: ItemStore, _body: Record<string, unknown>): o
     Streams: streams.map(s => ({
       StreamArn: s.streamArn,
       TableName: s.tableName,
-      StreamLabel: s.streamArn.split('/stream/')[1] ?? '',
+      StreamLabel: s.streamLabel,
     })),
   };
 }
 
 export function describeStream(store: ItemStore, body: Record<string, unknown>): object {
   const { StreamArn } = body as { StreamArn: string };
-  const info = store.streams.describeStream(StreamArn);
-  if (!info) throw new ValidationException(`Stream not found: ${StreamArn}`);
+  const result = store.streams.describeStream(StreamArn);
+  const d = result.streamDescription;
   return {
     StreamDescription: {
-      StreamArn: info.streamArn,
-      TableName: info.tableName,
-      StreamStatus: 'ENABLED',
-      StreamViewType: 'NEW_AND_OLD_IMAGES',
-      Shards: [
-        {
-          ShardId: info.shardId,
-          SequenceNumberRange: {
-            StartingSequenceNumber: info.sequenceNumberRange.startingSequenceNumber,
-          },
+      StreamArn: d.streamArn,
+      TableName: d.tableName,
+      StreamStatus: d.streamStatus,
+      StreamViewType: d.streamViewType,
+      CreationRequestDateTime: d.creationRequestDateTime,
+      Shards: d.shards.map(s => ({
+        ShardId: s.shardId,
+        SequenceNumberRange: {
+          StartingSequenceNumber: s.sequenceNumberRange.startingSequenceNumber,
+          ...(s.sequenceNumberRange.endingSequenceNumber
+            ? { EndingSequenceNumber: s.sequenceNumberRange.endingSequenceNumber }
+            : {}),
         },
-      ],
+      })),
     },
   };
 }
@@ -41,36 +43,30 @@ export function getShardIterator(store: ItemStore, body: Record<string, unknown>
   if (!validTypes.includes(ShardIteratorType)) {
     throw new ValidationException(`Invalid ShardIteratorType: ${ShardIteratorType}`);
   }
-  const iteratorId = store.streams.getShardIterator(
-    StreamArn,
-    ShardId,
-    ShardIteratorType,
-    SequenceNumber,
-  );
+  const iteratorId = store.streams.getShardIterator({
+    streamArn: StreamArn,
+    shardId: ShardId,
+    shardIteratorType: ShardIteratorType,
+    sequenceNumber: SequenceNumber,
+  });
   return { ShardIterator: iteratorId };
 }
 
 export function getRecords(store: ItemStore, body: Record<string, unknown>): object {
   const { ShardIterator, Limit } = body as { ShardIterator: string; Limit?: number };
-  const viewType: StreamViewType = 'NEW_AND_OLD_IMAGES';
+  const { records, nextShardIterator } = store.streams.getRecords(
+    ShardIterator,
+    'NEW_AND_OLD_IMAGES' as StreamViewType,
+    Limit ?? 1000,
+  );
 
-  const { records, nextShardIterator } = store.streams.getRecords(ShardIterator, viewType, Limit ?? 1000);
-
-  const wireRecords = records.map((r, idx) => ({
-    eventID: String(idx + 1),
-    eventVersion: '1.1',
-    eventSource: 'aws:dynamodb',
-    awsRegion: 'local',
+  const wireRecords = records.map(r => ({
+    eventID: r.eventID,
+    eventVersion: r.eventVersion,
+    eventSource: r.eventSource,
+    awsRegion: r.awsRegion,
     eventName: r.eventName,
-    dynamodb: {
-      ApproximateCreationDateTime: r.approximateCreationDateTime,
-      Keys: r.keys,
-      ...(r.newImage ? { NewImage: r.newImage } : {}),
-      ...(r.oldImage ? { OldImage: r.oldImage } : {}),
-      SequenceNumber: r.sequenceNumber,
-      SizeBytes: r.sizeBytes,
-      StreamViewType: viewType,
-    },
+    dynamodb: r.dynamodb,
   }));
 
   const resp: Record<string, unknown> = { Records: wireRecords };

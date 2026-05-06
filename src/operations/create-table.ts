@@ -17,6 +17,8 @@ export interface CreateTableInput {
     projection?: 'ALL' | 'KEYS_ONLY' | { INCLUDE: string[] };
   }>;
   ttlAttribute?: string;
+  streamEnabled?: boolean;
+  streamViewType?: 'NEW_IMAGE' | 'OLD_IMAGE' | 'KEYS_ONLY' | 'NEW_AND_OLD_IMAGES';
 }
 
 export function createTable(store: ItemStore, input: CreateTableInput): void {
@@ -40,6 +42,8 @@ export function createTable(store: ItemStore, input: CreateTableInput): void {
         : { type: 'INCLUDE', nonKeyAttributes: l.projection?.INCLUDE },
     })),
     ttlAttribute: input.ttlAttribute,
+    streamEnabled: input.streamEnabled,
+    streamViewType: input.streamViewType,
   };
   store.createTable(schema);
 }

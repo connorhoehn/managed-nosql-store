@@ -1,7 +1,9 @@
-import { TableSchema } from '../types';
+import { Item, TableSchema } from '../types';
 import { ShardIteratorManager, ShardIteratorType } from './ShardIteratorManager';
-import { ChangeFeedEntry, projectStreamRecord, StreamRecord, StreamViewType } from './projections';
+import { ChangeFeedEntry, EventName, projectStreamRecord, StreamRecord, StreamViewType } from './projections';
 import { ResourceNotFoundException, ValidationException } from '../errors';
+
+export { StreamViewType };
 
 export interface Stream {
   streamArn: string;
@@ -51,24 +53,66 @@ export interface GetRecordsOutput {
 
 export class StreamManager {
   private streams = new Map<string, Stream>();
+  private streamArnByTable = new Map<string, string>();
   private changeFeedsByTable = new Map<string, ChangeFeedEntry[]>();
+  private schemasByTable = new Map<string, TableSchema>();
   private iteratorManager = new ShardIteratorManager();
+  private seqCounter = 0;
 
   constructor() {}
 
-  enableStream(tableName: string, streamViewType: StreamViewType): string {
+  enableStream(tableName: string, schemaOrViewType?: TableSchema | StreamViewType, explicitViewType?: StreamViewType): string {
+    let schema: TableSchema | undefined;
+    let viewType: StreamViewType;
+
+    if (typeof schemaOrViewType === 'string') {
+      schema = undefined;
+      viewType = schemaOrViewType;
+    } else {
+      schema = schemaOrViewType;
+      viewType = explicitViewType ?? (schema?.streamViewType as StreamViewType | undefined) ?? 'NEW_AND_OLD_IMAGES';
+    }
+
     const streamArn = this.generateStreamArn(tableName);
     const stream: Stream = {
       streamArn,
       tableName,
       streamLabel: new Date().toISOString(),
       streamStatus: 'ENABLED',
-      streamViewType,
+      streamViewType: viewType,
       creationRequestDateTime: Date.now(),
     };
     this.streams.set(streamArn, stream);
+    this.streamArnByTable.set(tableName, streamArn);
     this.changeFeedsByTable.set(tableName, []);
+    if (schema) this.schemasByTable.set(tableName, schema);
     return streamArn;
+  }
+
+  getStreamArn(tableName: string): string | undefined {
+    return this.streamArnByTable.get(tableName);
+  }
+
+  listStreams(): Array<{ streamArn: string; tableName: string; streamLabel: string }> {
+    return Array.from(this.streams.values()).map(s => ({
+      streamArn: s.streamArn,
+      tableName: s.tableName,
+      streamLabel: s.streamLabel,
+    }));
+  }
+
+  addRecord(tableName: string, schema: TableSchema, eventName: EventName, newItem?: Item, oldItem?: Item): void {
+    const seq = String(this.seqCounter++).padStart(21, '0');
+    const entry: ChangeFeedEntry = {
+      tableName,
+      eventName,
+      newImage: newItem,
+      oldImage: oldItem,
+      sequenceNumber: seq,
+      approximateCreationDateTime: Math.floor(Date.now() / 1000),
+    };
+    if (!this.schemasByTable.has(tableName)) this.schemasByTable.set(tableName, schema);
+    this.appendToChangeFeed(entry);
   }
 
   appendToChangeFeed(entry: ChangeFeedEntry): void {
@@ -108,14 +152,20 @@ export class StreamManager {
     };
   }
 
-  getShardIterator(input: GetShardIteratorInput): string {
+  getShardIterator(input: GetShardIteratorInput): string;
+  getShardIterator(streamArn: string, shardId: string, shardIteratorType: ShardIteratorType, sequenceNumber?: string): string;
+  getShardIterator(arg1: GetShardIteratorInput | string, shardId?: string, shardIteratorType?: ShardIteratorType, sequenceNumber?: string): string {
+    const input: GetShardIteratorInput = typeof arg1 === 'string'
+      ? { streamArn: arg1, shardId: shardId!, shardIteratorType: shardIteratorType!, sequenceNumber }
+      : arg1;
+
     const stream = this.streams.get(input.streamArn);
     if (!stream) {
       throw new ResourceNotFoundException(`Stream not found: ${input.streamArn}`);
     }
 
     const entries = this.changeFeedsByTable.get(stream.tableName) || [];
-    const iteratorId = this.iteratorManager.createIterator(
+    return this.iteratorManager.createIterator(
       stream.tableName,
       input.shardId,
       input.shardIteratorType,
@@ -123,12 +173,27 @@ export class StreamManager {
       0,
       entries.length
     );
-
-    return iteratorId;
   }
 
-  getRecords(input: GetRecordsInput, schema: TableSchema): GetRecordsOutput {
-    const iter = this.iteratorManager.getIterator(input.shardIterator);
+  getRecords(input: GetRecordsInput, schema: TableSchema): GetRecordsOutput;
+  getRecords(shardIterator: string, viewTypeOverride: StreamViewType, limit?: number): GetRecordsOutput;
+  getRecords(arg1: GetRecordsInput | string, arg2: TableSchema | StreamViewType, arg3?: number): GetRecordsOutput {
+    let shardIterator: string;
+    let viewTypeOverride: StreamViewType | undefined;
+    let limit: number;
+    let schema: TableSchema | undefined;
+
+    if (typeof arg1 === 'string') {
+      shardIterator = arg1;
+      viewTypeOverride = arg2 as StreamViewType;
+      limit = arg3 ?? 1000;
+    } else {
+      shardIterator = arg1.shardIterator;
+      limit = arg1.limit ?? 1000;
+      schema = arg2 as TableSchema;
+    }
+
+    const iter = this.iteratorManager.getIterator(shardIterator);
     if (!iter) {
       throw new ValidationException('Iterator expired or invalid');
     }
@@ -138,26 +203,23 @@ export class StreamManager {
       throw new ResourceNotFoundException(`Stream not found for table: ${iter.tableName}`);
     }
 
+    const effectiveSchema = schema ?? this.schemasByTable.get(iter.tableName);
+    if (!effectiveSchema) {
+      throw new ValidationException(`No schema stored for table: ${iter.tableName}`);
+    }
+
+    const viewType = viewTypeOverride ?? stream.streamViewType;
     const entries = this.changeFeedsByTable.get(iter.tableName) || [];
-    const limit = input.limit || 1000;
     const recordsToReturn = entries.slice(iter.position, iter.position + limit);
 
-    const records = recordsToReturn.map(entry =>
-      projectStreamRecord(entry, stream.streamViewType, schema)
-    );
+    const records = recordsToReturn.map(entry => projectStreamRecord(entry, viewType, effectiveSchema));
 
     let nextShardIterator: string | undefined;
     if (recordsToReturn.length > 0) {
-      nextShardIterator = this.iteratorManager.advanceIterator(
-        input.shardIterator,
-        recordsToReturn.length
-      );
+      nextShardIterator = this.iteratorManager.advanceIterator(shardIterator, recordsToReturn.length);
     }
 
-    return {
-      records,
-      nextShardIterator,
-    };
+    return { records, nextShardIterator };
   }
 
   private generateStreamArn(tableName: string): string {

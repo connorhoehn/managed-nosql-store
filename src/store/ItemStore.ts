@@ -40,7 +40,7 @@ export class ItemStore {
     }
     this.tables.set(schema.tableName, { schema, items: new Map() });
     if (schema.streamEnabled) {
-      this.streams.enableStream(schema.tableName);
+      this.streams.enableStream(schema.tableName, schema);
     }
   }
 

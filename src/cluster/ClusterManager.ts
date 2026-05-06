@@ -6,7 +6,11 @@
  */
 
 import { ItemStore } from '../store/ItemStore';
-import { PutItemInput, GetItemInput, UpdateItemInput, DeleteItemInput } from '../types';
+import { Item, Key } from '../types';
+
+// Placeholder input types for Phase 8 cluster replication
+interface PutItemInput { tableName: string; item: Item }
+interface GetItemInput { tableName: string; key: Key; consistentRead?: boolean }
 
 export interface ClusterConfig {
   nodeId: string;

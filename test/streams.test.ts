@@ -60,8 +60,8 @@ describe('Change record emission', () => {
     const { records } = store.streams.getRecords(iter, 'NEW_AND_OLD_IMAGES');
     expect(records).toHaveLength(1);
     expect(records[0].eventName).toBe('INSERT');
-    expect(records[0].newImage?.['body']).toEqual({ S: 'hello' });
-    expect(records[0].oldImage).toBeUndefined();
+    expect(records[0].dynamodb.NewImage?.['body']).toEqual({ S: 'hello' });
+    expect(records[0].dynamodb.OldImage).toBeUndefined();
   });
 
   it('second PUT emits MODIFY event with old and new images', () => {
@@ -72,8 +72,8 @@ describe('Change record emission', () => {
     expect(records).toHaveLength(2);
     const modify = records[1];
     expect(modify.eventName).toBe('MODIFY');
-    expect(modify.newImage?.['body']).toEqual({ S: 'world' });
-    expect(modify.oldImage?.['body']).toEqual({ S: 'hello' });
+    expect(modify.dynamodb.NewImage?.['body']).toEqual({ S: 'world' });
+    expect(modify.dynamodb.OldImage?.['body']).toEqual({ S: 'hello' });
   });
 
   it('DELETE emits REMOVE event with old image', () => {
@@ -84,8 +84,8 @@ describe('Change record emission', () => {
     expect(records).toHaveLength(2);
     const remove = records[1];
     expect(remove.eventName).toBe('REMOVE');
-    expect(remove.oldImage?.['body']).toEqual({ S: 'hi' });
-    expect(remove.newImage).toBeUndefined();
+    expect(remove.dynamodb.OldImage?.['body']).toEqual({ S: 'hi' });
+    expect(remove.dynamodb.NewImage).toBeUndefined();
   });
 
   it('writes to non-streamed table produce no records', () => {
@@ -102,7 +102,7 @@ describe('Change record emission', () => {
     }
     const iter = store.streams.getShardIterator(getStreamArn(), `shardId-posts-0`, 'TRIM_HORIZON');
     const { records } = store.streams.getRecords(iter, 'NEW_AND_OLD_IMAGES');
-    const seqNums = records.map(r => r.sequenceNumber);
+    const seqNums = records.map(r => r.dynamodb.SequenceNumber);
     for (let i = 1; i < seqNums.length; i++) {
       expect(BigInt(seqNums[i])).toBeGreaterThan(BigInt(seqNums[i - 1]));
     }
@@ -121,10 +121,10 @@ describe('View type projections', () => {
     const iter = store.streams.getShardIterator(getStreamArn(), 'shardId-posts-0', 'TRIM_HORIZON');
     const { records } = store.streams.getRecords(iter, 'KEYS_ONLY' as StreamViewType);
     for (const r of records) {
-      expect(r.newImage).toBeUndefined();
-      expect(r.oldImage).toBeUndefined();
-      expect(r.keys['roomId']).toBeDefined();
-      expect(r.keys['postId']).toBeDefined();
+      expect(r.dynamodb.NewImage).toBeUndefined();
+      expect(r.dynamodb.OldImage).toBeUndefined();
+      expect(r.dynamodb.Keys['roomId']).toBeDefined();
+      expect(r.dynamodb.Keys['postId']).toBeDefined();
     }
   });
 
@@ -132,24 +132,24 @@ describe('View type projections', () => {
     const iter = store.streams.getShardIterator(getStreamArn(), 'shardId-posts-0', 'TRIM_HORIZON');
     const { records } = store.streams.getRecords(iter, 'NEW_IMAGE' as StreamViewType);
     const modify = records.find(r => r.eventName === 'MODIFY');
-    expect(modify?.newImage).toBeDefined();
-    expect(modify?.oldImage).toBeUndefined();
+    expect(modify?.dynamodb.NewImage).toBeDefined();
+    expect(modify?.dynamodb.OldImage).toBeUndefined();
   });
 
   it('OLD_IMAGE: oldImage present, newImage absent', () => {
     const iter = store.streams.getShardIterator(getStreamArn(), 'shardId-posts-0', 'TRIM_HORIZON');
     const { records } = store.streams.getRecords(iter, 'OLD_IMAGE' as StreamViewType);
     const modify = records.find(r => r.eventName === 'MODIFY');
-    expect(modify?.oldImage).toBeDefined();
-    expect(modify?.newImage).toBeUndefined();
+    expect(modify?.dynamodb.OldImage).toBeDefined();
+    expect(modify?.dynamodb.NewImage).toBeUndefined();
   });
 
   it('NEW_AND_OLD_IMAGES: both present on MODIFY', () => {
     const iter = store.streams.getShardIterator(getStreamArn(), 'shardId-posts-0', 'TRIM_HORIZON');
     const { records } = store.streams.getRecords(iter, 'NEW_AND_OLD_IMAGES' as StreamViewType);
     const modify = records.find(r => r.eventName === 'MODIFY');
-    expect(modify?.newImage).toBeDefined();
-    expect(modify?.oldImage).toBeDefined();
+    expect(modify?.dynamodb.NewImage).toBeDefined();
+    expect(modify?.dynamodb.OldImage).toBeDefined();
   });
 });
 
@@ -179,24 +179,24 @@ describe('Shard iterator types', () => {
     putItem(store, { tableName: 'posts', item: { roomId: { S: 'r1' }, postId: { S: 'p6' } } });
     const { records } = store.streams.getRecords(iter, 'NEW_AND_OLD_IMAGES');
     expect(records).toHaveLength(1);
-    expect(records[0].keys['postId']).toEqual({ S: 'p6' });
+    expect(records[0].dynamodb.Keys['postId']).toEqual({ S: 'p6' });
   });
 
   it('AT_SEQUENCE_NUMBER includes record at that number', () => {
     const allIter = store.streams.getShardIterator(getStreamArn(), 'shardId-posts-0', 'TRIM_HORIZON');
     const { records: all } = store.streams.getRecords(allIter, 'NEW_AND_OLD_IMAGES');
-    const thirdSeq = all[2].sequenceNumber;
+    const thirdSeq = all[2].dynamodb.SequenceNumber;
 
     const iter = store.streams.getShardIterator(getStreamArn(), 'shardId-posts-0', 'AT_SEQUENCE_NUMBER', thirdSeq);
     const { records } = store.streams.getRecords(iter, 'NEW_AND_OLD_IMAGES');
     expect(records).toHaveLength(3); // 3rd, 4th, 5th
-    expect(records[0].sequenceNumber).toBe(thirdSeq);
+    expect(records[0].dynamodb.SequenceNumber).toBe(thirdSeq);
   });
 
   it('AFTER_SEQUENCE_NUMBER excludes the referenced record', () => {
     const allIter = store.streams.getShardIterator(getStreamArn(), 'shardId-posts-0', 'TRIM_HORIZON');
     const { records: all } = store.streams.getRecords(allIter, 'NEW_AND_OLD_IMAGES');
-    const thirdSeq = all[2].sequenceNumber;
+    const thirdSeq = all[2].dynamodb.SequenceNumber;
 
     const iter = store.streams.getShardIterator(getStreamArn(), 'shardId-posts-0', 'AFTER_SEQUENCE_NUMBER', thirdSeq);
     const { records } = store.streams.getRecords(iter, 'NEW_AND_OLD_IMAGES');
@@ -211,13 +211,13 @@ describe('DescribeStream + GetRecords', () => {
     const arn = getStreamArn();
     const info = store.streams.describeStream(arn);
     expect(info).toBeDefined();
-    expect(info!.streamArn).toBe(arn);
-    expect(info!.tableName).toBe('posts');
-    expect(info!.shardId).toMatch(/shardId-posts/);
+    expect(info.streamDescription.streamArn).toBe(arn);
+    expect(info.streamDescription.tableName).toBe('posts');
+    expect(info.streamDescription.shards[0].shardId).toMatch(/shardId-posts/);
   });
 
-  it('describeStream returns undefined for unknown ARN', () => {
-    expect(store.streams.describeStream('arn:fake')).toBeUndefined();
+  it('describeStream throws for unknown ARN', () => {
+    expect(() => store.streams.describeStream('arn:fake')).toThrow();
   });
 
   it('getRecords with Limit paginates correctly', () => {
@@ -236,13 +236,13 @@ describe('DescribeStream + GetRecords', () => {
     const page3 = store.streams.getRecords(page2.nextShardIterator!, 'NEW_AND_OLD_IMAGES', 3);
     expect(page3.records).toHaveLength(0); // no more records
 
-    const allSeqs = [...page1.records, ...page2.records].map(r => r.sequenceNumber);
+    const allSeqs = [...page1.records, ...page2.records].map(r => r.dynamodb.SequenceNumber);
     const uniqueSeqs = new Set(allSeqs);
     expect(uniqueSeqs.size).toBe(6);
   });
 
   it('expired shard iterator throws', () => {
-    const iter = store.streams.getShardIterator(getStreamArn(), 'shardId-posts-0', 'LATEST');
+    store.streams.getShardIterator(getStreamArn(), 'shardId-posts-0', 'LATEST');
     expect(() => store.streams.getRecords('bad-iterator-id', 'NEW_AND_OLD_IMAGES')).toThrow();
   });
 });

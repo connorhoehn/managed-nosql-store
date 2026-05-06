@@ -42,6 +42,7 @@ export interface TableSchema {
   gsis?: GSISchema[];
   lsis?: LSISchema[];
   streamEnabled?: boolean;
+  streamViewType?: 'NEW_IMAGE' | 'OLD_IMAGE' | 'KEYS_ONLY' | 'NEW_AND_OLD_IMAGES';
   ttlAttribute?: string;
 }
 
