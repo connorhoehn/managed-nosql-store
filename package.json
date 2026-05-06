@@ -12,7 +12,8 @@
     "typecheck:shadow": "tsc --project test/shadow/tsconfig.json",
     "shadow:websocket-gateway": "tsx test/shadow/run-websocket-gateway.ts",
     "shadow:videonowandlater": "tsx test/shadow/run-videonowandlater.ts",
-    "shadow:vnl-ads": "tsx test/shadow/run-vnl-ads.ts"
+    "shadow:vnl-ads": "tsx test/shadow/run-vnl-ads.ts",
+    "bench:memory": "NODE_OPTIONS=--expose-gc npx -y tsx bench/memory-baseline.ts"
   },
   "dependencies": {
     "distributed-core": "github:connorhoehn/distributed-core#v0.14.2"
