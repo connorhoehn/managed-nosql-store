@@ -1,0 +1,31 @@
+import { TableSchema } from '../types';
+import { ItemStore } from '../store/ItemStore';
+
+export interface CreateTableInput {
+  tableName: string;
+  hashKey: { name: string; type: 'S' | 'N' | 'B' };
+  sortKey?: { name: string; type: 'S' | 'N' | 'B' };
+  gsis?: Array<{
+    indexName: string;
+    hashKey: { name: string; type: 'S' | 'N' | 'B' };
+    sortKey?: { name: string; type: 'S' | 'N' | 'B' };
+    projection?: 'ALL' | 'KEYS_ONLY' | { INCLUDE: string[] };
+  }>;
+}
+
+export function createTable(store: ItemStore, input: CreateTableInput): void {
+  const schema: TableSchema = {
+    tableName: input.tableName,
+    hashKey: input.hashKey,
+    sortKey: input.sortKey,
+    gsis: input.gsis?.map(g => ({
+      indexName: g.indexName,
+      hashKey: g.hashKey,
+      sortKey: g.sortKey,
+      projection: typeof g.projection === 'string'
+        ? { type: g.projection ?? 'ALL' }
+        : { type: 'INCLUDE', nonKeyAttributes: g.projection?.INCLUDE },
+    })),
+  };
+  store.createTable(schema);
+}

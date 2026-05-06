@@ -1,0 +1,15 @@
+export * from './types';
+export * from './errors';
+export { ItemStore } from './store/ItemStore';
+export { createTable } from './operations/create-table';
+export { putItem } from './operations/put-item';
+export { getItem } from './operations/get-item';
+export { updateItem } from './operations/update-item';
+export { deleteItem } from './operations/delete-item';
+export { query } from './operations/query';
+export { scan } from './operations/scan';
+export { batchGetItem, batchWriteItem } from './operations/batch';
+export { transactWriteItems, transactGetItems } from './operations/transact';
+export { evaluateCondition } from './expressions/condition';
+export { applyUpdateExpression } from './expressions/update';
+export { parseKeyCondition } from './expressions/key-condition';

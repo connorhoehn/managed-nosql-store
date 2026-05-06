@@ -1,0 +1,103 @@
+import { describe, it, expect, beforeEach } from 'vitest';
+import { ItemStore } from '../src/store/ItemStore';
+import { createTable } from '../src/operations/create-table';
+import { putItem } from '../src/operations/put-item';
+import { scan } from '../src/operations/scan';
+import { ValidationException } from '../src/errors';
+
+let store: ItemStore;
+
+beforeEach(() => {
+  store = new ItemStore();
+  createTable(store, { tableName: 'items', hashKey: { name: 'pk', type: 'S' }, sortKey: { name: 'sk', type: 'S' } });
+  const rows = [
+    { pk: { S: 'a' }, sk: { S: '1' }, cat: { S: 'books' }, price: { N: '10' } },
+    { pk: { S: 'a' }, sk: { S: '2' }, cat: { S: 'music' }, price: { N: '20' } },
+    { pk: { S: 'b' }, sk: { S: '1' }, cat: { S: 'books' }, price: { N: '30' } },
+    { pk: { S: 'b' }, sk: { S: '2' }, cat: { S: 'games' }, price: { N: '40' } },
+    { pk: { S: 'c' }, sk: { S: '1' }, cat: { S: 'books' }, price: { N: '50' } },
+  ];
+  for (const item of rows) putItem(store, { tableName: 'items', item });
+});
+
+describe('Scan', () => {
+  it('returns all items when no filter', () => {
+    const out = scan(store, { tableName: 'items' });
+    expect(out.items).toHaveLength(5);
+    expect(out.count).toBe(5);
+    expect(out.scannedCount).toBe(5);
+  });
+
+  it('FilterExpression narrows results', () => {
+    const out = scan(store, {
+      tableName: 'items',
+      filterExpression: 'cat = :c',
+      expressionAttributeValues: { ':c': { S: 'books' } },
+    });
+    expect(out.items).toHaveLength(3);
+    expect(out.scannedCount).toBe(5);
+  });
+
+  it('FilterExpression with numeric comparison', () => {
+    const out = scan(store, {
+      tableName: 'items',
+      filterExpression: 'price > :p',
+      expressionAttributeValues: { ':p': { N: '25' } },
+    });
+    expect(out.items).toHaveLength(3);
+  });
+
+  it('Limit caps results and returns LastEvaluatedKey', () => {
+    const out = scan(store, { tableName: 'items', limit: 2 });
+    expect(out.items).toHaveLength(2);
+    expect(out.lastEvaluatedKey).toBeDefined();
+  });
+
+  it('Limit larger than total returns all items without LastEvaluatedKey', () => {
+    const out = scan(store, { tableName: 'items', limit: 100 });
+    expect(out.items).toHaveLength(5);
+    expect(out.lastEvaluatedKey).toBeUndefined();
+  });
+
+  it('ProjectionExpression limits returned attributes', () => {
+    const out = scan(store, {
+      tableName: 'items',
+      projectionExpression: 'pk, sk',
+    });
+    expect(out.items[0]['cat']).toBeUndefined();
+    expect(out.items[0]['pk']).toBeDefined();
+  });
+
+  it('ExpressionAttributeNames works in filter', () => {
+    const out = scan(store, {
+      tableName: 'items',
+      filterExpression: '#c = :c',
+      expressionAttributeNames: { '#c': 'cat' },
+      expressionAttributeValues: { ':c': { S: 'music' } },
+    });
+    expect(out.items).toHaveLength(1);
+  });
+
+  it('parallel scan — two segments cover all items without overlap', () => {
+    const seg0 = scan(store, { tableName: 'items', segment: 0, totalSegments: 2 });
+    const seg1 = scan(store, { tableName: 'items', segment: 1, totalSegments: 2 });
+    const pks0 = seg0.items.map(i => JSON.stringify(i['pk']));
+    const pks1 = seg1.items.map(i => JSON.stringify(i['pk']));
+    const all = new Set([...pks0, ...pks1]);
+    expect(all.size).toBe(pks0.length + pks1.length); // no overlap
+    expect(seg0.items.length + seg1.items.length).toBe(5);
+  });
+
+  it('parallel scan — segment only required with totalSegments', () => {
+    expect(() => scan(store, { tableName: 'items', segment: 0 })).toThrow(ValidationException);
+  });
+
+  it('parallel scan — totalSegments only required with segment', () => {
+    expect(() => scan(store, { tableName: 'items', totalSegments: 2 })).toThrow(ValidationException);
+  });
+
+  it('parallel scan — single segment returns all items', () => {
+    const out = scan(store, { tableName: 'items', segment: 0, totalSegments: 1 });
+    expect(out.items).toHaveLength(5);
+  });
+});
