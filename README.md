@@ -149,7 +149,7 @@ npm run typecheck
 # Run unit tests
 npm test
 
-# Run E2E Docker tests
+# Run E2E Docker tests (requires Docker daemon — see "Running e2e-docker tests" below)
 npm test -- e2e-docker.test.ts
 
 # Run Docker compat test script
@@ -161,6 +161,35 @@ npm run build
 # Start server
 npm start
 ```
+
+### Running e2e-docker tests
+
+`test/e2e-docker.test.ts` boots a real container of `managed-nosql-store` and exercises the full DDB API surface end-to-end via `@aws-sdk/client-dynamodb`. It requires a running Docker daemon. The test suite is skipped automatically (with a `Colima/Docker not available — skipping e2e tests` log line) when no daemon is reachable, so it never produces a hard failure on machines without Docker.
+
+On macOS the project uses **Colima** (not Docker Desktop). One-time setup:
+
+```bash
+# Install Colima + the Docker CLI (if not already present)
+brew install colima docker
+
+# Start the VM (defaults are fine; bump CPU/RAM if you run heavy workloads)
+colima start
+
+# Sanity-check
+colima status
+docker info
+```
+
+Once Colima is running, the e2e suite will execute against a freshly-built container:
+
+```bash
+npm test -- e2e-docker.test.ts
+```
+
+Notes:
+- The `beforeAll` hook runs `docker build -t managed-nosql-store:e2e-test .` and `docker run -d -p 8003:8000 ...` against the project's `Dockerfile`. The container is torn down in `afterAll`.
+- If you need to rebuild from scratch, remove the cached image first: `docker rmi managed-nosql-store:e2e-test`.
+- To stop Colima when done: `colima stop`.
 
 ## Deployment
 

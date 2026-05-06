@@ -26,9 +26,30 @@ const CONTAINER_NAME = 'managed-nosql-e2e-test';
 const HOST_PORT = 8003;
 const ENDPOINT = `http://127.0.0.1:${HOST_PORT}`;
 
+/**
+ * Detect whether a Docker daemon is reachable. On macOS this typically requires
+ * Colima (or Docker Desktop) to be running. When unavailable, the e2e suite is
+ * skipped gracefully rather than producing a hard failure.
+ */
+function isDockerAvailable(): boolean {
+  try {
+    execSync('docker info', { stdio: 'ignore', timeout: 5000 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const DOCKER_AVAILABLE = isDockerAvailable();
+if (!DOCKER_AVAILABLE) {
+  // eslint-disable-next-line no-console
+  console.log('Colima/Docker not available — skipping e2e tests');
+}
+
 let ddb: DynamoDBClient;
 
 beforeAll(async () => {
+  if (!DOCKER_AVAILABLE) return;
   // Build and start Docker container
   console.log('Building Docker image...');
   execSync('docker build -t managed-nosql-store:e2e-test .', { stdio: 'inherit' });
@@ -79,6 +100,7 @@ beforeAll(async () => {
 }, 60000);
 
 afterAll(() => {
+  if (!DOCKER_AVAILABLE) return;
   console.log('Cleaning up container...');
   try {
     execSync(`docker stop ${CONTAINER_NAME}`, { stdio: 'inherit' });
@@ -88,7 +110,7 @@ afterAll(() => {
   }
 });
 
-describe('E2E Docker Tests', () => {
+describe.skipIf(!DOCKER_AVAILABLE)('E2E Docker Tests', () => {
   describe('Table Management', () => {
     it('lists tables', async () => {
       const res = await ddb.send(new ListTablesCommand({}));
