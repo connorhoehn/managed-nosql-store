@@ -11,6 +11,7 @@ export interface CreateTableInput {
     sortKey?: { name: string; type: 'S' | 'N' | 'B' };
     projection?: 'ALL' | 'KEYS_ONLY' | { INCLUDE: string[] };
   }>;
+  ttlAttribute?: string;
 }
 
 export function createTable(store: ItemStore, input: CreateTableInput): void {
@@ -26,6 +27,7 @@ export function createTable(store: ItemStore, input: CreateTableInput): void {
         ? { type: g.projection ?? 'ALL' }
         : { type: 'INCLUDE', nonKeyAttributes: g.projection?.INCLUDE },
     })),
+    ttlAttribute: input.ttlAttribute,
   };
   store.createTable(schema);
 }

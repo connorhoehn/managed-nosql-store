@@ -13,3 +13,4 @@ export { transactWriteItems, transactGetItems } from './operations/transact';
 export { evaluateCondition } from './expressions/condition';
 export { applyUpdateExpression } from './expressions/update';
 export { parseKeyCondition } from './expressions/key-condition';
+export { TTLSweeper, type TTLSweeperConfig } from './ttl/TTLSweeper';
