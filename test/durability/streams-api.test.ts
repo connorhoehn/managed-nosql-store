@@ -1,299 +1,231 @@
 /**
  * Phase C2 acceptance test: DynamoDB Streams HTTP API handlers.
  *
- * Verifies:
+ * Verifies the operations layer (`src/operations/streams.ts`) which is the
+ * thin DDB-wire-format adapter sitting in front of `StreamManager`. All
+ * request/response payloads use PascalCase per the DDB JSON protocol.
+ *
+ * Coverage:
  * - DescribeStream returns stream metadata
- * - GetShardIterator creates valid iterators (TRIM_HORIZON, LATEST, AT_SEQUENCE_NUMBER)
- * - GetRecords reads mutations from ChangeFeed
+ * - GetShardIterator creates valid iterators (TRIM_HORIZON, LATEST)
+ * - GetRecords reads INSERT / MODIFY / REMOVE mutations from ChangeFeed
+ * - GetRecords respects Limit
  * - Iterator expiry after 15 minutes
- * - Records respect Limit parameter
+ * - Invalid iterator surfaces a validation error
+ * - NextShardIterator pagination
+ *
+ * Notes:
+ * - Operations are sync (the in-memory ItemStore is sync); no `await` needed
+ *   on `describeStream` / `getShardIterator` / `getRecords`.
+ * - The iterator returned by `GetShardIterator` is an opaque server-side ID
+ *   (e.g. `iter-N`); it is NOT a base64-encoded JSON envelope. Tests should
+ *   treat it as opaque and only feed it back into `GetRecords`.
  */
 
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { DurableItemStore } from '../../src/store/DurableItemStore';
+import { describe, it, expect, beforeEach, vi, afterEach } from 'vitest';
+import { ItemStore } from '../../src/store/ItemStore';
 import { describeStream, getShardIterator, getRecords } from '../../src/operations/streams';
-import { rmSync } from 'fs';
 
-const TEST_DATA_DIR = './test-data/streams-api-test';
+const TABLE = 'Events';
+
+function makeStore(): { store: ItemStore; streamArn: string } {
+  const store = new ItemStore();
+  store.createTable({
+    tableName: TABLE,
+    hashKey: { name: 'id', type: 'S' },
+    sortKey: { name: 'timestamp', type: 'N' },
+    streamEnabled: true,
+    streamViewType: 'NEW_AND_OLD_IMAGES',
+  });
+  const streamArn = store.streams.getStreamArn(TABLE);
+  if (!streamArn) throw new Error('stream not enabled');
+  return { store, streamArn };
+}
 
 describe('DynamoDB Streams API (C2)', () => {
-  let store: DurableItemStore;
+  let store: ItemStore;
+  let streamArn: string;
+  let shardId: string;
 
-  beforeEach(async () => {
-    try {
-      rmSync(TEST_DATA_DIR, { recursive: true, force: true });
-    } catch {}
-
-    store = new DurableItemStore(TEST_DATA_DIR);
-    await store.start();
-
-    await store.createTable({
-      tableName: 'Events',
-      hashKey: { name: 'id', type: 'S' },
-      sortKey: { name: 'timestamp', type: 'N' },
-      streamEnabled: true,
-    });
+  beforeEach(() => {
+    ({ store, streamArn } = makeStore());
+    shardId = `shardId-${TABLE}-0`;
   });
 
-  afterEach(async () => {
-    await store.stop();
-    try {
-      rmSync(TEST_DATA_DIR, { recursive: true, force: true });
-    } catch {}
+  afterEach(() => {
+    vi.useRealTimers();
   });
 
   it('DescribeStream returns stream metadata', () => {
-    const result = describeStream(store, {
-      streamArn: 'arn:aws:dynamodb:us-east-1:123456789012:table/Events/stream/2024-01-01T00:00:00.000',
-    });
+    const result = describeStream(store, { StreamArn: streamArn }) as any;
 
-    expect(result.streamDescription.tableName).toBe('Events');
-    expect(result.streamDescription.streamStatus).toBe('ENABLED');
-    expect(result.streamDescription.streamViewType).toBe('NEW_AND_OLD_IMAGES');
-    expect(result.streamDescription.shards).toHaveLength(1);
-    expect(result.streamDescription.shards[0].shardId).toBe('shardId-0');
+    expect(result.StreamDescription.TableName).toBe(TABLE);
+    expect(result.StreamDescription.StreamStatus).toBe('ENABLED');
+    expect(result.StreamDescription.StreamViewType).toBe('NEW_AND_OLD_IMAGES');
+    expect(result.StreamDescription.Shards).toHaveLength(1);
+    expect(result.StreamDescription.Shards[0].ShardId).toBe(shardId);
   });
 
   it('GetShardIterator creates TRIM_HORIZON iterator', () => {
     const result = getShardIterator(store, {
-      streamArn: 'arn:aws:dynamodb:us-east-1:123456789012:table/Events/stream/latest',
-      shardId: 'shardId-0',
-      shardIteratorType: 'TRIM_HORIZON',
-    });
+      StreamArn: streamArn,
+      ShardId: shardId,
+      ShardIteratorType: 'TRIM_HORIZON',
+    }) as any;
 
-    expect(result.shardIterator).toBeTruthy();
-    expect(typeof result.shardIterator).toBe('string');
-
-    // Decode and verify
-    const decoded = JSON.parse(Buffer.from(result.shardIterator, 'base64').toString());
-    expect(decoded.tableName).toBe('Events');
-    expect(decoded.cursor).toBeNull(); // TRIM_HORIZON starts from beginning
+    expect(result.ShardIterator).toBeTruthy();
+    expect(typeof result.ShardIterator).toBe('string');
   });
 
   it('GetShardIterator creates LATEST iterator', () => {
+    // Write something first so LATEST has a non-zero baseline position.
+    store.put(TABLE, { id: { S: 'seed' }, timestamp: { N: '0' } });
+
     const result = getShardIterator(store, {
-      streamArn: 'arn:aws:dynamodb:us-east-1:123456789012:table/Events/stream/latest',
-      shardId: 'shardId-0',
-      shardIteratorType: 'LATEST',
-    });
+      StreamArn: streamArn,
+      ShardId: shardId,
+      ShardIteratorType: 'LATEST',
+    }) as any;
 
-    const decoded = JSON.parse(Buffer.from(result.shardIterator, 'base64').toString());
-    expect(decoded.cursor).toBe('LATEST');
+    expect(result.ShardIterator).toBeTruthy();
+
+    // LATEST sits past existing records: a subsequent GetRecords should be empty.
+    const records = getRecords(store, { ShardIterator: result.ShardIterator }) as any;
+    expect(records.Records).toHaveLength(0);
   });
 
-  it('GetRecords reads mutations from stream', async () => {
-    // Get iterator
-    const iteratorResult = getShardIterator(store, {
-      streamArn: 'arn:aws:dynamodb:us-east-1:123456789012:table/Events/stream/latest',
-      shardId: 'shardId-0',
-      shardIteratorType: 'TRIM_HORIZON',
-    });
+  it('GetRecords reads mutations from stream', () => {
+    const iter = getShardIterator(store, {
+      StreamArn: streamArn,
+      ShardId: shardId,
+      ShardIteratorType: 'TRIM_HORIZON',
+    }) as any;
 
-    // Write some items
-    await store.put('Events', {
-      id: { S: 'evt-1' },
-      timestamp: { N: '1000' },
-      data: { S: 'test event' },
-    });
+    store.put(TABLE, { id: { S: 'evt-1' }, timestamp: { N: '1000' }, data: { S: 'test event' } });
+    store.put(TABLE, { id: { S: 'evt-2' }, timestamp: { N: '2000' }, data: { S: 'second event' } });
 
-    await store.put('Events', {
-      id: { S: 'evt-2' },
-      timestamp: { N: '2000' },
-      data: { S: 'second event' },
-    });
+    const result = getRecords(store, { ShardIterator: iter.ShardIterator, Limit: 10 }) as any;
 
-    // Read records
-    const records = await getRecords(store, {
-      shardIterator: iteratorResult.shardIterator,
-      limit: 10,
-    });
+    expect(result.Records.length).toBeGreaterThan(0);
+    expect(result.Records.length).toBeLessThanOrEqual(2);
 
-    expect(records.records.length).toBeGreaterThan(0);
-    expect(records.records.length).toBeLessThanOrEqual(2);
-
-    // First record should be INSERT
-    const firstRecord = records.records[0];
-    expect(firstRecord.eventName).toBe('INSERT');
-    expect(firstRecord.dynamodb.newImage).toBeDefined();
-    expect(firstRecord.dynamodb.newImage?.id).toEqual({ S: 'evt-1' });
-    expect(firstRecord.dynamodb.oldImage).toBeUndefined();
+    const first = result.Records[0];
+    expect(first.eventName).toBe('INSERT');
+    expect(first.dynamodb.NewImage).toBeDefined();
+    expect(first.dynamodb.NewImage.id).toEqual({ S: 'evt-1' });
+    expect(first.dynamodb.OldImage).toBeUndefined();
   });
 
-  it('GetRecords returns MODIFY event for updates', async () => {
-    // Insert initial item
-    await store.put('Events', {
-      id: { S: 'evt-update' },
-      timestamp: { N: '1000' },
-      version: { N: '1' },
-    });
+  it('GetRecords returns MODIFY event for updates', () => {
+    // Insert initial item, then place iterator at LATEST so it skips the INSERT.
+    store.put(TABLE, { id: { S: 'evt-update' }, timestamp: { N: '1000' }, version: { N: '1' } });
 
-    // Get iterator AFTER first insert
-    const changeFeed = store.getChangeFeed('Events');
-    const subscription = changeFeed.subscribe(null);
+    const iter = getShardIterator(store, {
+      StreamArn: streamArn,
+      ShardId: shardId,
+      ShardIteratorType: 'LATEST',
+    }) as any;
 
-    // Consume first mutation to get cursor
-    let firstCursor: string | undefined;
-    for await (const mut of subscription) {
-      firstCursor = mut.cursor;
-      break;
-    }
-
-    // Update item
-    await store.put('Events', {
+    // Update -> emits MODIFY with old/new images.
+    store.put(TABLE, {
       id: { S: 'evt-update' },
       timestamp: { N: '1000' },
       version: { N: '2' },
       updated: { BOOL: true },
     });
 
-    // Create iterator from after first insert
-    const iterator = Buffer.from(
-      JSON.stringify({
-        tableName: 'Events',
-        cursor: firstCursor,
-        expiresAt: Date.now() + 15 * 60 * 1000,
-      })
-    ).toString('base64');
+    const result = getRecords(store, { ShardIterator: iter.ShardIterator, Limit: 10 }) as any;
 
-    // Read records
-    const records = await getRecords(store, {
-      shardIterator: iterator,
-      limit: 10,
-    });
-
-    expect(records.records.length).toBeGreaterThan(0);
-
-    // Should have MODIFY event
-    const modifyRecord = records.records.find(r => r.eventName === 'MODIFY');
-    expect(modifyRecord).toBeDefined();
-    expect(modifyRecord?.dynamodb.newImage?.version).toEqual({ N: '2' });
-    expect(modifyRecord?.dynamodb.oldImage?.version).toEqual({ N: '1' });
+    expect(result.Records.length).toBeGreaterThan(0);
+    const modify = result.Records.find((r: any) => r.eventName === 'MODIFY');
+    expect(modify).toBeDefined();
+    expect(modify.dynamodb.NewImage.version).toEqual({ N: '2' });
+    expect(modify.dynamodb.OldImage.version).toEqual({ N: '1' });
   });
 
-  it('GetRecords returns REMOVE event for deletes', async () => {
-    // Insert item
-    await store.put('Events', {
+  it('GetRecords returns REMOVE event for deletes', () => {
+    store.put(TABLE, {
       id: { S: 'evt-delete' },
       timestamp: { N: '5000' },
       data: { S: 'will be deleted' },
     });
 
-    // Get cursor after insert
-    const changeFeed = store.getChangeFeed('Events');
-    const subscription = changeFeed.subscribe(null);
+    const iter = getShardIterator(store, {
+      StreamArn: streamArn,
+      ShardId: shardId,
+      ShardIteratorType: 'LATEST',
+    }) as any;
 
-    let insertCursor: string | undefined;
-    for await (const mut of subscription) {
-      insertCursor = mut.cursor;
-      break;
-    }
+    store.delete(TABLE, { id: { S: 'evt-delete' }, timestamp: { N: '5000' } });
 
-    // Delete item
-    await store.delete('Events', {
-      id: { S: 'evt-delete' },
-      timestamp: { N: '5000' },
-    });
+    const result = getRecords(store, { ShardIterator: iter.ShardIterator, Limit: 10 }) as any;
 
-    // Create iterator from after insert
-    const iterator = Buffer.from(
-      JSON.stringify({
-        tableName: 'Events',
-        cursor: insertCursor,
-        expiresAt: Date.now() + 15 * 60 * 1000,
-      })
-    ).toString('base64');
-
-    // Read records
-    const records = await getRecords(store, {
-      shardIterator: iterator,
-      limit: 10,
-    });
-
-    expect(records.records.length).toBeGreaterThan(0);
-
-    // Should have REMOVE event
-    const removeRecord = records.records.find(r => r.eventName === 'REMOVE');
-    expect(removeRecord).toBeDefined();
-    expect(removeRecord?.dynamodb.newImage).toBeUndefined();
-    expect(removeRecord?.dynamodb.oldImage).toBeDefined();
-    expect(removeRecord?.dynamodb.oldImage?.data).toEqual({ S: 'will be deleted' });
+    expect(result.Records.length).toBeGreaterThan(0);
+    const remove = result.Records.find((r: any) => r.eventName === 'REMOVE');
+    expect(remove).toBeDefined();
+    expect(remove.dynamodb.NewImage).toBeUndefined();
+    expect(remove.dynamodb.OldImage).toBeDefined();
+    expect(remove.dynamodb.OldImage.data).toEqual({ S: 'will be deleted' });
   });
 
-  it('GetRecords respects limit parameter', async () => {
-    // Get iterator
-    const iteratorResult = getShardIterator(store, {
-      streamArn: 'arn:aws:dynamodb:us-east-1:123456789012:table/Events/stream/latest',
-      shardId: 'shardId-0',
-      shardIteratorType: 'TRIM_HORIZON',
-    });
+  it('GetRecords respects Limit parameter', () => {
+    const iter = getShardIterator(store, {
+      StreamArn: streamArn,
+      ShardId: shardId,
+      ShardIteratorType: 'TRIM_HORIZON',
+    }) as any;
 
-    // Write 10 items
     for (let i = 0; i < 10; i++) {
-      await store.put('Events', {
-        id: { S: `evt-${i}` },
-        timestamp: { N: String(i) },
-      });
+      store.put(TABLE, { id: { S: `evt-${i}` }, timestamp: { N: String(i) } });
     }
 
-    // Read with limit=3
-    const records = await getRecords(store, {
-      shardIterator: iteratorResult.shardIterator,
-      limit: 3,
-    });
+    const result = getRecords(store, { ShardIterator: iter.ShardIterator, Limit: 3 }) as any;
 
-    // Should return at most 3 records
-    expect(records.records.length).toBeLessThanOrEqual(3);
-    expect(records.records.length).toBeGreaterThan(0);
+    expect(result.Records.length).toBeLessThanOrEqual(3);
+    expect(result.Records.length).toBeGreaterThan(0);
   });
 
-  it('iterator expires after 15 minutes', async () => {
-    // Create expired iterator
-    const expiredIterator = Buffer.from(
-      JSON.stringify({
-        tableName: 'Events',
-        cursor: null,
-        expiresAt: Date.now() - 1000, // Expired 1 second ago
-      })
-    ).toString('base64');
+  it('iterator expires after 15 minutes', () => {
+    const iter = getShardIterator(store, {
+      StreamArn: streamArn,
+      ShardId: shardId,
+      ShardIteratorType: 'TRIM_HORIZON',
+    }) as any;
 
-    // Should throw validation error
-    await expect(
-      getRecords(store, { shardIterator: expiredIterator })
-    ).rejects.toThrow('Shard iterator expired');
+    // Advance wall clock past the 15m TTL.
+    vi.useFakeTimers({ shouldAdvanceTime: false });
+    vi.setSystemTime(Date.now() + 16 * 60 * 1000);
+
+    expect(() => getRecords(store, { ShardIterator: iter.ShardIterator })).toThrow(
+      /Iterator expired or invalid/,
+    );
   });
 
-  it('invalid iterator throws validation error', async () => {
-    await expect(
-      getRecords(store, { shardIterator: 'invalid-base64!@#' })
-    ).rejects.toThrow('Invalid shard iterator');
+  it('invalid iterator throws validation error', () => {
+    expect(() => getRecords(store, { ShardIterator: 'not-a-real-iterator' })).toThrow(
+      /Iterator expired or invalid/,
+    );
   });
 
-  it('nextShardIterator allows pagination', async () => {
-    // Get initial iterator
-    const iteratorResult = getShardIterator(store, {
-      streamArn: 'arn:aws:dynamodb:us-east-1:123456789012:table/Events/stream/latest',
-      shardId: 'shardId-0',
-      shardIteratorType: 'TRIM_HORIZON',
-    });
+  it('NextShardIterator allows pagination', () => {
+    const iter = getShardIterator(store, {
+      StreamArn: streamArn,
+      ShardId: shardId,
+      ShardIteratorType: 'TRIM_HORIZON',
+    }) as any;
 
-    // Write items
-    await store.put('Events', { id: { S: 'e1' }, timestamp: { N: '1' } });
-    await store.put('Events', { id: { S: 'e2' }, timestamp: { N: '2' } });
+    store.put(TABLE, { id: { S: 'e1' }, timestamp: { N: '1' } });
+    store.put(TABLE, { id: { S: 'e2' }, timestamp: { N: '2' } });
 
-    // Get first batch
-    const batch1 = await getRecords(store, {
-      shardIterator: iteratorResult.shardIterator,
-      limit: 1,
-    });
+    const batch1 = getRecords(store, { ShardIterator: iter.ShardIterator, Limit: 1 }) as any;
 
-    expect(batch1.records.length).toBeLessThanOrEqual(1);
+    expect(batch1.Records.length).toBeLessThanOrEqual(1);
+    expect(batch1.Records.length).toBeGreaterThan(0);
+    expect(batch1.NextShardIterator).toBeTruthy();
 
-    // If there's a next iterator, it should be valid
-    if (batch1.nextShardIterator) {
-      const decoded = JSON.parse(Buffer.from(batch1.nextShardIterator, 'base64').toString());
-      expect(decoded.tableName).toBe('Events');
-      expect(decoded.cursor).toBeTruthy();
-      expect(decoded.expiresAt).toBeGreaterThan(Date.now());
-    }
+    // Resume from NextShardIterator and pick up the second mutation.
+    const batch2 = getRecords(store, { ShardIterator: batch1.NextShardIterator, Limit: 10 }) as any;
+    expect(batch2.Records.length).toBeGreaterThan(0);
+    expect(batch2.Records[0].dynamodb.NewImage.id).toEqual({ S: 'e2' });
   });
 });
