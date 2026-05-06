@@ -2,6 +2,7 @@ import http from 'http';
 import fs from 'fs';
 import path from 'path';
 import { ItemStore } from '../store/ItemStore';
+import { TTLSweeper } from '../ttl/TTLSweeper';
 import { dispatch } from './handlers';
 import { LocalMetrics, OperationName } from '../metrics/LocalMetrics';
 import {
@@ -63,7 +64,7 @@ const TARGET_TO_OP: Record<string, OperationName> = {
 export class HttpServer {
   private server: http.Server;
   private store: ItemStore;
-  private sweepTimer: ReturnType<typeof setInterval> | undefined;
+  private ttlSweeper: TTLSweeper | undefined;
   readonly metrics: LocalMetrics;
   private readonly throttle: RequestThrottle;
   private readonly bodyLimits: RequestBodyLimits;
@@ -89,8 +90,8 @@ export class HttpServer {
     const host = this.options.host ?? '127.0.0.1';
     const sweepInterval = (this.options.ttlSweepIntervalSeconds ?? 300) * 1000;
     if (sweepInterval > 0) {
-      this.sweepTimer = setInterval(() => this.store.sweepExpired(), sweepInterval);
-      if (this.sweepTimer.unref) this.sweepTimer.unref();
+      this.ttlSweeper = new TTLSweeper(this.store, { sweepIntervalMs: sweepInterval });
+      this.ttlSweeper.start();
     }
     return new Promise((resolve, reject) => {
       this.server.once('error', reject);
@@ -99,7 +100,7 @@ export class HttpServer {
   }
 
   stop(): Promise<void> {
-    if (this.sweepTimer) { clearInterval(this.sweepTimer); this.sweepTimer = undefined; }
+    if (this.ttlSweeper) { this.ttlSweeper.stop(); this.ttlSweeper = undefined; }
     return new Promise((resolve, reject) => this.server.close(err => err ? reject(err) : resolve()));
   }
 
