@@ -28,3 +28,15 @@ export {
   buildK8sTransportConfig,
 } from './cluster/raft';
 export type { NetworkTransportOptions } from './cluster/raft';
+export { HttpServer } from './server/HttpServer';
+export type { HttpServerOptions } from './server/HttpServer';
+export {
+  RequestThrottle,
+  loadThrottleConfigFromEnv,
+  buildThrottleErrorBody,
+  THROTTLE_ERROR_TYPE,
+} from './server/RequestThrottle';
+export type {
+  RequestThrottleConfig,
+  RequestThrottleStats,
+} from './server/RequestThrottle';

@@ -22,6 +22,12 @@ import http from 'http';
 import { DistributedRaftNode, DistributedRaftNodeConfig } from './DistributedRaftNode';
 import { DynamoCommand } from './DynamoStateMachine';
 import { dispatch } from '../../server/handlers';
+import {
+  RequestThrottle,
+  RequestThrottleConfig,
+  loadThrottleConfigFromEnv,
+  buildThrottleErrorBody,
+} from '../../server/RequestThrottle';
 import type { Item, Key } from '../../types';
 
 /** Operations that mutate state and must go through Raft consensus. */
@@ -57,6 +63,11 @@ export interface RaftClusterServerConfig {
   httpHost?: string;
   /** Raft node configuration. */
   raft: DistributedRaftNodeConfig;
+  /**
+   * Request throttle / backpressure overrides. Defaults are read from env
+   * vars (BACKPRESSURE_*). Pass `{ enabled: false }` to disable.
+   */
+  throttle?: Partial<RequestThrottleConfig>;
 }
 
 /**
@@ -67,6 +78,7 @@ export class RaftClusterServer {
   private readonly httpPort: number;
   private readonly httpHost: string;
   private readonly raftNode: DistributedRaftNode;
+  private readonly throttle: RequestThrottle;
   private httpServer: http.Server | null = null;
   private started = false;
 
@@ -74,7 +86,13 @@ export class RaftClusterServer {
     this.httpPort = config.httpPort ?? 8000;
     this.httpHost = config.httpHost ?? '0.0.0.0';
     this.raftNode = new DistributedRaftNode(config.raft);
+    const envCfg = loadThrottleConfigFromEnv();
+    const cfg: RequestThrottleConfig = { ...envCfg, ...(config.throttle ?? {}) };
+    this.throttle = new RequestThrottle(cfg);
   }
+
+  /** Exposed for tests + diagnostics. */
+  get requestThrottle(): RequestThrottle { return this.throttle; }
 
   /**
    * Start both the Raft node and HTTP server.
@@ -151,19 +169,45 @@ export class RaftClusterServer {
       return;
     }
 
+    // Backpressure admission: reject before reading body when overloaded.
+    // Returns DDB ProvisionedThroughputExceededException — the data-plane
+    // throughput-overload error shape recognized by AWS SDK retry middleware.
+    if (!this.throttle.tryAcquire()) {
+      res.writeHead(429, {
+        'Content-Type': 'application/x-amz-json-1.0',
+        'Retry-After': '1',
+      });
+      res.end(JSON.stringify(buildThrottleErrorBody()));
+      req.resume();
+      return;
+    }
+
     let raw = '';
+    let released = false;
+    const release = () => { if (!released) { released = true; this.throttle.release(); } };
     req.on('data', chunk => { raw += chunk; });
+    req.on('error', release);
+    res.on('close', release);
     req.on('end', () => {
       let body: Record<string, unknown>;
       try {
         body = raw ? JSON.parse(raw) : {};
       } catch {
+        release();
         res.writeHead(400, { 'Content-Type': 'application/x-amz-json-1.0' });
         res.end(JSON.stringify({ __type: 'SerializationException' }));
         return;
       }
 
       const opName = target.split('.').pop() ?? '';
+      // Wrap the response writer to release the throttle slot once the response
+      // is finalized. routeOperation is fire-and-forget for async writes, so we
+      // hook res.end() to free the slot deterministically.
+      const origEnd = res.end.bind(res);
+      res.end = ((...args: unknown[]) => {
+        release();
+        return (origEnd as (...a: unknown[]) => http.ServerResponse)(...args);
+      }) as typeof res.end;
       this.routeOperation(opName, body, res);
     });
   }

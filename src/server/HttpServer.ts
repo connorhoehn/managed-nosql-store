@@ -4,12 +4,23 @@ import path from 'path';
 import { ItemStore } from '../store/ItemStore';
 import { dispatch } from './handlers';
 import { LocalMetrics, OperationName } from '../metrics/LocalMetrics';
+import {
+  RequestThrottle,
+  RequestThrottleConfig,
+  loadThrottleConfigFromEnv,
+  buildThrottleErrorBody,
+} from './RequestThrottle';
 
 export interface HttpServerOptions {
   port?: number;
   host?: string;
   /** TTL sweep interval in seconds (default 300). Set to 0 to disable. */
   ttlSweepIntervalSeconds?: number;
+  /**
+   * Override request throttle / backpressure settings. Defaults are read
+   * from env vars (BACKPRESSURE_*). Pass `{ enabled: false }` to disable.
+   */
+  throttle?: Partial<RequestThrottleConfig>;
 }
 
 // Map X-Amz-Target action names to OperationName enum values
@@ -40,14 +51,21 @@ export class HttpServer {
   private store: ItemStore;
   private sweepTimer: ReturnType<typeof setInterval> | undefined;
   readonly metrics: LocalMetrics;
+  private readonly throttle: RequestThrottle;
 
   constructor(store?: ItemStore, private options: HttpServerOptions = {}) {
     this.store = store ?? new ItemStore();
     this.metrics = new LocalMetrics();
+    const envCfg = loadThrottleConfigFromEnv();
+    const cfg: RequestThrottleConfig = { ...envCfg, ...(options.throttle ?? {}) };
+    this.throttle = new RequestThrottle(cfg);
+    this.metrics.setBackpressureProvider(() => this.throttle.stats());
     this.server = http.createServer((req, res) => this.handleRequest(req, res));
   }
 
   get itemStore(): ItemStore { return this.store; }
+  /** Exposed for tests + diagnostics. */
+  get requestThrottle(): RequestThrottle { return this.throttle; }
 
   start(): Promise<void> {
     const port = this.options.port ?? 8000;
@@ -95,20 +113,48 @@ export class HttpServer {
       return;
     }
 
+    // Admission control. Reject before reading the body when overloaded so
+    // we don't burn memory buffering payloads we'll throw away. A retryable
+    // ProvisionedThroughputExceededException matches DDB's data-plane
+    // throttling shape and is recognized by the AWS SDK retry middleware.
+    if (!this.throttle.tryAcquire()) {
+      this.metrics.recordThrottled();
+      const op = TARGET_TO_OP[target];
+      if (op) this.metrics.record(op, 0, true);
+      res.writeHead(429, {
+        'Content-Type': 'application/x-amz-json-1.0',
+        'Retry-After': '1',
+      });
+      res.end(JSON.stringify(buildThrottleErrorBody()));
+      // Drain the request body in the background so the socket can be reused.
+      req.resume();
+      return;
+    }
+
     let raw = '';
+    let released = false;
+    const release = () => { if (!released) { released = true; this.throttle.release(); } };
     req.on('data', chunk => { raw += chunk; });
+    req.on('error', release);
+    res.on('close', release);
     req.on('end', () => {
       let body: Record<string, unknown>;
       try {
         body = raw ? JSON.parse(raw) : {};
       } catch {
+        release();
         res.writeHead(400, { 'Content-Type': 'application/x-amz-json-1.0' });
         res.end(JSON.stringify({ __type: 'SerializationException', message: 'Invalid JSON body' }));
         return;
       }
 
       const t0 = Date.now();
-      const result = dispatch(this.store, target, body);
+      let result;
+      try {
+        result = dispatch(this.store, target, body);
+      } finally {
+        release();
+      }
       const latencyMs = Date.now() - t0;
 
       const op = TARGET_TO_OP[target];
