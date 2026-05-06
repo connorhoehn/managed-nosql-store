@@ -25,6 +25,7 @@ function compareAttrs(a: AttributeValue, b: AttributeValue): number {
 export interface KeyConditionResult {
   hashKeyName: string;
   hashKeyValue: AttributeValue;
+  sortKeyName?: string;
   sortKeyFilter?: (item: Item) => boolean;
 }
 
@@ -51,6 +52,7 @@ export function parseKeyCondition(
     if (!hashResult) {
       hashResult = { hashKeyName: parsed.attrName, hashKeyValue: parsed.value!, sortKeyFilter: undefined };
     } else {
+      hashResult.sortKeyName = parsed.attrName;
       sortFilter = buildSortFilter(parsed.attrName, parsed.op, parsed.value, parsed.value2, ctx);
     }
   }
@@ -127,13 +129,23 @@ function splitTopLevelAnd(expr: string): string[] {
   const parts: string[] = [];
   let depth = 0, start = 0;
   const upper = expr.toUpperCase();
+  let skipNextAnd = false;
   for (let i = 0; i < expr.length; i++) {
     if (expr[i] === '(') depth++;
     else if (expr[i] === ')') depth--;
-    else if (depth === 0 && upper.slice(i, i + 4) === ' AND') {
-      parts.push(expr.slice(start, i));
-      start = i + 5;
-      i += 3;
+    else if (depth === 0) {
+      if (upper.slice(i, i + 7) === 'BETWEEN') {
+        skipNextAnd = true;
+      } else if (upper.slice(i, i + 4) === ' AND') {
+        if (skipNextAnd) {
+          skipNextAnd = false;
+          i += 3;
+        } else {
+          parts.push(expr.slice(start, i));
+          start = i + 5;
+          i += 3;
+        }
+      }
     }
   }
   parts.push(expr.slice(start));
