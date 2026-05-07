@@ -91,23 +91,46 @@ push (commits `2fab933`..`7fa7803`), followed by `v0.1.0` release prep.
 
 ---
 
-## Current DynamoDB API Parity: ~93% (was ~88%)
+## Current DynamoDB API Parity (honest, post-wave-8)
 
-**Newly complete after this session:**
-- DeleteTable
-- UpdateTable (GSI add/remove)
+- **78% by op count** — equally-weighted across our targeted DDB op surface.
+- **96% by shadow-workload weight** — same op set, weighted by hit count
+  under the three shadow-workload runners.
+
+The earlier "~93%" figure quoted in the mid-session HANDOFF was
+unweighted optimism — it counted partial wirings (e.g.,
+`ReturnConsumedCapacity` accepted but not computed) as full coverage.
+The grounded breakdown is in
+[`docs/parity-assessment-2026-05-06.md`](../docs/parity-assessment-2026-05-06.md).
+
+**Newly complete after this session (cumulative, waves 1-8):**
+- DeleteTable, UpdateTable (GSI add/remove)
 - Streams ops over the wire (ListStreams, DescribeStream,
   GetShardIterator, GetRecords)
 - TTL ops over the wire (UpdateTimeToLive, DescribeTimeToLive)
+- Handler-boundary input validation (TableName regex, expression length,
+  depth, attribute-name limits)
+- ClientRequestToken idempotency on TransactWriteItems
+- GSI/LSI projection enforcement on read
+- Scan handler bypass fix
+- Prototype-pollution defense in expression placeholder/name resolution
+- ConsistentRead / Select / ReturnConsumedCapacity request-side wiring
+- HTTP body bound + read timeout (security C-1)
+- AdmissionHttpServer + HTTP MerkleTransport adopted from distributed-core
 
 **Still complete from prior sessions:** PutItem, GetItem, UpdateItem,
 DeleteItem, Query, Scan, BatchGet/Write, TransactGet/Write, CreateTable,
 DescribeTable, ListTables, full expressions, GSI (20), LSI (5), all data
 types, wire protocol.
 
-**Remaining gaps:**
-- 4 MB transaction payload limit — not enforced.
-- ConsumedCapacity reporting — not tracked.
+**Remaining gaps (drives the 78% number):**
+- 4 MB transaction payload limit — not enforced (audit H-6).
+- ConsumedCapacity computation — request-side wired; response value not
+  yet computed.
+- Backup/Restore family, Export-to-S3, Global Tables admin v2,
+  Kinesis export, DAX, Contributor Insights — out of scope for v0.1.0.
+- GlobalTables — **aspirational / experimental**; see
+  `src/cluster/GlobalTables.ts` top comment.
 
 ---
 
