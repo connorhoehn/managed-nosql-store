@@ -17,9 +17,13 @@
  *   - `MultiNodeCluster` constructs one `AntiEntropySweeper` per cluster
  *     instance. The sweeper drives one `MerkleSyncer` per (replica, table)
  *     pair on every sweep tick.
- *   - In-process: `fetchSubtree` and `fetchValues` walk straight into the
- *     peer replica's `ItemStore`. In a real distributed deployment these
- *     would become RPCs.
+ *   - In-process (default, used by tests): `fetchSubtree` and `fetchValues`
+ *     walk straight into the peer replica's `ItemStore`.
+ *   - HTTP (production, opt-in): supply `transportFactory` returning an
+ *     `HttpMerkleTransport` per (table, peer). The sweeper then routes all
+ *     peer reads through the wire — the in-process callbacks are skipped
+ *     for that pair entirely. See `HttpAntiEntropyServer` and
+ *     `createHttpMerkleTransportFactory` for the matching server adapter.
  *
  * Conflict resolution (default)
  *   - Leader's value wins. The cluster passes `isPeerLeader` so the
@@ -39,6 +43,7 @@ import {
   type KVEntry,
   type KeyRange,
   type MerkleSubtree,
+  type MerkleTransport,
   type Partition,
   makePartition,
 } from 'distributed-core';
@@ -46,6 +51,20 @@ import type { Item } from '../../types';
 import type { ReplicaNode } from '../MultiNodeCluster';
 import { ItemStoreKVAdapter, itemKeyString } from './ItemStoreKVAdapter';
 import { MerkleTree } from 'distributed-core';
+
+/**
+ * Factory that produces a `MerkleTransport` for a given (table, peer)
+ * pair. Returning `null` falls back to the in-process callback path so
+ * partial adoption is allowed (e.g., HTTP only for some peers in a mixed
+ * cluster). The factory is invoked once per (replica, table, peer) per
+ * sweep — implementations should cache transports if construction is
+ * expensive.
+ */
+export type AntiEntropyTransportFactory = (ctx: {
+  tableName: string;
+  localNodeId: string;
+  peerNodeId: string;
+}) => MerkleTransport<string, Item> | null | undefined;
 
 export interface AntiEntropyDivergence {
   readonly tableName: string;
@@ -81,6 +100,15 @@ export interface AntiEntropySweeperOptions {
   }) => void;
   /** Default true. Set false to silence the console.warn divergence alert. */
   alertOnDivergence?: boolean;
+  /**
+   * Optional transport factory. When provided AND it returns a non-null
+   * transport for a (table, peer) pair, the sweeper uses the transport
+   * instead of the in-process `ItemStore` callbacks for that pair. When
+   * absent — or when the factory returns `null` for a pair — the sweeper
+   * falls back to in-process callbacks. This makes HTTP transport opt-in
+   * without breaking existing in-process consumers/tests.
+   */
+  transportFactory?: AntiEntropyTransportFactory;
 }
 
 const DEFAULT_INTERVAL_MS = 60_000;
@@ -238,8 +266,18 @@ export class AntiEntropySweeper {
     leaderId: string,
   ): Promise<void> {
     const localAdapter = new ItemStoreKVAdapter(local.store, tableName);
-    const peerAdapter = new ItemStoreKVAdapter(peer.store, tableName);
     const compare = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+
+    // Resolve transport up front. When set, peerAdapter is unused — all
+    // peer reads cross the wire via the transport.
+    const transport = this.opts.transportFactory?.({
+      tableName,
+      localNodeId: local.id,
+      peerNodeId: peer.id,
+    }) ?? null;
+    const peerAdapter = transport
+      ? null
+      : new ItemStoreKVAdapter(peer.store, tableName);
 
     const partition: Partition<string> = makePartition({
       id: `${tableName}#${local.id}`,
@@ -256,74 +294,98 @@ export class AntiEntropySweeper {
       isPeerLeader,
     });
 
-    const fetchSubtree = async (
-      _replica: string,
-      range: KeyRange<string>,
-    ): Promise<MerkleSubtree<string>> => {
-      return MerkleTree.build({
-        store: peerAdapter,
-        range,
-        leafSize: this.opts.leafSize,
-        compare,
-      });
-    };
+    const buildInProcessCallbacks = (
+      adapter: ItemStoreKVAdapter,
+    ): {
+      fetchSubtree: (
+        _replica: string,
+        range: KeyRange<string>,
+      ) => Promise<MerkleSubtree<string>>;
+      fetchValues: (
+        _replica: string,
+        keys: readonly string[],
+      ) => Promise<readonly KVEntry<string, Item>[]>;
+    } => {
+      const fetchSubtree = async (
+        _replica: string,
+        range: KeyRange<string>,
+      ): Promise<MerkleSubtree<string>> => {
+        return MerkleTree.build({
+          store: adapter,
+          range,
+          leafSize: this.opts.leafSize,
+          compare,
+        });
+      };
 
-    const fetchValues = async (
-      _replica: string,
-      keys: readonly string[],
-    ): Promise<readonly KVEntry<string, Item>[]> => {
-      // Wiring style "case (b)" from MerkleSyncer's docstring: return ALL
-      // entries the peer has that fall in the requested range — the syncer
-      // re-filters by `keyInRange` so over-broadly returning entries is
-      // safe and lets us catch remote-only keys (missed apply on local) in
-      // a SINGLE sweep instead of needing the diff to persist across many.
-      //
-      // We don't have the divergent range here, only the local keys it
-      // covered. Bound the response with [min(keys), max(keys)] expanded
-      // to include the peer's own keys at the edges. For an in-process
-      // sweep this is a cheap full scan filtered to that window.
-      const out: KVEntry<string, Item>[] = [];
-      const seen = new Set<string>();
-      for (const k of keys) {
-        const v = await peerAdapter.get(k);
-        if (v !== undefined) {
-          out.push({ key: k, value: v });
-          seen.add(k);
+      const fetchValues = async (
+        _replica: string,
+        keys: readonly string[],
+      ): Promise<readonly KVEntry<string, Item>[]> => {
+        // Wiring style "case (b)" from MerkleSyncer's docstring: return ALL
+        // entries the peer has that fall in the requested range — the syncer
+        // re-filters by `keyInRange` so over-broadly returning entries is
+        // safe and lets us catch remote-only keys (missed apply on local) in
+        // a SINGLE sweep instead of needing the diff to persist across many.
+        const out: KVEntry<string, Item>[] = [];
+        const seen = new Set<string>();
+        for (const k of keys) {
+          const v = await adapter.get(k);
+          if (v !== undefined) {
+            out.push({ key: k, value: v });
+            seen.add(k);
+          }
         }
-      }
-      if (keys.length === 0) return out;
-      let lo = keys[0];
-      let hi = keys[0];
-      for (const k of keys) {
-        if (compare(k, lo) < 0) lo = k;
-        if (compare(k, hi) > 0) hi = k;
-      }
-      // Inclusive window — syncer re-filters anyway.
-      for await (const entry of peerAdapter.scan({
-        lo,
-        hi,
-        loInclusive: true,
-        hiInclusive: true,
-      })) {
-        if (seen.has(entry.key)) continue;
-        out.push(entry);
-      }
-      return out;
+        if (keys.length === 0) return out;
+        let lo = keys[0];
+        let hi = keys[0];
+        for (const k of keys) {
+          if (compare(k, lo) < 0) lo = k;
+          if (compare(k, hi) > 0) hi = k;
+        }
+        for await (const entry of adapter.scan({
+          lo,
+          hi,
+          loInclusive: true,
+          hiInclusive: true,
+        })) {
+          if (seen.has(entry.key)) continue;
+          out.push(entry);
+        }
+        return out;
+      };
+
+      return { fetchSubtree, fetchValues };
     };
 
-    const syncer = new MerkleSyncer<string, Item>({
-      partition,
-      localNodeId: local.id,
-      fetchSubtree,
-      fetchValues,
-      localStore: localAdapter,
-      resolve: resolver,
-      // We drive sweeps manually; pick a large idle interval so the
-      // syncer's own timer never fires during our sweep window.
-      intervalMs: 24 * 60 * 60 * 1000,
-      compare,
-      leafSize: this.opts.leafSize,
-    });
+    // Build the syncer with whichever access path was configured.
+    const syncer: MerkleSyncer<string, Item> = transport
+      ? new MerkleSyncer<string, Item>({
+          partition,
+          localNodeId: local.id,
+          transport,
+          localStore: localAdapter,
+          resolve: resolver,
+          intervalMs: 24 * 60 * 60 * 1000,
+          compare,
+          leafSize: this.opts.leafSize,
+        })
+      : (() => {
+          const cbs = buildInProcessCallbacks(peerAdapter!);
+          return new MerkleSyncer<string, Item>({
+            partition,
+            localNodeId: local.id,
+            fetchSubtree: cbs.fetchSubtree,
+            fetchValues: cbs.fetchValues,
+            localStore: localAdapter,
+            resolve: resolver,
+            // We drive sweeps manually; pick a large idle interval so the
+            // syncer's own timer never fires during our sweep window.
+            intervalMs: 24 * 60 * 60 * 1000,
+            compare,
+            leafSize: this.opts.leafSize,
+          });
+        })();
 
     try {
       const result = await syncer.sync();
