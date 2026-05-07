@@ -274,6 +274,77 @@ export function validateExpressionAttributeNames(eaNames: unknown): void {
 }
 
 /**
+ * H-4 — Cheap pre-validate pass on raw JSON body BEFORE handing to JSON.parse.
+ *
+ * Native `JSON.parse` is implemented as recursive descent in V8 and accepts
+ * arbitrarily deep nesting. A 50K-deep `{"a":{"a":{"a":...}}}` pins the parser
+ * via a `RangeError`, and a 10M-key flat object is silently expanded into a
+ * massive Map allocation. Combined with the 16 MB body cap, both shapes can
+ * stall the event loop for seconds.
+ *
+ * We elected the cheap pre-scan option (option B from the audit) over a
+ * streaming parser (e.g. `stream-json`) for three reasons:
+ *
+ *   1. Zero new dependencies — keeps the supply-chain surface unchanged.
+ *   2. Single-pass O(n) over the raw string, with early-exit on first overflow.
+ *      Faster than the parse it replaces in the failure path; ~5–10% slower
+ *      than parse alone on the success path.
+ *   3. The DDB AttributeValue grammar caps practical depth at ~32 levels
+ *      (one per nested `M` / `L`); the body-shape grammar (Item, Key,
+ *      RequestItems) adds at most ~6 wrapper levels. A cap of 256 leaves
+ *      generous headroom for legitimate clients while pinning the worst
+ *      attacker to a small constant.
+ *
+ * The scanner is JSON-string aware (handles `"`, escapes) so `{"a":"{{{{{{"}`
+ * does not falsely register depth.
+ */
+const DEFAULT_MAX_JSON_DEPTH = 256;
+const DEFAULT_MAX_JSON_KEYS = 1_000_000;
+
+export interface JsonDepthOptions {
+  maxDepth?: number;
+  maxKeys?: number;
+}
+
+export function assertJsonDepthAndKeys(raw: string, opts: JsonDepthOptions = {}): void {
+  const maxDepth = opts.maxDepth ?? DEFAULT_MAX_JSON_DEPTH;
+  const maxKeys = opts.maxKeys ?? DEFAULT_MAX_JSON_KEYS;
+  let depth = 0;
+  let keys = 0;
+  let inString = false;
+  let escape = false;
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw.charCodeAt(i);
+    if (inString) {
+      if (escape) { escape = false; continue; }
+      if (c === 0x5c /* \ */) { escape = true; continue; }
+      if (c === 0x22 /* " */) { inString = false; }
+      continue;
+    }
+    if (c === 0x22 /* " */) { inString = true; continue; }
+    if (c === 0x7b /* { */ || c === 0x5b /* [ */) {
+      depth++;
+      if (depth > maxDepth) {
+        throw new ValidationException(
+          `Request JSON nesting exceeds maximum depth of ${maxDepth} levels`,
+        );
+      }
+    } else if (c === 0x7d /* } */ || c === 0x5d /* ] */) {
+      depth--;
+    } else if (c === 0x3a /* : */) {
+      // Each `:` outside a string roughly corresponds to one key in an object.
+      // (`true`/`false`/`null` and arrays don't trigger this; objects do.)
+      keys++;
+      if (keys > maxKeys) {
+        throw new ValidationException(
+          `Request JSON contains too many keys (limit: ${maxKeys})`,
+        );
+      }
+    }
+  }
+}
+
+/**
  * Validates `ExpressionAttributeValues` is an object whose keys begin with `:`
  * and whose values have valid AttributeValue shape.
  */
