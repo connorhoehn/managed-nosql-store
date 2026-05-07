@@ -84,6 +84,9 @@ export async function createBackup(store: ItemStore, input: CreateBackupInput): 
   }
   store.describeTable(input.TableName);
   const reg = getRegistry(store);
+  // Flush pending WAL entries to disk so the snapshot captures all in-flight
+  // writes that were recorded before this point.
+  await reg.wal.flush();
   const meta = await reg.snapshots.createSnapshot(store);
   reg.sourceTable.set(meta.snapshotId, input.TableName);
   reg.backupName.set(meta.snapshotId, input.BackupName);

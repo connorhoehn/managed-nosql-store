@@ -161,6 +161,17 @@ export class WalManager {
     return prunedCount;
   }
 
+  /**
+   * Flush pending WAL entries to disk without closing the writer.
+   * Call before taking a snapshot to ensure in-flight writes are persisted
+   * so they become visible to the sync reader during PITR restore.
+   */
+  async flush(): Promise<void> {
+    if (this.initialized) {
+      await this.writer.flush();
+    }
+  }
+
   /** Flush + close the underlying writer.  Safe to omit; writer also auto-syncs. */
   async close(): Promise<void> {
     if (this.initialized) {
