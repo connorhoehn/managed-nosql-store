@@ -44,6 +44,7 @@ export interface ProvisionedThroughput {
 
 export interface TableSchema {
   tableName: string;
+  tableId?: string;
   hashKey: KeyDefinition;
   sortKey?: KeyDefinition;
   gsis?: GSISchema[];

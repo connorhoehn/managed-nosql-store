@@ -201,4 +201,78 @@ describe('DDB wire protocol server', () => {
     const del = await ddbPost('DeleteTable', { TableName: 'lifecycle-delete' });
     expect(del.data.TableDescription.TableStatus).toBe('DELETING');
   });
+
+  it('DescribeTable returns TableId, TableArn, BillingModeSummary', async () => {
+    const res = await ddbPost('DescribeTable', { TableName: 'users' });
+    expect(res.status).toBe(200);
+    const table = res.data.Table;
+    expect(table.TableId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+    expect(table.TableArn).toBe('arn:aws:dynamodb:local:000000000000:table/users');
+    expect(table.BillingModeSummary).toBeDefined();
+    expect(table.BillingModeSummary.BillingMode).toBe('PAY_PER_REQUEST');
+    expect(table.BillingModeSummary.LastUpdateToPayPerRequestDateTime).toBeGreaterThan(0);
+  });
+
+  it('DescribeTable returns live ItemCount and TableSizeBytes', async () => {
+    await ddbPost('PutItem', {
+      TableName: 'users',
+      Item: { userId: { S: 'size-test-1' }, data: { S: 'hello' } },
+    });
+    const res = await ddbPost('DescribeTable', { TableName: 'users' });
+    expect(res.status).toBe(200);
+    const table = res.data.Table;
+    expect(table.ItemCount).toBeGreaterThanOrEqual(1);
+    expect(table.TableSizeBytes).toBeGreaterThan(0);
+  });
+
+  it('DescribeTable returns per-GSI ItemCount and IndexSizeBytes', async () => {
+    await ddbPost('CreateTable', {
+      TableName: 'gsi_describe_test',
+      KeySchema: [{ AttributeName: 'pk', KeyType: 'HASH' }],
+      AttributeDefinitions: [
+        { AttributeName: 'pk', AttributeType: 'S' },
+        { AttributeName: 'gsiKey', AttributeType: 'S' },
+      ],
+      GlobalSecondaryIndexes: [{
+        IndexName: 'gsi1',
+        KeySchema: [{ AttributeName: 'gsiKey', KeyType: 'HASH' }],
+        Projection: { ProjectionType: 'ALL' },
+      }],
+      BillingMode: 'PAY_PER_REQUEST',
+    });
+
+    await ddbPost('PutItem', {
+      TableName: 'gsi_describe_test',
+      Item: { pk: { S: 'a' }, gsiKey: { S: 'g1' }, val: { S: 'x' } },
+    });
+    await ddbPost('PutItem', {
+      TableName: 'gsi_describe_test',
+      Item: { pk: { S: 'b' }, gsiKey: { S: 'g2' }, val: { S: 'y' } },
+    });
+
+    const res = await ddbPost('DescribeTable', { TableName: 'gsi_describe_test' });
+    expect(res.status).toBe(200);
+    const gsi = res.data.Table.GlobalSecondaryIndexes[0];
+    expect(gsi.IndexName).toBe('gsi1');
+    expect(gsi.ItemCount).toBe(2);
+    expect(gsi.IndexSizeBytes).toBeGreaterThan(0);
+  });
+
+  it('DescribeTable returns LatestStreamArn when streams enabled', async () => {
+    await ddbPost('CreateTable', {
+      TableName: 'stream_describe_test',
+      KeySchema: [{ AttributeName: 'id', KeyType: 'HASH' }],
+      AttributeDefinitions: [{ AttributeName: 'id', AttributeType: 'S' }],
+      BillingMode: 'PAY_PER_REQUEST',
+      StreamSpecification: { StreamEnabled: true, StreamViewType: 'NEW_AND_OLD_IMAGES' },
+    });
+
+    const res = await ddbPost('DescribeTable', { TableName: 'stream_describe_test' });
+    expect(res.status).toBe(200);
+    const table = res.data.Table;
+    expect(table.LatestStreamArn).toBeDefined();
+    expect(table.LatestStreamArn).toContain('arn:aws:dynamodb');
+    expect(table.LatestStreamArn).toContain('stream_describe_test');
+    expect(table.StreamSpecification.StreamEnabled).toBe(true);
+  });
 });

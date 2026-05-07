@@ -146,6 +146,7 @@ async function handleCreateTable(store: ItemStore, body: Record<string, unknown>
   const attrDefs: Array<{ AttributeName: string; AttributeType: string }> = (body as any).AttributeDefinitions ?? [];
   const attrType = (name: string) => attrDefs.find(a => a.AttributeName === name)?.AttributeType ?? 'S';
 
+  const streamSpec = (body as any).StreamSpecification;
   await createTable(store, {
     tableName: TableName,
     hashKey: { name: hashKey.AttributeName, type: attrType(hashKey.AttributeName) as any },
@@ -161,6 +162,8 @@ async function handleCreateTable(store: ItemStore, body: Record<string, unknown>
         projection: proj === 'INCLUDE' ? { INCLUDE: g.Projection?.NonKeyAttributes ?? [] } : proj,
       };
     }),
+    streamEnabled: streamSpec?.StreamEnabled ?? false,
+    streamViewType: streamSpec?.StreamViewType,
   });
   return { TableDescription: { TableName, TableStatus: 'CREATING' } };
 }
@@ -429,8 +432,12 @@ async function handleDescribeTable(store: ItemStore, body: Record<string, unknow
   const itemCount = store.getItemCount(tableName);
   const tableSizeBytes = store.getTableSizeBytes(tableName);
 
+  const tableArn = `arn:aws:dynamodb:local:000000000000:table/${tableName}`;
+
   const table: Record<string, unknown> = {
     TableName: schema.tableName,
+    TableId: schema.tableId,
+    TableArn: tableArn,
     TableStatus: 'ACTIVE',
     KeySchema: buildKeySchema(schema),
     ItemCount: itemCount,
@@ -447,6 +454,10 @@ async function handleDescribeTable(store: ItemStore, body: Record<string, unknow
       StreamEnabled: true,
       StreamViewType: schema.streamViewType ?? 'NEW_AND_OLD_IMAGES',
     };
+    const latestStreamArn = store.streams.getStreamArn(tableName);
+    if (latestStreamArn) {
+      table['LatestStreamArn'] = latestStreamArn;
+    }
   }
 
   if (schema.gsis && schema.gsis.length > 0) {
@@ -455,8 +466,8 @@ async function handleDescribeTable(store: ItemStore, body: Record<string, unknow
       KeySchema: buildGSIKeySchema(g),
       Projection: { ProjectionType: g.projection.type, ...(g.projection.nonKeyAttributes ? { NonKeyAttributes: g.projection.nonKeyAttributes } : {}) },
       IndexStatus: 'ACTIVE',
-      ItemCount: 0,
-      IndexSizeBytes: 0,
+      ItemCount: store.getGSIItemCount(tableName, g.indexName),
+      IndexSizeBytes: store.getGSIIndexSizeBytes(tableName, g.indexName),
     }));
   }
 
