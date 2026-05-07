@@ -49,6 +49,36 @@ import { GlobalTableManager, GlobalTablesError } from '../cluster/GlobalTables';
 import { CrossPartitionTransactionCoordinator } from '../cluster/CrossPartitionTransaction';
 import { ContinuousBackupsManager } from 'distributed-core';
 
+// ─── Operation Timeout ─────────────────────────────────────────────────────────
+
+export class OperationTimeoutError extends Error {
+  constructor(public readonly timeoutMs: number) {
+    super('Request timed out');
+    this.name = 'OperationTimeoutError';
+  }
+}
+
+/**
+ * Race a promise against a timeout. If the timeout fires first,
+ * an OperationTimeoutError is thrown.
+ */
+export function withOperationTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new OperationTimeoutError(timeoutMs));
+    }, timeoutMs);
+    promise.then(
+      (val) => { clearTimeout(timer); resolve(val); },
+      (err) => { clearTimeout(timer); reject(err); },
+    );
+  });
+}
+
+const DEFAULT_TIMEOUT_MS = 30_000;
+const TRANSACTION_TIMEOUT_MS = 10_000;
+
+const TRANSACTION_OPERATIONS = new Set(['TransactWriteItems', 'TransactGetItems']);
+
 function mapError(err: unknown): { status: number; body: object } {
   if (err instanceof ItemCollectionSizeLimitExceededException) {
     return { status: 400, body: { __type: 'ItemCollectionSizeLimitExceededException', message: (err as Error).message } };
@@ -1241,9 +1271,20 @@ export async function dispatch(store: ItemStore, target: string, body: Record<st
     capacityManager = ctx.capacityManager;
   }
 
+  const timeoutMs = TRANSACTION_OPERATIONS.has(opName)
+    ? TRANSACTION_TIMEOUT_MS
+    : DEFAULT_TIMEOUT_MS;
+
   try {
-    return { status: 200, body: await handler(store, body, capacityManager, ctx) };
+    const result = await withOperationTimeout(
+      handler(store, body, capacityManager, ctx),
+      timeoutMs,
+    );
+    return { status: 200, body: result };
   } catch (err) {
+    if (err instanceof OperationTimeoutError) {
+      return { status: 400, body: { __type: 'RequestTimeoutException', message: 'Request timed out' } };
+    }
     return mapError(err);
   }
 }
