@@ -2,6 +2,7 @@ export {
   CapacityManager,
   TokenBucket,
   PartitionLoadTracker,
+  calculateAttributeValueSizeBytes,
   calculateItemSizeBytes,
   calculateReadRCU,
   calculateWriteWCU,

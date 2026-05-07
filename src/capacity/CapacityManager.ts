@@ -176,12 +176,90 @@ export class PartitionLoadTracker {
 // ─── Size Calculations ─────────────────────────────────────────────────────────
 
 /**
- * Calculate the size of a DynamoDB item in bytes.
- * Uses JSON.stringify as a proxy (matches our in-memory representation).
+ * Calculate the size of a single DynamoDB AttributeValue in bytes.
+ * Does NOT include the attribute name — that is added by the caller.
+ */
+export function calculateAttributeValueSizeBytes(value: import('../types').AttributeValue): number {
+  if ('S' in value) {
+    // String: UTF-8 byte length
+    return Buffer.byteLength(value.S, 'utf8');
+  }
+  if ('N' in value) {
+    // Number: approximately (significant digits / 2) + 1, minimum 1
+    const numStr = value.N;
+    // Strip leading zeros, minus sign, decimal point to count significant digits
+    const stripped = numStr.replace(/^-/, '').replace(/^0+/, '').replace('.', '');
+    // Remove trailing zeros after decimal point
+    const sigDigits = stripped.replace(/0+$/, '').length || 1;
+    return Math.max(1, Math.ceil(sigDigits / 2) + 1);
+  }
+  if ('B' in value) {
+    // Binary: raw byte length
+    return (value.B as Uint8Array).byteLength;
+  }
+  if ('BOOL' in value) {
+    return 1;
+  }
+  if ('NULL' in value) {
+    return 1;
+  }
+  if ('L' in value) {
+    // List: 3 bytes overhead + sum of (element size + 1 byte for type descriptor) per element
+    let size = 3; // list overhead
+    for (const element of value.L) {
+      size += calculateAttributeValueSizeBytes(element) + 1;
+    }
+    return size;
+  }
+  if ('M' in value) {
+    // Map: 3 bytes overhead + sum of each entry (name length + value size + 1 byte type descriptor)
+    let size = 3; // map overhead
+    for (const [key, val] of Object.entries(value.M)) {
+      size += Buffer.byteLength(key, 'utf8') + calculateAttributeValueSizeBytes(val) + 1;
+    }
+    return size;
+  }
+  if ('SS' in value) {
+    // String Set: sum of UTF-8 lengths of each string + 1 byte per element
+    let size = 0;
+    for (const s of value.SS) {
+      size += Buffer.byteLength(s, 'utf8') + 1;
+    }
+    return size;
+  }
+  if ('NS' in value) {
+    // Number Set: sum of number sizes + 1 byte per element
+    let size = 0;
+    for (const n of value.NS) {
+      const stripped = n.replace(/^-/, '').replace(/^0+/, '').replace('.', '');
+      const sigDigits = stripped.replace(/0+$/, '').length || 1;
+      size += Math.max(1, Math.ceil(sigDigits / 2) + 1) + 1;
+    }
+    return size;
+  }
+  if ('BS' in value) {
+    // Binary Set: sum of raw byte lengths + 1 byte per element
+    let size = 0;
+    for (const b of value.BS) {
+      size += (b as Uint8Array).byteLength + 1;
+    }
+    return size;
+  }
+  return 0;
+}
+
+/**
+ * Calculate the size of a DynamoDB item in bytes using DynamoDB's binary encoding rules.
+ * Size = sum of (attribute name UTF-8 byte length + value size) for all top-level attributes.
  */
 export function calculateItemSizeBytes(item: Item | undefined): number {
   if (!item) return 0;
-  return JSON.stringify(item).length;
+  let totalSize = 0;
+  for (const [attrName, attrValue] of Object.entries(item)) {
+    totalSize += Buffer.byteLength(attrName, 'utf8');
+    totalSize += calculateAttributeValueSizeBytes(attrValue);
+  }
+  return totalSize;
 }
 
 /**

@@ -17,10 +17,10 @@ describe('calculateItemSizeBytes', () => {
     expect(calculateItemSizeBytes(undefined)).toBe(0);
   });
 
-  it('calculates size from JSON representation', () => {
+  it('calculates size using DynamoDB binary encoding rules', () => {
+    // "pk" (2 bytes name) + "hello" (5 bytes string) + "val" (3 bytes name) + 42 (2 bytes: 1 sig digit / 2 + 1 = 2)
     const item: Item = { pk: { S: 'hello' }, val: { N: '42' } };
-    const expected = JSON.stringify(item).length;
-    expect(calculateItemSizeBytes(item)).toBe(expected);
+    expect(calculateItemSizeBytes(item)).toBe(2 + 5 + 3 + 2);
   });
 });
 
