@@ -174,7 +174,7 @@ describe('HttpServer + backpressure (e2e)', () => {
     const addr = (server as any).server.address();
     baseUrl = `http://127.0.0.1:${addr.port}`;
     await ddbPost(baseUrl, 'CreateTable', {
-      TableName: 'bp',
+      TableName: 'bp_table',
       KeySchema: [{ AttributeName: 'pk', KeyType: 'HASH' }],
       AttributeDefinitions: [{ AttributeName: 'pk', AttributeType: 'S' }],
       BillingMode: 'PAY_PER_REQUEST',
@@ -185,7 +185,7 @@ describe('HttpServer + backpressure (e2e)', () => {
 
   it('happy path: a single PutItem succeeds', async () => {
     const res = await ddbPost(baseUrl, 'PutItem', {
-      TableName: 'bp',
+      TableName: 'bp_table',
       Item: { pk: { S: 'happy' } },
     });
     expect(res.status).toBe(200);
@@ -200,7 +200,7 @@ describe('HttpServer + backpressure (e2e)', () => {
 
     try {
       const res = await ddbPost(baseUrl, 'PutItem', {
-        TableName: 'bp',
+        TableName: 'bp_table',
         Item: { pk: { S: 'rejected' } },
       });
       expect(res.status).toBe(429);
@@ -229,7 +229,7 @@ describe('HttpServer + backpressure (e2e)', () => {
     // Throttle should be drained at this point.
     expect(server.requestThrottle.stats().inFlight).toBe(0);
     const res = await ddbPost(baseUrl, 'PutItem', {
-      TableName: 'bp',
+      TableName: 'bp_table',
       Item: { pk: { S: 'after-throttle' } },
     });
     expect(res.status).toBe(200);

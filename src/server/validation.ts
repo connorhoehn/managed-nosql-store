@@ -1,0 +1,293 @@
+/**
+ * Handler-boundary input validation for DDB wire-protocol requests.
+ *
+ * These functions are invoked at the top of each operation handler in
+ * `handlers.ts` BEFORE the body is forwarded into `operations/*`. The goal is
+ * to convert malformed requests into a 400 `ValidationException` (which the
+ * AWS SDK treats as terminal) rather than letting them slip through into the
+ * operation layer where a missing field becomes a `TypeError` and surfaces as
+ * a 500 `InternalServerError` (which the SDK retries — storming the server).
+ *
+ * Authoritative DDB constraints sourced from:
+ *   - DDB API Reference (CreateTable / PutItem / Query / Scan / GetRecords)
+ *   - Audit `docs/audits/2026-05-06-security-input-validation.md` (H-5, M-6)
+ *   - Parity assessment `docs/parity-assessment-2026-05-06.md`
+ *
+ * All functions throw `ValidationException` on failure; `mapError` in
+ * `handlers.ts` already maps that to 400 with `__type: "ValidationException"`.
+ */
+import { ValidationException } from '../errors';
+
+/**
+ * DDB documented `TableName` regex: `[a-zA-Z0-9_.-]{3,255}`.
+ * (See AWS DynamoDB API Reference, CreateTable.TableName.)
+ */
+const TABLE_NAME_REGEX = /^[a-zA-Z0-9_.-]{3,255}$/;
+
+/**
+ * DDB documented expression length cap: 4 KB per expression string.
+ * (See AWS DynamoDB Developer Guide, "Expression Limits".)
+ */
+const MAX_EXPRESSION_BYTES = 4 * 1024;
+
+/** Allowed AttributeValue type tags from `src/types.ts`. */
+const VALID_AV_TAGS = new Set(['S', 'N', 'B', 'BOOL', 'NULL', 'L', 'M', 'SS', 'NS', 'BS']);
+
+/**
+ * Validates the `TableName` field is a non-empty string matching DDB's regex.
+ *
+ * Rejects: `undefined`, `null`, non-string types, empty string, strings
+ * shorter than 3 / longer than 255 chars, and strings containing characters
+ * outside `[a-zA-Z0-9_.-]`.
+ */
+export function validateTableName(name: unknown): asserts name is string {
+  if (typeof name !== 'string') {
+    throw new ValidationException(
+      `TableName must be a string; got ${name === null ? 'null' : typeof name}`,
+    );
+  }
+  if (!TABLE_NAME_REGEX.test(name)) {
+    throw new ValidationException(
+      `TableName "${name}" failed to satisfy constraint: Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]{3,255}`,
+    );
+  }
+}
+
+/**
+ * Validates the `KeySchema` array used by `CreateTable` / GSI definitions.
+ *
+ * DDB requires:
+ *   - non-empty array of 1 (HASH-only) or 2 (HASH + RANGE) entries
+ *   - exactly one HASH entry
+ *   - at most one RANGE entry
+ *   - each entry has string `AttributeName` and `KeyType` ∈ {HASH, RANGE}
+ */
+export function validateKeySchema(keySchema: unknown, context = 'KeySchema'): void {
+  if (!Array.isArray(keySchema)) {
+    throw new ValidationException(`${context} must be an array`);
+  }
+  if (keySchema.length === 0) {
+    throw new ValidationException(`${context} must not be empty`);
+  }
+  if (keySchema.length > 2) {
+    throw new ValidationException(
+      `${context} must contain 1 (HASH only) or 2 (HASH + RANGE) entries; got ${keySchema.length}`,
+    );
+  }
+  let hashCount = 0;
+  let rangeCount = 0;
+  for (const entry of keySchema) {
+    if (!entry || typeof entry !== 'object') {
+      throw new ValidationException(`${context} entries must be objects`);
+    }
+    const e = entry as Record<string, unknown>;
+    if (typeof e.AttributeName !== 'string' || e.AttributeName.length === 0) {
+      throw new ValidationException(`${context} entry missing or invalid AttributeName`);
+    }
+    if (e.KeyType !== 'HASH' && e.KeyType !== 'RANGE') {
+      throw new ValidationException(
+        `${context} entry KeyType must be HASH or RANGE; got ${JSON.stringify(e.KeyType)}`,
+      );
+    }
+    if (e.KeyType === 'HASH') hashCount++;
+    if (e.KeyType === 'RANGE') rangeCount++;
+  }
+  if (hashCount !== 1) {
+    throw new ValidationException(`${context} must contain exactly one HASH key (got ${hashCount})`);
+  }
+  if (rangeCount > 1) {
+    throw new ValidationException(`${context} cannot contain more than one RANGE key`);
+  }
+}
+
+/**
+ * Validates `Limit` is a positive integer. Used by Query / Scan / GetRecords.
+ *
+ * Rejects: non-numbers, NaN, negative, zero, non-integer (e.g. 1.5),
+ * `Infinity`, and (when `max` is supplied) values exceeding `max`.
+ *
+ * `undefined` is allowed — it means "no limit" (or the operation's default).
+ */
+export function validateLimit(limit: unknown, max?: number): void {
+  if (limit === undefined) return;
+  if (typeof limit !== 'number' || !Number.isFinite(limit) || !Number.isInteger(limit)) {
+    throw new ValidationException(
+      `Limit must be a positive integer; got ${typeof limit === 'number' ? String(limit) : typeof limit}`,
+    );
+  }
+  if (limit < 1) {
+    throw new ValidationException(
+      `Limit must have value greater than or equal to 1; got ${limit}`,
+    );
+  }
+  if (max !== undefined && limit > max) {
+    throw new ValidationException(`Limit must be between 1 and ${max}; got ${limit}`);
+  }
+}
+
+/**
+ * Validates an AttributeValue has exactly one of the allowed type tags
+ * (`S | N | B | BOOL | NULL | L | M | SS | NS | BS`) and that the inner shape
+ * matches that tag. Recurses into `M` / `L`.
+ */
+export function validateAttributeValueShape(av: unknown, path = 'value'): void {
+  if (av === null || typeof av !== 'object' || Array.isArray(av)) {
+    throw new ValidationException(`${path} must be an AttributeValue object`);
+  }
+  const keys = Object.keys(av as Record<string, unknown>);
+  if (keys.length !== 1) {
+    throw new ValidationException(
+      `${path} must contain exactly one type tag from {S,N,B,BOOL,NULL,L,M,SS,NS,BS}; got ${keys.length} keys (${keys.join(',')})`,
+    );
+  }
+  const tag = keys[0];
+  if (!VALID_AV_TAGS.has(tag)) {
+    throw new ValidationException(
+      `${path} has invalid AttributeValue tag "${tag}"; must be one of S,N,B,BOOL,NULL,L,M,SS,NS,BS`,
+    );
+  }
+  const v = (av as Record<string, unknown>)[tag];
+  switch (tag) {
+    case 'S':
+      if (typeof v !== 'string') throw new ValidationException(`${path}.S must be a string`);
+      break;
+    case 'N':
+      if (typeof v !== 'string') throw new ValidationException(`${path}.N must be a string`);
+      // DDB sends numbers as strings on the wire; verify it parses to a finite number.
+      if (!Number.isFinite(Number(v))) {
+        throw new ValidationException(`${path}.N "${v}" is not a valid number`);
+      }
+      break;
+    case 'B':
+      // On the wire DDB sends B as base64 string; in-process tests pass Uint8Array.
+      if (typeof v !== 'string' && !(v instanceof Uint8Array)) {
+        throw new ValidationException(`${path}.B must be a base64 string or Uint8Array`);
+      }
+      break;
+    case 'BOOL':
+      if (typeof v !== 'boolean') throw new ValidationException(`${path}.BOOL must be boolean`);
+      break;
+    case 'NULL':
+      if (v !== true) throw new ValidationException(`${path}.NULL must be true`);
+      break;
+    case 'SS':
+      if (!Array.isArray(v) || !v.every(s => typeof s === 'string')) {
+        throw new ValidationException(`${path}.SS must be an array of strings`);
+      }
+      break;
+    case 'NS':
+      if (!Array.isArray(v) || !v.every(s => typeof s === 'string' && Number.isFinite(Number(s)))) {
+        throw new ValidationException(`${path}.NS must be an array of numeric strings`);
+      }
+      break;
+    case 'BS':
+      if (!Array.isArray(v)) {
+        throw new ValidationException(`${path}.BS must be an array`);
+      }
+      break;
+    case 'L':
+      if (!Array.isArray(v)) throw new ValidationException(`${path}.L must be an array`);
+      v.forEach((el, i) => validateAttributeValueShape(el, `${path}.L[${i}]`));
+      break;
+    case 'M':
+      if (!v || typeof v !== 'object' || Array.isArray(v)) {
+        throw new ValidationException(`${path}.M must be an object`);
+      }
+      for (const [k, mv] of Object.entries(v as Record<string, unknown>)) {
+        validateAttributeValueShape(mv, `${path}.M.${k}`);
+      }
+      break;
+  }
+}
+
+/**
+ * Validates an `Item` (PutItem) or `Key` (Get/Update/Delete/...) is an object
+ * with at least one attribute and each value has a valid AttributeValue shape.
+ */
+export function validateItemShape(item: unknown, fieldName: 'Item' | 'Key'): void {
+  if (!item || typeof item !== 'object' || Array.isArray(item)) {
+    throw new ValidationException(`${fieldName} must be an object with at least one attribute`);
+  }
+  const entries = Object.entries(item as Record<string, unknown>);
+  if (entries.length === 0) {
+    throw new ValidationException(`${fieldName} must contain at least one attribute`);
+  }
+  for (const [name, av] of entries) {
+    validateAttributeValueShape(av, `${fieldName}.${name}`);
+  }
+}
+
+/**
+ * Validates a DDB expression string is within the documented 4 KB byte cap.
+ *
+ * `undefined` is allowed (the expression is optional). Empty string is
+ * rejected — DDB rejects "" with `ValidationException: Invalid
+ * <X>Expression: The expression cannot be empty`.
+ */
+export function validateExpressionLength(
+  expr: unknown,
+  fieldName:
+    | 'ConditionExpression'
+    | 'FilterExpression'
+    | 'KeyConditionExpression'
+    | 'UpdateExpression'
+    | 'ProjectionExpression',
+): void {
+  if (expr === undefined || expr === null) return;
+  if (typeof expr !== 'string') {
+    throw new ValidationException(`${fieldName} must be a string`);
+  }
+  if (expr.length === 0) {
+    throw new ValidationException(`Invalid ${fieldName}: The expression cannot be empty`);
+  }
+  // Use byte length, not character length — DDB caps the wire bytes at 4 KB.
+  const byteLen = Buffer.byteLength(expr, 'utf8');
+  if (byteLen > MAX_EXPRESSION_BYTES) {
+    throw new ValidationException(
+      `${fieldName} length (${byteLen} bytes) exceeds the maximum allowed of ${MAX_EXPRESSION_BYTES} bytes`,
+    );
+  }
+}
+
+/**
+ * Validates `ExpressionAttributeNames` is an object whose keys begin with `#`.
+ * DDB rejects keys not starting with `#` with `ValidationException:
+ * ExpressionAttributeNames contains invalid key: Syntax error; key: <k>`.
+ */
+export function validateExpressionAttributeNames(eaNames: unknown): void {
+  if (eaNames === undefined || eaNames === null) return;
+  if (typeof eaNames !== 'object' || Array.isArray(eaNames)) {
+    throw new ValidationException('ExpressionAttributeNames must be an object');
+  }
+  for (const [k, v] of Object.entries(eaNames as Record<string, unknown>)) {
+    if (!k.startsWith('#')) {
+      throw new ValidationException(
+        `ExpressionAttributeNames contains invalid key: Syntax error; key: "${k}" must start with "#"`,
+      );
+    }
+    if (typeof v !== 'string') {
+      throw new ValidationException(
+        `ExpressionAttributeNames["${k}"] must be a string`,
+      );
+    }
+  }
+}
+
+/**
+ * Validates `ExpressionAttributeValues` is an object whose keys begin with `:`
+ * and whose values have valid AttributeValue shape.
+ */
+export function validateExpressionAttributeValues(eaValues: unknown): void {
+  if (eaValues === undefined || eaValues === null) return;
+  if (typeof eaValues !== 'object' || Array.isArray(eaValues)) {
+    throw new ValidationException('ExpressionAttributeValues must be an object');
+  }
+  for (const [k, v] of Object.entries(eaValues as Record<string, unknown>)) {
+    if (!k.startsWith(':')) {
+      throw new ValidationException(
+        `ExpressionAttributeValues contains invalid key: Syntax error; key: "${k}" must start with ":"`,
+      );
+    }
+    validateAttributeValueShape(v, `ExpressionAttributeValues["${k}"]`);
+  }
+}

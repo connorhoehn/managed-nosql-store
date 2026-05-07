@@ -18,6 +18,15 @@ import { listStreams, describeStream, getShardIterator, getRecords, updateTimeTo
 import { evaluateCondition } from '../expressions/condition';
 import { Item, Key, ExpressionContext } from '../types';
 import { ConditionalCheckFailedException, ResourceNotFoundException, ResourceInUseException, ValidationException, TransactionCanceledException } from '../errors';
+import {
+  validateTableName,
+  validateKeySchema,
+  validateLimit,
+  validateItemShape,
+  validateExpressionLength,
+  validateExpressionAttributeNames,
+  validateExpressionAttributeValues,
+} from './validation';
 
 function mapError(err: unknown): { status: number; body: object } {
   if (err instanceof ConditionalCheckFailedException) {
@@ -42,6 +51,19 @@ type Handler = (store: ItemStore, body: Record<string, unknown>) => object;
 
 function handleCreateTable(store: ItemStore, body: Record<string, unknown>): object {
   const { TableName, KeySchema, GlobalSecondaryIndexes } = body as any;
+  validateTableName(TableName);
+  validateKeySchema(KeySchema, 'KeySchema');
+  if (GlobalSecondaryIndexes !== undefined) {
+    if (!Array.isArray(GlobalSecondaryIndexes)) {
+      throw new ValidationException('GlobalSecondaryIndexes must be an array');
+    }
+    for (const g of GlobalSecondaryIndexes) {
+      if (!g || typeof g !== 'object' || typeof g.IndexName !== 'string') {
+        throw new ValidationException('GlobalSecondaryIndexes entry missing IndexName');
+      }
+      validateKeySchema(g.KeySchema, `GlobalSecondaryIndexes["${g.IndexName}"].KeySchema`);
+    }
+  }
   const keySchema: Array<{ AttributeName: string; KeyType: string }> = KeySchema;
   const hashKey = keySchema.find((k: any) => k.KeyType === 'HASH')!;
   const rangeKey = keySchema.find((k: any) => k.KeyType === 'RANGE');
@@ -69,6 +91,11 @@ function handleCreateTable(store: ItemStore, body: Record<string, unknown>): obj
 
 function handlePutItem(store: ItemStore, body: Record<string, unknown>): object {
   const b = body as any;
+  validateTableName(b.TableName);
+  validateItemShape(b.Item, 'Item');
+  validateExpressionLength(b.ConditionExpression, 'ConditionExpression');
+  validateExpressionAttributeNames(b.ExpressionAttributeNames);
+  validateExpressionAttributeValues(b.ExpressionAttributeValues);
   const out = putItem(store, {
     tableName: b.TableName,
     item: b.Item as Item,
@@ -82,6 +109,10 @@ function handlePutItem(store: ItemStore, body: Record<string, unknown>): object 
 
 function handleGetItem(store: ItemStore, body: Record<string, unknown>): object {
   const b = body as any;
+  validateTableName(b.TableName);
+  validateItemShape(b.Key, 'Key');
+  validateExpressionLength(b.ProjectionExpression, 'ProjectionExpression');
+  validateExpressionAttributeNames(b.ExpressionAttributeNames);
   const out = getItem(store, {
     tableName: b.TableName,
     key: b.Key as Key,
@@ -94,6 +125,12 @@ function handleGetItem(store: ItemStore, body: Record<string, unknown>): object 
 
 function handleUpdateItem(store: ItemStore, body: Record<string, unknown>): object {
   const b = body as any;
+  validateTableName(b.TableName);
+  validateItemShape(b.Key, 'Key');
+  validateExpressionLength(b.UpdateExpression, 'UpdateExpression');
+  validateExpressionLength(b.ConditionExpression, 'ConditionExpression');
+  validateExpressionAttributeNames(b.ExpressionAttributeNames);
+  validateExpressionAttributeValues(b.ExpressionAttributeValues);
   const out = updateItem(store, {
     tableName: b.TableName,
     key: b.Key as Key,
@@ -108,6 +145,11 @@ function handleUpdateItem(store: ItemStore, body: Record<string, unknown>): obje
 
 function handleDeleteItem(store: ItemStore, body: Record<string, unknown>): object {
   const b = body as any;
+  validateTableName(b.TableName);
+  validateItemShape(b.Key, 'Key');
+  validateExpressionLength(b.ConditionExpression, 'ConditionExpression');
+  validateExpressionAttributeNames(b.ExpressionAttributeNames);
+  validateExpressionAttributeValues(b.ExpressionAttributeValues);
   const out = deleteItem(store, {
     tableName: b.TableName,
     key: b.Key as Key,
@@ -121,6 +163,13 @@ function handleDeleteItem(store: ItemStore, body: Record<string, unknown>): obje
 
 function handleQuery(store: ItemStore, body: Record<string, unknown>): object {
   const b = body as any;
+  validateTableName(b.TableName);
+  validateLimit(b.Limit);
+  validateExpressionLength(b.KeyConditionExpression, 'KeyConditionExpression');
+  validateExpressionLength(b.FilterExpression, 'FilterExpression');
+  validateExpressionLength(b.ProjectionExpression, 'ProjectionExpression');
+  validateExpressionAttributeNames(b.ExpressionAttributeNames);
+  validateExpressionAttributeValues(b.ExpressionAttributeValues);
   const out = query(store, {
     tableName: b.TableName,
     keyConditionExpression: b.KeyConditionExpression,
@@ -140,6 +189,12 @@ function handleQuery(store: ItemStore, body: Record<string, unknown>): object {
 
 function handleScan(store: ItemStore, body: Record<string, unknown>): object {
   const b = body as any;
+  validateTableName(b.TableName);
+  validateLimit(b.Limit);
+  validateExpressionLength(b.FilterExpression, 'FilterExpression');
+  validateExpressionLength(b.ProjectionExpression, 'ProjectionExpression');
+  validateExpressionAttributeNames(b.ExpressionAttributeNames);
+  validateExpressionAttributeValues(b.ExpressionAttributeValues);
   let items = store.scan(b.TableName);
   const scannedCount = items.length;
   if (b.FilterExpression) {
@@ -153,6 +208,7 @@ function handleScan(store: ItemStore, body: Record<string, unknown>): object {
 }
 
 function handleDescribeTable(store: ItemStore, body: Record<string, unknown>): object {
+  validateTableName((body as any).TableName);
   const schema = store.describeTable((body as any).TableName);
   return { Table: { TableName: schema.tableName, TableStatus: 'ACTIVE', KeySchema: buildKeySchema(schema), GlobalSecondaryIndexes: schema.gsis?.map(g => ({ IndexName: g.indexName, KeySchema: buildGSIKeySchema(g), Projection: g.projection, IndexStatus: 'ACTIVE' })) ?? [] } };
 }
@@ -175,9 +231,19 @@ function handleListTables(store: ItemStore, _body: Record<string, unknown>): obj
 
 function handleBatchGetItem(store: ItemStore, body: Record<string, unknown>): object {
   const b = body as any;
+  if (b.RequestItems === undefined || b.RequestItems === null || typeof b.RequestItems !== 'object' || Array.isArray(b.RequestItems)) {
+    throw new ValidationException('RequestItems must be a non-empty object');
+  }
   const requestItems: Record<string, any> = {};
-  for (const [tableName, spec] of Object.entries(b.RequestItems ?? {})) {
+  for (const [tableName, spec] of Object.entries(b.RequestItems)) {
+    validateTableName(tableName);
     const s = spec as any;
+    if (s?.Keys !== undefined) {
+      if (!Array.isArray(s.Keys)) throw new ValidationException(`RequestItems["${tableName}"].Keys must be an array`);
+      s.Keys.forEach((k: unknown) => validateItemShape(k, 'Key'));
+    }
+    validateExpressionLength(s?.ProjectionExpression, 'ProjectionExpression');
+    validateExpressionAttributeNames(s?.ExpressionAttributeNames);
     requestItems[tableName] = {
       keys: s.Keys ?? [],
       projectionExpression: s.ProjectionExpression,
@@ -196,12 +262,23 @@ function handleBatchGetItem(store: ItemStore, body: Record<string, unknown>): ob
 
 function handleBatchWriteItem(store: ItemStore, body: Record<string, unknown>): object {
   const b = body as any;
+  if (b.RequestItems === undefined || b.RequestItems === null || typeof b.RequestItems !== 'object' || Array.isArray(b.RequestItems)) {
+    throw new ValidationException('RequestItems must be a non-empty object');
+  }
   const requestItems: Record<string, any[]> = {};
-  for (const [tableName, reqs] of Object.entries(b.RequestItems ?? {})) {
+  for (const [tableName, reqs] of Object.entries(b.RequestItems)) {
+    validateTableName(tableName);
+    if (!Array.isArray(reqs)) throw new ValidationException(`RequestItems["${tableName}"] must be an array of WriteRequests`);
     requestItems[tableName] = (reqs as any[]).map(r => {
-      if (r.PutRequest) return { PutRequest: { item: r.PutRequest.Item } };
-      if (r.DeleteRequest) return { DeleteRequest: { key: r.DeleteRequest.Key } };
-      throw new ValidationException('Invalid WriteRequest');
+      if (r?.PutRequest) {
+        validateItemShape(r.PutRequest.Item, 'Item');
+        return { PutRequest: { item: r.PutRequest.Item } };
+      }
+      if (r?.DeleteRequest) {
+        validateItemShape(r.DeleteRequest.Key, 'Key');
+        return { DeleteRequest: { key: r.DeleteRequest.Key } };
+      }
+      throw new ValidationException('Invalid WriteRequest: must contain PutRequest or DeleteRequest');
     });
   }
   const out = batchWriteItem(store, { requestItems });
@@ -215,8 +292,16 @@ function handleBatchWriteItem(store: ItemStore, body: Record<string, unknown>): 
 
 function handleTransactWriteItems(store: ItemStore, body: Record<string, unknown>): object {
   const b = body as any;
+  if (b.TransactItems !== undefined && !Array.isArray(b.TransactItems)) {
+    throw new ValidationException('TransactItems must be an array');
+  }
   const transactItems = (b.TransactItems ?? []).map((t: any) => {
     if (t.ConditionCheck) {
+      validateTableName(t.ConditionCheck.TableName);
+      validateItemShape(t.ConditionCheck.Key, 'Key');
+      validateExpressionLength(t.ConditionCheck.ConditionExpression, 'ConditionExpression');
+      validateExpressionAttributeNames(t.ConditionCheck.ExpressionAttributeNames);
+      validateExpressionAttributeValues(t.ConditionCheck.ExpressionAttributeValues);
       return {
         ConditionCheck: {
           tableName: t.ConditionCheck.TableName,
@@ -228,6 +313,11 @@ function handleTransactWriteItems(store: ItemStore, body: Record<string, unknown
       };
     }
     if (t.Put) {
+      validateTableName(t.Put.TableName);
+      validateItemShape(t.Put.Item, 'Item');
+      validateExpressionLength(t.Put.ConditionExpression, 'ConditionExpression');
+      validateExpressionAttributeNames(t.Put.ExpressionAttributeNames);
+      validateExpressionAttributeValues(t.Put.ExpressionAttributeValues);
       return {
         Put: {
           tableName: t.Put.TableName,
@@ -239,6 +329,12 @@ function handleTransactWriteItems(store: ItemStore, body: Record<string, unknown
       };
     }
     if (t.Update) {
+      validateTableName(t.Update.TableName);
+      validateItemShape(t.Update.Key, 'Key');
+      validateExpressionLength(t.Update.UpdateExpression, 'UpdateExpression');
+      validateExpressionLength(t.Update.ConditionExpression, 'ConditionExpression');
+      validateExpressionAttributeNames(t.Update.ExpressionAttributeNames);
+      validateExpressionAttributeValues(t.Update.ExpressionAttributeValues);
       return {
         Update: {
           tableName: t.Update.TableName,
@@ -251,6 +347,11 @@ function handleTransactWriteItems(store: ItemStore, body: Record<string, unknown
       };
     }
     if (t.Delete) {
+      validateTableName(t.Delete.TableName);
+      validateItemShape(t.Delete.Key, 'Key');
+      validateExpressionLength(t.Delete.ConditionExpression, 'ConditionExpression');
+      validateExpressionAttributeNames(t.Delete.ExpressionAttributeNames);
+      validateExpressionAttributeValues(t.Delete.ExpressionAttributeValues);
       return {
         Delete: {
           tableName: t.Delete.TableName,
@@ -269,18 +370,29 @@ function handleTransactWriteItems(store: ItemStore, body: Record<string, unknown
 
 function handleTransactGetItems(store: ItemStore, body: Record<string, unknown>): object {
   const b = body as any;
-  const transactItems = (b.TransactItems ?? []).map((t: any) => ({
-    tableName: t.Get.TableName,
-    key: t.Get.Key,
-    projectionExpression: t.Get.ProjectionExpression,
-    expressionAttributeNames: t.Get.ExpressionAttributeNames,
-  }));
+  if (b.TransactItems !== undefined && !Array.isArray(b.TransactItems)) {
+    throw new ValidationException('TransactItems must be an array');
+  }
+  const transactItems = (b.TransactItems ?? []).map((t: any) => {
+    if (!t?.Get) throw new ValidationException('TransactGetItem entry must contain a Get block');
+    validateTableName(t.Get.TableName);
+    validateItemShape(t.Get.Key, 'Key');
+    validateExpressionLength(t.Get.ProjectionExpression, 'ProjectionExpression');
+    validateExpressionAttributeNames(t.Get.ExpressionAttributeNames);
+    return {
+      tableName: t.Get.TableName,
+      key: t.Get.Key,
+      projectionExpression: t.Get.ProjectionExpression,
+      expressionAttributeNames: t.Get.ExpressionAttributeNames,
+    };
+  });
   const out = transactGetItems(store, { transactItems });
   return { Responses: out.responses.map(r => (r.item ? { Item: r.item } : {})) };
 }
 
 function handleDeleteTable(store: ItemStore, body: Record<string, unknown>): object {
   const { TableName } = body as { TableName: string };
+  validateTableName(TableName);
   const schema = store.describeTable(TableName);
   const out = deleteTable(store, { tableName: TableName });
   return {
@@ -300,6 +412,13 @@ function handleDeleteTable(store: ItemStore, body: Record<string, unknown>): obj
 
 function handleUpdateTable(store: ItemStore, body: Record<string, unknown>): object {
   const b = body as any;
+  validateTableName(b.TableName);
+  if (b.GlobalSecondaryIndexUpdates !== undefined && !Array.isArray(b.GlobalSecondaryIndexUpdates)) {
+    throw new ValidationException('GlobalSecondaryIndexUpdates must be an array');
+  }
+  for (const u of b.GlobalSecondaryIndexUpdates ?? []) {
+    if (u?.Create) validateKeySchema(u.Create.KeySchema, `GlobalSecondaryIndexUpdates.Create["${u.Create.IndexName}"].KeySchema`);
+  }
   const TableName: string = b.TableName;
   const attrDefs: Array<{ AttributeName: string; AttributeType: string }> = b.AttributeDefinitions ?? [];
   const attrType = (name: string) => attrDefs.find(a => a.AttributeName === name)?.AttributeType ?? 'S';
@@ -346,6 +465,7 @@ function handleUpdateTable(store: ItemStore, body: Record<string, unknown>): obj
 
 function handleDescribeTimeToLive(store: ItemStore, body: Record<string, unknown>): object {
   const { TableName } = body as { TableName: string };
+  validateTableName(TableName);
   const attr = store.getTtlAttribute(TableName);
   return {
     TimeToLiveDescription: attr
@@ -355,6 +475,7 @@ function handleDescribeTimeToLive(store: ItemStore, body: Record<string, unknown
 }
 
 function handleUpdateTimeToLive(store: ItemStore, body: Record<string, unknown>): object {
+  validateTableName((body as any).TableName);
   return updateTimeToLive(store, body);
 }
 
@@ -371,6 +492,8 @@ function handleGetShardIterator(store: ItemStore, body: Record<string, unknown>)
 }
 
 function handleGetRecords(store: ItemStore, body: Record<string, unknown>): object {
+  // DDB Streams documents `Limit` as 1..1000 inclusive.
+  validateLimit((body as any).Limit, 1000);
   return getRecords(store, body);
 }
 
