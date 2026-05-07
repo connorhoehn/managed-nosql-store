@@ -1229,6 +1229,88 @@ async function handleDescribeLimits(_store: ItemStore, _body: Record<string, unk
   };
 }
 
+async function handleDescribeContributorInsights(_store: ItemStore, body: Record<string, unknown>): Promise<object> {
+  const tableName = (body.TableName as string) || '';
+  return {
+    ContributorInsightsRuleList: [],
+    ContributorInsightsStatus: 'DISABLED',
+    TableName: tableName,
+  };
+}
+
+async function handleUpdateContributorInsights(_store: ItemStore, body: Record<string, unknown>): Promise<object> {
+  const tableName = (body.TableName as string) || '';
+  const action = (body.ContributorInsightsAction as string) || 'DISABLE';
+  return {
+    TableName: tableName,
+    ContributorInsightsStatus: action === 'ENABLE' ? 'ENABLING' : 'DISABLING',
+  };
+}
+
+async function handleListContributorInsights(_store: ItemStore, _body: Record<string, unknown>): Promise<object> {
+  return {
+    ContributorInsightsSummaries: [],
+  };
+}
+
+async function handleDescribeKinesisStreamingDestination(_store: ItemStore, body: Record<string, unknown>): Promise<object> {
+  const tableName = (body.TableName as string) || '';
+  return {
+    TableName: tableName,
+    KinesisDataStreamDestinations: [],
+  };
+}
+
+async function handleEnableKinesisStreamingDestination(_store: ItemStore, body: Record<string, unknown>): Promise<object> {
+  const tableName = (body.TableName as string) || '';
+  const streamArn = (body.StreamArn as string) || '';
+  return {
+    TableName: tableName,
+    StreamArn: streamArn,
+    DestinationStatus: 'ENABLING',
+  };
+}
+
+async function handleDisableKinesisStreamingDestination(_store: ItemStore, body: Record<string, unknown>): Promise<object> {
+  const tableName = (body.TableName as string) || '';
+  const streamArn = (body.StreamArn as string) || '';
+  return {
+    TableName: tableName,
+    StreamArn: streamArn,
+    DestinationStatus: 'DISABLING',
+  };
+}
+
+async function handleDescribeExport(_store: ItemStore, _body: Record<string, unknown>): Promise<object> {
+  return {
+    ExportDescription: {
+      ExportStatus: 'FAILED',
+      FailureMessage: 'Export not supported',
+    },
+  };
+}
+
+async function handleListExports(_store: ItemStore, _body: Record<string, unknown>): Promise<object> {
+  return {
+    ExportSummaries: [],
+  };
+}
+
+async function handleListImports(_store: ItemStore, _body: Record<string, unknown>): Promise<object> {
+  return {
+    ImportSummaryList: [],
+  };
+}
+
+async function handleDescribeImport(_store: ItemStore, _body: Record<string, unknown>): Promise<object> {
+  return {
+    ImportTableDescription: {
+      ImportStatus: 'FAILED',
+      FailureMessage: 'Import not supported',
+    },
+  };
+}
+
 const HANDLERS: Record<string, Handler> = {
   CreateTable: handleCreateTable,
   PutItem: handlePutItem,
@@ -1271,6 +1353,16 @@ const HANDLERS: Record<string, Handler> = {
   UpdateContinuousBackups: handleUpdateContinuousBackups,
   DescribeEndpoints: handleDescribeEndpoints,
   DescribeLimits: handleDescribeLimits,
+  DescribeContributorInsights: handleDescribeContributorInsights,
+  UpdateContributorInsights: handleUpdateContributorInsights,
+  ListContributorInsights: handleListContributorInsights,
+  DescribeKinesisStreamingDestination: handleDescribeKinesisStreamingDestination,
+  EnableKinesisStreamingDestination: handleEnableKinesisStreamingDestination,
+  DisableKinesisStreamingDestination: handleDisableKinesisStreamingDestination,
+  DescribeExport: handleDescribeExport,
+  ListExports: handleListExports,
+  ListImports: handleListImports,
+  DescribeImport: handleDescribeImport,
 };
 
 export async function dispatch(store: ItemStore, target: string, body: Record<string, unknown>, capacityManagerOrCtx?: CapacityManager | DispatchContext): Promise<{ status: number; body: object }> {
