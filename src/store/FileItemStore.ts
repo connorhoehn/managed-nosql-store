@@ -2,9 +2,8 @@
  * File-backed disk store for cold-tier items.
  *
  * Each table gets a directory, and items are stored as individual JSON files
- * keyed by a filesystem-safe encoding of the item key. This is intentionally
- * simple and works without RocksDB — when RocksDB becomes available (Stream B),
- * the disk tier can be swapped to use it via the same interface.
+ * keyed by a filesystem-safe encoding of the item key. For high-throughput
+ * workloads, use DiskKVStore (LSM tree backed by distributed-core) instead.
  *
  * Design choices:
  * - Individual files per item for simplicity and crash safety (atomic rename)
