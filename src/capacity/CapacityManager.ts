@@ -24,6 +24,10 @@ export interface ProvisionedThroughput {
 export interface TableCapacityConfig {
   billingMode: BillingMode;
   provisionedThroughput?: ProvisionedThroughput;
+  /** On-demand read capacity budget (used by OnDemandScaler). */
+  onDemandReadCapacity?: number;
+  /** On-demand write capacity budget (used by OnDemandScaler). */
+  onDemandWriteCapacity?: number;
 }
 
 export interface ConsumedCapacityResult {
@@ -258,9 +262,24 @@ export class CapacityManager {
   updateTableConfig(tableName: string, config: TableCapacityConfig): void {
     const state = this.tables.get(tableName);
     if (state) {
+      const wasOnDemand = state.config.billingMode === 'PAY_PER_REQUEST';
+      const isOnDemand = config.billingMode === 'PAY_PER_REQUEST';
+
       state.config = config;
-      // Reset partition buckets to reflect new provisioning
-      state.partitions.clear();
+
+      if (wasOnDemand && isOnDemand && config.onDemandReadCapacity != null) {
+        // For on-demand capacity budget changes, update existing partition rates
+        // without clearing state (preserves consumption tracking)
+        for (const partition of state.partitions.values()) {
+          partition.effectiveReadRate = config.onDemandReadCapacity!;
+          partition.effectiveWriteRate = config.onDemandWriteCapacity ?? partition.effectiveWriteRate;
+          partition.readBucket.setRefillRate(partition.effectiveReadRate);
+          partition.writeBucket.setRefillRate(partition.effectiveWriteRate);
+        }
+      } else {
+        // Reset partition buckets to reflect new provisioning
+        state.partitions.clear();
+      }
     }
   }
 
@@ -494,9 +513,9 @@ export class CapacityManager {
         readRate = throughput.ReadCapacityUnits / partitionCount;
         writeRate = throughput.WriteCapacityUnits / partitionCount;
       } else {
-        // ON_DEMAND: effectively unlimited (40,000 RCU/WCU per partition like DDB)
-        readRate = 40000;
-        writeRate = 40000;
+        // ON_DEMAND: use configured budget or default to 40,000
+        readRate = state.config.onDemandReadCapacity ?? 40000;
+        writeRate = state.config.onDemandWriteCapacity ?? 40000;
       }
 
       const now = this.nowFn();

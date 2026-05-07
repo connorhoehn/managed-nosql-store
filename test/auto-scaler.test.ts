@@ -1,5 +1,13 @@
 import { describe, it, expect, beforeEach } from 'vitest';
-import { CapacityManager, AutoScaler, AutoScalerConfig } from '../src/capacity';
+import {
+  CapacityManager,
+  AutoScaler,
+  AutoScalerConfig,
+  OnDemandScaler,
+  OnDemandScalerConfig,
+  ON_DEMAND_INITIAL_WCU,
+  ON_DEMAND_INITIAL_RCU,
+} from '../src/capacity';
 
 describe('AutoScaler', () => {
   let clock: number;
@@ -593,6 +601,224 @@ describe('AutoScaler', () => {
 
       const events = scaler.getScalingEvents();
       expect(events.length).toBe(0);
+    });
+  });
+});
+
+describe('OnDemandScaler', () => {
+  let clock: number;
+  let manager: CapacityManager;
+
+  beforeEach(() => {
+    clock = 0;
+    manager = new CapacityManager({ nowFn: () => clock });
+  });
+
+  function createScaler(config?: OnDemandScalerConfig) {
+    return new OnDemandScaler(manager, config, { nowFn: () => clock });
+  }
+
+  function simulateWrites(table: string, count: number) {
+    for (let i = 0; i < count; i++) {
+      manager.consumeWrite(table, 'pk1', 1024);
+    }
+  }
+
+  function simulateReads(table: string, count: number) {
+    for (let i = 0; i < count; i++) {
+      manager.consumeRead(table, 'pk1', 4096, true);
+    }
+  }
+
+  describe('initial capacity budget', () => {
+    it('starts with 4K WCU / 12K RCU for on-demand tables', () => {
+      manager.registerTable('t', { billingMode: 'PAY_PER_REQUEST' });
+      const scaler = createScaler();
+      scaler.registerTable('t');
+      const cap = scaler.getCapacity('t');
+      expect(cap!.write).toBe(ON_DEMAND_INITIAL_WCU);
+      expect(cap!.read).toBe(ON_DEMAND_INITIAL_RCU);
+    });
+
+    it('sets budget on CapacityManager config', () => {
+      manager.registerTable('t', { billingMode: 'PAY_PER_REQUEST' });
+      const scaler = createScaler();
+      scaler.registerTable('t');
+      const config = manager.getTableConfig('t');
+      expect(config?.onDemandReadCapacity).toBe(ON_DEMAND_INITIAL_RCU);
+      expect(config?.onDemandWriteCapacity).toBe(ON_DEMAND_INITIAL_WCU);
+    });
+  });
+
+  describe('capacity doubling under sustained load', () => {
+    it('doubles write capacity when load approaches budget', () => {
+      manager.registerTable('t', { billingMode: 'PAY_PER_REQUEST' });
+      const scaler = createScaler({
+        initialWriteCapacity: 100,
+        initialReadCapacity: 100,
+        checkIntervalMs: 1000,
+        scaleUpIntervalMs: 0,
+        scaleUpThreshold: 0.75,
+      });
+      scaler.registerTable('t');
+
+      clock += 1000;
+      simulateWrites('t', 80); // 80/sec => 80% of 100
+      scaler.check();
+
+      expect(scaler.getCapacity('t')!.write).toBe(200);
+      const events = scaler.getScalingEvents();
+      expect(events[0].direction).toBe('up');
+      expect(events[0].previousValue).toBe(100);
+      expect(events[0].newValue).toBe(200);
+    });
+
+    it('doubles read capacity when load approaches budget', () => {
+      manager.registerTable('t', { billingMode: 'PAY_PER_REQUEST' });
+      const scaler = createScaler({
+        initialWriteCapacity: 100,
+        initialReadCapacity: 100,
+        checkIntervalMs: 1000,
+        scaleUpIntervalMs: 0,
+        scaleUpThreshold: 0.75,
+      });
+      scaler.registerTable('t');
+
+      clock += 1000;
+      simulateReads('t', 80);
+      scaler.check();
+
+      expect(scaler.getCapacity('t')!.read).toBe(200);
+    });
+
+    it('caps at 40K max capacity', () => {
+      manager.registerTable('t', { billingMode: 'PAY_PER_REQUEST' });
+      const scaler = createScaler({
+        initialWriteCapacity: 20_000,
+        initialReadCapacity: 100,
+        checkIntervalMs: 1000,
+        scaleUpIntervalMs: 0,
+        scaleUpThreshold: 0.75,
+      });
+      scaler.registerTable('t');
+
+      // 80% of 20K = 16K writes in 1 sec
+      clock += 1000;
+      simulateWrites('t', 16_000);
+      scaler.check();
+      expect(scaler.getCapacity('t')!.write).toBe(40_000);
+
+      // Another burst — should stay at 40K
+      clock += 1000;
+      simulateWrites('t', 35_000);
+      scaler.check();
+      expect(scaler.getCapacity('t')!.write).toBe(40_000);
+    });
+  });
+
+  describe('capacity retention for fast re-scaling', () => {
+    it('retains historical peak and jumps to it on re-scale', () => {
+      manager.registerTable('t', { billingMode: 'PAY_PER_REQUEST' });
+      const scaler = createScaler({
+        initialWriteCapacity: 100,
+        initialReadCapacity: 100,
+        checkIntervalMs: 1000,
+        scaleUpIntervalMs: 0,
+        scaleUpThreshold: 0.75,
+        scaleDownThreshold: 0.20,
+        scaleDownIntervalMs: 0,
+        scaleDownChecks: 2,
+      });
+      scaler.registerTable('t');
+
+      // Scale up to 200
+      clock += 1000;
+      simulateWrites('t', 80);
+      scaler.check();
+      expect(scaler.getCapacity('t')!.write).toBe(200);
+
+      // Scale up to 400
+      clock += 1000;
+      simulateWrites('t', 160);
+      scaler.check();
+      expect(scaler.getCapacity('t')!.write).toBe(400);
+
+      // Scale down: 2 low-traffic checks
+      clock += 1000;
+      simulateWrites('t', 5);
+      scaler.check();
+      clock += 1000;
+      simulateWrites('t', 5);
+      scaler.check();
+      expect(scaler.getCapacity('t')!.write).toBe(200);
+
+      // Scale down again
+      clock += 1000;
+      simulateWrites('t', 5);
+      scaler.check();
+      clock += 1000;
+      simulateWrites('t', 5);
+      scaler.check();
+      expect(scaler.getCapacity('t')!.write).toBe(100);
+
+      // Burst again — should jump to historical peak (400) since that > doubling (200)
+      clock += 1000;
+      simulateWrites('t', 80);
+      scaler.check();
+      expect(scaler.getCapacity('t')!.write).toBe(400);
+    });
+  });
+
+  describe('never rejects on-demand', () => {
+    it('on-demand tables never throw regardless of load', () => {
+      manager.registerTable('t', { billingMode: 'PAY_PER_REQUEST' });
+      const scaler = createScaler({ initialWriteCapacity: 10 });
+      scaler.registerTable('t');
+
+      expect(() => simulateWrites('t', 1000)).not.toThrow();
+    });
+  });
+
+  describe('scale-up cooldown', () => {
+    it('respects scaleUpIntervalMs between doublings', () => {
+      manager.registerTable('t', { billingMode: 'PAY_PER_REQUEST' });
+      const scaler = createScaler({
+        initialWriteCapacity: 100,
+        initialReadCapacity: 100,
+        checkIntervalMs: 1000,
+        scaleUpIntervalMs: 10_000,
+        scaleUpThreshold: 0.75,
+      });
+      scaler.registerTable('t');
+
+      // First scale-up
+      clock += 1000;
+      simulateWrites('t', 80);
+      scaler.check();
+      expect(scaler.getCapacity('t')!.write).toBe(200);
+
+      // 2 seconds later — within cooldown, should NOT scale
+      clock += 2000;
+      simulateWrites('t', 320);
+      scaler.check();
+      expect(scaler.getCapacity('t')!.write).toBe(200);
+
+      // 10 seconds later — cooldown expired, should scale
+      clock += 8000;
+      simulateWrites('t', 1280);
+      scaler.check();
+      expect(scaler.getCapacity('t')!.write).toBe(400);
+    });
+  });
+
+  describe('lifecycle', () => {
+    it('start/stop controls the check loop', () => {
+      const scaler = createScaler();
+      expect(scaler.isRunning()).toBe(false);
+      scaler.start();
+      expect(scaler.isRunning()).toBe(true);
+      scaler.stop();
+      expect(scaler.isRunning()).toBe(false);
     });
   });
 });
