@@ -7,9 +7,9 @@ import { ValidationException } from '../src/errors';
 
 let store: ItemStore;
 
-beforeEach(() => {
+beforeEach(async () => {
   store = new ItemStore();
-  createTable(store, { tableName: 'items', hashKey: { name: 'pk', type: 'S' }, sortKey: { name: 'sk', type: 'S' } });
+  await createTable(store, { tableName: 'items', hashKey: { name: 'pk', type: 'S' }, sortKey: { name: 'sk', type: 'S' } });
   const rows = [
     { pk: { S: 'a' }, sk: { S: '1' }, cat: { S: 'books' }, price: { N: '10' } },
     { pk: { S: 'a' }, sk: { S: '2' }, cat: { S: 'music' }, price: { N: '20' } },
@@ -17,19 +17,19 @@ beforeEach(() => {
     { pk: { S: 'b' }, sk: { S: '2' }, cat: { S: 'games' }, price: { N: '40' } },
     { pk: { S: 'c' }, sk: { S: '1' }, cat: { S: 'books' }, price: { N: '50' } },
   ];
-  for (const item of rows) putItem(store, { tableName: 'items', item });
+  for (const item of rows) await putItem(store, { tableName: 'items', item });
 });
 
 describe('Scan', () => {
-  it('returns all items when no filter', () => {
-    const out = scan(store, { tableName: 'items' });
+  it('returns all items when no filter', async () => {
+    const out = await scan(store, { tableName: 'items' });
     expect(out.items).toHaveLength(5);
     expect(out.count).toBe(5);
     expect(out.scannedCount).toBe(5);
   });
 
-  it('FilterExpression narrows results', () => {
-    const out = scan(store, {
+  it('FilterExpression narrows results', async () => {
+    const out = await scan(store, {
       tableName: 'items',
       filterExpression: 'cat = :c',
       expressionAttributeValues: { ':c': { S: 'books' } },
@@ -38,8 +38,8 @@ describe('Scan', () => {
     expect(out.scannedCount).toBe(5);
   });
 
-  it('FilterExpression with numeric comparison', () => {
-    const out = scan(store, {
+  it('FilterExpression with numeric comparison', async () => {
+    const out = await scan(store, {
       tableName: 'items',
       filterExpression: 'price > :p',
       expressionAttributeValues: { ':p': { N: '25' } },
@@ -47,20 +47,20 @@ describe('Scan', () => {
     expect(out.items).toHaveLength(3);
   });
 
-  it('Limit caps results and returns LastEvaluatedKey', () => {
-    const out = scan(store, { tableName: 'items', limit: 2 });
+  it('Limit caps results and returns LastEvaluatedKey', async () => {
+    const out = await scan(store, { tableName: 'items', limit: 2 });
     expect(out.items).toHaveLength(2);
     expect(out.lastEvaluatedKey).toBeDefined();
   });
 
-  it('Limit larger than total returns all items without LastEvaluatedKey', () => {
-    const out = scan(store, { tableName: 'items', limit: 100 });
+  it('Limit larger than total returns all items without LastEvaluatedKey', async () => {
+    const out = await scan(store, { tableName: 'items', limit: 100 });
     expect(out.items).toHaveLength(5);
     expect(out.lastEvaluatedKey).toBeUndefined();
   });
 
-  it('ProjectionExpression limits returned attributes', () => {
-    const out = scan(store, {
+  it('ProjectionExpression limits returned attributes', async () => {
+    const out = await scan(store, {
       tableName: 'items',
       projectionExpression: 'pk, sk',
     });
@@ -68,8 +68,8 @@ describe('Scan', () => {
     expect(out.items[0]['pk']).toBeDefined();
   });
 
-  it('ExpressionAttributeNames works in filter', () => {
-    const out = scan(store, {
+  it('ExpressionAttributeNames works in filter', async () => {
+    const out = await scan(store, {
       tableName: 'items',
       filterExpression: '#c = :c',
       expressionAttributeNames: { '#c': 'cat' },
@@ -78,9 +78,9 @@ describe('Scan', () => {
     expect(out.items).toHaveLength(1);
   });
 
-  it('parallel scan — two segments cover all items without overlap', () => {
-    const seg0 = scan(store, { tableName: 'items', segment: 0, totalSegments: 2 });
-    const seg1 = scan(store, { tableName: 'items', segment: 1, totalSegments: 2 });
+  it('parallel scan — two segments cover all items without overlap', async () => {
+    const seg0 = await scan(store, { tableName: 'items', segment: 0, totalSegments: 2 });
+    const seg1 = await scan(store, { tableName: 'items', segment: 1, totalSegments: 2 });
     // Use composite key (pk+sk) so items with the same pk are still unique
     const keys0 = seg0.items.map(i => JSON.stringify([i['pk'], i['sk']]));
     const keys1 = seg1.items.map(i => JSON.stringify([i['pk'], i['sk']]));
@@ -89,16 +89,16 @@ describe('Scan', () => {
     expect(seg0.items.length + seg1.items.length).toBe(5); // full coverage
   });
 
-  it('parallel scan — segment only required with totalSegments', () => {
-    expect(() => scan(store, { tableName: 'items', segment: 0 })).toThrow(ValidationException);
+  it('parallel scan — segment only required with totalSegments', async () => {
+    await expect(async () => await scan(store, { tableName: 'items', segment: 0 })).rejects.toThrow(ValidationException);
   });
 
-  it('parallel scan — totalSegments only required with segment', () => {
-    expect(() => scan(store, { tableName: 'items', totalSegments: 2 })).toThrow(ValidationException);
+  it('parallel scan — totalSegments only required with segment', async () => {
+    await expect(async () => await scan(store, { tableName: 'items', totalSegments: 2 })).rejects.toThrow(ValidationException);
   });
 
-  it('parallel scan — single segment returns all items', () => {
-    const out = scan(store, { tableName: 'items', segment: 0, totalSegments: 1 });
+  it('parallel scan — single segment returns all items', async () => {
+    const out = await scan(store, { tableName: 'items', segment: 0, totalSegments: 1 });
     expect(out.items).toHaveLength(5);
   });
 
@@ -107,15 +107,15 @@ describe('Scan', () => {
   // are bounded by Limit. amazon/dynamodb-local caps ScannedCount at Limit.
   // Ref: https://docs.aws.amazon.com/amazondynamodb/latest/APIReference/API_Scan.html
   describe('ScannedCount honors Limit (DDB parity)', () => {
-    it('Limit + no filter: ScannedCount == Count == Limit', () => {
-      const out = scan(store, { tableName: 'items', limit: 2 });
+    it('Limit + no filter: ScannedCount == Count == Limit', async () => {
+      const out = await scan(store, { tableName: 'items', limit: 2 });
       expect(out.scannedCount).toBe(2);
       expect(out.count).toBe(2);
       expect(out.scannedCount).toBeLessThanOrEqual(2);
     });
 
-    it('Limit + filter that drops items: ScannedCount == Limit, Count <= Limit', () => {
-      const out = scan(store, {
+    it('Limit + filter that drops items: ScannedCount == Limit, Count <= Limit', async () => {
+      const out = await scan(store, {
         tableName: 'items',
         limit: 3,
         filterExpression: 'cat = :c',
@@ -126,8 +126,8 @@ describe('Scan', () => {
       expect(out.scannedCount).toBeLessThanOrEqual(3);
     });
 
-    it('Limit + filter that keeps all items: ScannedCount == Count == Limit', () => {
-      const out = scan(store, {
+    it('Limit + filter that keeps all items: ScannedCount == Count == Limit', async () => {
+      const out = await scan(store, {
         tableName: 'items',
         limit: 3,
         filterExpression: 'price >= :p',
@@ -137,8 +137,8 @@ describe('Scan', () => {
       expect(out.count).toBe(3);
     });
 
-    it('No Limit: ScannedCount equals all candidates, Count = post-filter', () => {
-      const out = scan(store, {
+    it('No Limit: ScannedCount equals all candidates, Count = post-filter', async () => {
+      const out = await scan(store, {
         tableName: 'items',
         filterExpression: 'cat = :c',
         expressionAttributeValues: { ':c': { S: 'books' } },
@@ -147,15 +147,15 @@ describe('Scan', () => {
       expect(out.count).toBe(3);
     });
 
-    it('Limit larger than dataset: ScannedCount = dataset size, no LastEvaluatedKey', () => {
-      const out = scan(store, { tableName: 'items', limit: 100 });
+    it('Limit larger than dataset: ScannedCount = dataset size, no LastEvaluatedKey', async () => {
+      const out = await scan(store, { tableName: 'items', limit: 100 });
       expect(out.scannedCount).toBe(5);
       expect(out.count).toBe(5);
       expect(out.lastEvaluatedKey).toBeUndefined();
     });
 
-    it('Limit + filter that drops everything: ScannedCount == Limit, Count == 0', () => {
-      const out = scan(store, {
+    it('Limit + filter that drops everything: ScannedCount == Limit, Count == 0', async () => {
+      const out = await scan(store, {
         tableName: 'items',
         limit: 2,
         filterExpression: 'cat = :c',

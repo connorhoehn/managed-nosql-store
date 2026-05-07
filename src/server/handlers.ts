@@ -56,9 +56,9 @@ function mapError(err: unknown): { status: number; body: object } {
   return { status: 500, body: { __type: 'InternalServerError', message: String(err) } };
 }
 
-type Handler = (store: ItemStore, body: Record<string, unknown>) => object;
+type Handler = (store: ItemStore, body: Record<string, unknown>) => Promise<object>;
 
-function handleCreateTable(store: ItemStore, body: Record<string, unknown>): object {
+async function handleCreateTable(store: ItemStore, body: Record<string, unknown>): Promise<object> {
   const { TableName, KeySchema, GlobalSecondaryIndexes } = body as any;
   validateTableName(TableName);
   validateKeySchema(KeySchema, 'KeySchema');
@@ -79,7 +79,7 @@ function handleCreateTable(store: ItemStore, body: Record<string, unknown>): obj
   const attrDefs: Array<{ AttributeName: string; AttributeType: string }> = (body as any).AttributeDefinitions ?? [];
   const attrType = (name: string) => attrDefs.find(a => a.AttributeName === name)?.AttributeType ?? 'S';
 
-  createTable(store, {
+  await createTable(store, {
     tableName: TableName,
     hashKey: { name: hashKey.AttributeName, type: attrType(hashKey.AttributeName) as any },
     sortKey: rangeKey ? { name: rangeKey.AttributeName, type: attrType(rangeKey.AttributeName) as any } : undefined,
@@ -98,14 +98,14 @@ function handleCreateTable(store: ItemStore, body: Record<string, unknown>): obj
   return { TableDescription: { TableName, TableStatus: 'ACTIVE' } };
 }
 
-function handlePutItem(store: ItemStore, body: Record<string, unknown>): object {
+async function handlePutItem(store: ItemStore, body: Record<string, unknown>): Promise<object> {
   const b = body as any;
   validateTableName(b.TableName);
   validateItemShape(b.Item, 'Item');
   validateExpressionLength(b.ConditionExpression, 'ConditionExpression');
   validateExpressionAttributeNames(b.ExpressionAttributeNames);
   validateExpressionAttributeValues(b.ExpressionAttributeValues);
-  const out = putItem(store, {
+  const out = await putItem(store, {
     tableName: b.TableName,
     item: b.Item as Item,
     conditionExpression: b.ConditionExpression,
@@ -116,13 +116,13 @@ function handlePutItem(store: ItemStore, body: Record<string, unknown>): object 
   return out.attributes ? { Attributes: out.attributes } : {};
 }
 
-function handleGetItem(store: ItemStore, body: Record<string, unknown>): object {
+async function handleGetItem(store: ItemStore, body: Record<string, unknown>): Promise<object> {
   const b = body as any;
   validateTableName(b.TableName);
   validateItemShape(b.Key, 'Key');
   validateExpressionLength(b.ProjectionExpression, 'ProjectionExpression');
   validateExpressionAttributeNames(b.ExpressionAttributeNames);
-  const out = getItem(store, {
+  const out = await getItem(store, {
     tableName: b.TableName,
     key: b.Key as Key,
     consistentRead: b.ConsistentRead,
@@ -132,7 +132,7 @@ function handleGetItem(store: ItemStore, body: Record<string, unknown>): object 
   return out.item ? { Item: out.item } : {};
 }
 
-function handleUpdateItem(store: ItemStore, body: Record<string, unknown>): object {
+async function handleUpdateItem(store: ItemStore, body: Record<string, unknown>): Promise<object> {
   const b = body as any;
   validateTableName(b.TableName);
   validateItemShape(b.Key, 'Key');
@@ -140,7 +140,7 @@ function handleUpdateItem(store: ItemStore, body: Record<string, unknown>): obje
   validateExpressionLength(b.ConditionExpression, 'ConditionExpression');
   validateExpressionAttributeNames(b.ExpressionAttributeNames);
   validateExpressionAttributeValues(b.ExpressionAttributeValues);
-  const out = updateItem(store, {
+  const out = await updateItem(store, {
     tableName: b.TableName,
     key: b.Key as Key,
     updateExpression: b.UpdateExpression,
@@ -152,14 +152,14 @@ function handleUpdateItem(store: ItemStore, body: Record<string, unknown>): obje
   return out.attributes ? { Attributes: out.attributes } : {};
 }
 
-function handleDeleteItem(store: ItemStore, body: Record<string, unknown>): object {
+async function handleDeleteItem(store: ItemStore, body: Record<string, unknown>): Promise<object> {
   const b = body as any;
   validateTableName(b.TableName);
   validateItemShape(b.Key, 'Key');
   validateExpressionLength(b.ConditionExpression, 'ConditionExpression');
   validateExpressionAttributeNames(b.ExpressionAttributeNames);
   validateExpressionAttributeValues(b.ExpressionAttributeValues);
-  const out = deleteItem(store, {
+  const out = await deleteItem(store, {
     tableName: b.TableName,
     key: b.Key as Key,
     conditionExpression: b.ConditionExpression,
@@ -170,7 +170,7 @@ function handleDeleteItem(store: ItemStore, body: Record<string, unknown>): obje
   return out.attributes ? { Attributes: out.attributes } : {};
 }
 
-function handleQuery(store: ItemStore, body: Record<string, unknown>): object {
+async function handleQuery(store: ItemStore, body: Record<string, unknown>): Promise<object> {
   const b = body as any;
   validateTableName(b.TableName);
   validateLimit(b.Limit);
@@ -179,7 +179,7 @@ function handleQuery(store: ItemStore, body: Record<string, unknown>): object {
   validateExpressionLength(b.ProjectionExpression, 'ProjectionExpression');
   validateExpressionAttributeNames(b.ExpressionAttributeNames);
   validateExpressionAttributeValues(b.ExpressionAttributeValues);
-  const out = query(store, {
+  const out = await query(store, {
     tableName: b.TableName,
     keyConditionExpression: b.KeyConditionExpression,
     filterExpression: b.FilterExpression,
@@ -200,7 +200,7 @@ function handleQuery(store: ItemStore, body: Record<string, unknown>): object {
   return resp;
 }
 
-function handleScan(store: ItemStore, body: Record<string, unknown>): object {
+async function handleScan(store: ItemStore, body: Record<string, unknown>): Promise<object> {
   const b = body as any;
   validateTableName(b.TableName);
   validateLimit(b.Limit);
@@ -208,7 +208,7 @@ function handleScan(store: ItemStore, body: Record<string, unknown>): object {
   validateExpressionLength(b.ProjectionExpression, 'ProjectionExpression');
   validateExpressionAttributeNames(b.ExpressionAttributeNames);
   validateExpressionAttributeValues(b.ExpressionAttributeValues);
-  const out = scan(store, {
+  const out = await scan(store, {
     tableName: b.TableName,
     filterExpression: b.FilterExpression,
     segment: b.Segment,
@@ -229,29 +229,29 @@ function handleScan(store: ItemStore, body: Record<string, unknown>): object {
   return resp;
 }
 
-function handleDescribeTable(store: ItemStore, body: Record<string, unknown>): object {
+async function handleDescribeTable(store: ItemStore, body: Record<string, unknown>): Promise<object> {
   validateTableName((body as any).TableName);
-  const schema = store.describeTable((body as any).TableName);
+  const schema = await store.describeTable((body as any).TableName);
   return { Table: { TableName: schema.tableName, TableStatus: 'ACTIVE', KeySchema: buildKeySchema(schema), GlobalSecondaryIndexes: schema.gsis?.map(g => ({ IndexName: g.indexName, KeySchema: buildGSIKeySchema(g), Projection: g.projection, IndexStatus: 'ACTIVE' })) ?? [] } };
 }
 
-function buildKeySchema(schema: ReturnType<ItemStore['describeTable']>): object[] {
+function buildKeySchema(schema: { hashKey: { name: string }; sortKey?: { name: string } }): object[] {
   const ks: object[] = [{ AttributeName: schema.hashKey.name, KeyType: 'HASH' }];
   if (schema.sortKey) ks.push({ AttributeName: schema.sortKey.name, KeyType: 'RANGE' });
   return ks;
 }
 
-function buildGSIKeySchema(gsi: NonNullable<ReturnType<ItemStore['describeTable']>['gsis']>[number]): object[] {
+function buildGSIKeySchema(gsi: { hashKey: { name: string }; sortKey?: { name: string } }): object[] {
   const ks: object[] = [{ AttributeName: gsi.hashKey.name, KeyType: 'HASH' }];
   if (gsi.sortKey) ks.push({ AttributeName: gsi.sortKey.name, KeyType: 'RANGE' });
   return ks;
 }
 
-function handleListTables(store: ItemStore, _body: Record<string, unknown>): object {
-  return { TableNames: store.listTables() };
+async function handleListTables(store: ItemStore, _body: Record<string, unknown>): Promise<object> {
+  return { TableNames: await store.listTables() };
 }
 
-function handleBatchGetItem(store: ItemStore, body: Record<string, unknown>): object {
+async function handleBatchGetItem(store: ItemStore, body: Record<string, unknown>): Promise<object> {
   const b = body as any;
   if (b.RequestItems === undefined || b.RequestItems === null || typeof b.RequestItems !== 'object' || Array.isArray(b.RequestItems)) {
     throw new ValidationException('RequestItems must be a non-empty object');
@@ -272,17 +272,11 @@ function handleBatchGetItem(store: ItemStore, body: Record<string, unknown>): ob
       expressionAttributeNames: s.ExpressionAttributeNames,
     };
   }
-  const out = batchGetItem(store, { requestItems });
-  // DDB spec: BatchGetItem response ALWAYS includes Responses and UnprocessedKeys,
-  // even when empty (`{}`). SDK consumers destructure these fields directly.
-  const resp: Record<string, unknown> = {
-    Responses: out.responses,
-    UnprocessedKeys: out.unprocessedKeys,
-  };
-  return resp;
+  const out = await batchGetItem(store, { requestItems });
+  return { Responses: out.responses, UnprocessedKeys: out.unprocessedKeys };
 }
 
-function handleBatchWriteItem(store: ItemStore, body: Record<string, unknown>): object {
+async function handleBatchWriteItem(store: ItemStore, body: Record<string, unknown>): Promise<object> {
   const b = body as any;
   if (b.RequestItems === undefined || b.RequestItems === null || typeof b.RequestItems !== 'object' || Array.isArray(b.RequestItems)) {
     throw new ValidationException('RequestItems must be a non-empty object');
@@ -303,16 +297,11 @@ function handleBatchWriteItem(store: ItemStore, body: Record<string, unknown>): 
       throw new ValidationException('Invalid WriteRequest: must contain PutRequest or DeleteRequest');
     });
   }
-  const out = batchWriteItem(store, { requestItems });
-  // DDB spec: BatchWriteItem response ALWAYS includes UnprocessedItems, even when
-  // empty (`{}`). SDK consumers destructure `{UnprocessedItems}` and break on undefined.
-  const resp: Record<string, unknown> = {
-    UnprocessedItems: out.unprocessedItems,
-  };
-  return resp;
+  const out = await batchWriteItem(store, { requestItems });
+  return { UnprocessedItems: out.unprocessedItems };
 }
 
-function handleTransactWriteItems(store: ItemStore, body: Record<string, unknown>): object {
+async function handleTransactWriteItems(store: ItemStore, body: Record<string, unknown>): Promise<object> {
   const b = body as any;
   if (b.TransactItems !== undefined && !Array.isArray(b.TransactItems)) {
     throw new ValidationException('TransactItems must be an array');
@@ -324,15 +313,7 @@ function handleTransactWriteItems(store: ItemStore, body: Record<string, unknown
       validateExpressionLength(t.ConditionCheck.ConditionExpression, 'ConditionExpression');
       validateExpressionAttributeNames(t.ConditionCheck.ExpressionAttributeNames);
       validateExpressionAttributeValues(t.ConditionCheck.ExpressionAttributeValues);
-      return {
-        ConditionCheck: {
-          tableName: t.ConditionCheck.TableName,
-          key: t.ConditionCheck.Key,
-          conditionExpression: t.ConditionCheck.ConditionExpression,
-          expressionAttributeNames: t.ConditionCheck.ExpressionAttributeNames,
-          expressionAttributeValues: t.ConditionCheck.ExpressionAttributeValues,
-        },
-      };
+      return { ConditionCheck: { tableName: t.ConditionCheck.TableName, key: t.ConditionCheck.Key, conditionExpression: t.ConditionCheck.ConditionExpression, expressionAttributeNames: t.ConditionCheck.ExpressionAttributeNames, expressionAttributeValues: t.ConditionCheck.ExpressionAttributeValues } };
     }
     if (t.Put) {
       validateTableName(t.Put.TableName);
@@ -340,15 +321,7 @@ function handleTransactWriteItems(store: ItemStore, body: Record<string, unknown
       validateExpressionLength(t.Put.ConditionExpression, 'ConditionExpression');
       validateExpressionAttributeNames(t.Put.ExpressionAttributeNames);
       validateExpressionAttributeValues(t.Put.ExpressionAttributeValues);
-      return {
-        Put: {
-          tableName: t.Put.TableName,
-          item: t.Put.Item,
-          conditionExpression: t.Put.ConditionExpression,
-          expressionAttributeNames: t.Put.ExpressionAttributeNames,
-          expressionAttributeValues: t.Put.ExpressionAttributeValues,
-        },
-      };
+      return { Put: { tableName: t.Put.TableName, item: t.Put.Item, conditionExpression: t.Put.ConditionExpression, expressionAttributeNames: t.Put.ExpressionAttributeNames, expressionAttributeValues: t.Put.ExpressionAttributeValues } };
     }
     if (t.Update) {
       validateTableName(t.Update.TableName);
@@ -357,16 +330,7 @@ function handleTransactWriteItems(store: ItemStore, body: Record<string, unknown
       validateExpressionLength(t.Update.ConditionExpression, 'ConditionExpression');
       validateExpressionAttributeNames(t.Update.ExpressionAttributeNames);
       validateExpressionAttributeValues(t.Update.ExpressionAttributeValues);
-      return {
-        Update: {
-          tableName: t.Update.TableName,
-          key: t.Update.Key,
-          updateExpression: t.Update.UpdateExpression,
-          conditionExpression: t.Update.ConditionExpression,
-          expressionAttributeNames: t.Update.ExpressionAttributeNames,
-          expressionAttributeValues: t.Update.ExpressionAttributeValues,
-        },
-      };
+      return { Update: { tableName: t.Update.TableName, key: t.Update.Key, updateExpression: t.Update.UpdateExpression, conditionExpression: t.Update.ConditionExpression, expressionAttributeNames: t.Update.ExpressionAttributeNames, expressionAttributeValues: t.Update.ExpressionAttributeValues } };
     }
     if (t.Delete) {
       validateTableName(t.Delete.TableName);
@@ -374,23 +338,15 @@ function handleTransactWriteItems(store: ItemStore, body: Record<string, unknown
       validateExpressionLength(t.Delete.ConditionExpression, 'ConditionExpression');
       validateExpressionAttributeNames(t.Delete.ExpressionAttributeNames);
       validateExpressionAttributeValues(t.Delete.ExpressionAttributeValues);
-      return {
-        Delete: {
-          tableName: t.Delete.TableName,
-          key: t.Delete.Key,
-          conditionExpression: t.Delete.ConditionExpression,
-          expressionAttributeNames: t.Delete.ExpressionAttributeNames,
-          expressionAttributeValues: t.Delete.ExpressionAttributeValues,
-        },
-      };
+      return { Delete: { tableName: t.Delete.TableName, key: t.Delete.Key, conditionExpression: t.Delete.ConditionExpression, expressionAttributeNames: t.Delete.ExpressionAttributeNames, expressionAttributeValues: t.Delete.ExpressionAttributeValues } };
     }
     throw new ValidationException('Invalid TransactWriteItem');
   });
-  transactWriteItems(store, { transactItems, clientRequestToken: b.ClientRequestToken });
+  await transactWriteItems(store, { transactItems, clientRequestToken: b.ClientRequestToken });
   return {};
 }
 
-function handleTransactGetItems(store: ItemStore, body: Record<string, unknown>): object {
+async function handleTransactGetItems(store: ItemStore, body: Record<string, unknown>): Promise<object> {
   const b = body as any;
   if (b.TransactItems !== undefined && !Array.isArray(b.TransactItems)) {
     throw new ValidationException('TransactItems must be an array');
@@ -401,38 +357,21 @@ function handleTransactGetItems(store: ItemStore, body: Record<string, unknown>)
     validateItemShape(t.Get.Key, 'Key');
     validateExpressionLength(t.Get.ProjectionExpression, 'ProjectionExpression');
     validateExpressionAttributeNames(t.Get.ExpressionAttributeNames);
-    return {
-      tableName: t.Get.TableName,
-      key: t.Get.Key,
-      projectionExpression: t.Get.ProjectionExpression,
-      expressionAttributeNames: t.Get.ExpressionAttributeNames,
-    };
+    return { tableName: t.Get.TableName, key: t.Get.Key, projectionExpression: t.Get.ProjectionExpression, expressionAttributeNames: t.Get.ExpressionAttributeNames };
   });
-  const out = transactGetItems(store, { transactItems });
+  const out = await transactGetItems(store, { transactItems });
   return { Responses: out.responses.map(r => (r.item ? { Item: r.item } : {})) };
 }
 
-function handleDeleteTable(store: ItemStore, body: Record<string, unknown>): object {
+async function handleDeleteTable(store: ItemStore, body: Record<string, unknown>): Promise<object> {
   const { TableName } = body as { TableName: string };
   validateTableName(TableName);
-  const schema = store.describeTable(TableName);
-  const out = deleteTable(store, { tableName: TableName });
-  return {
-    TableDescription: {
-      TableName: schema.tableName,
-      TableStatus: out.tableDescription.tableStatus,
-      KeySchema: buildKeySchema(schema),
-      GlobalSecondaryIndexes: schema.gsis?.map(g => ({
-        IndexName: g.indexName,
-        KeySchema: buildGSIKeySchema(g),
-        Projection: g.projection,
-        IndexStatus: 'DELETING',
-      })) ?? [],
-    },
-  };
+  const schema = await store.describeTable(TableName);
+  const out = await deleteTable(store, { tableName: TableName });
+  return { TableDescription: { TableName: schema.tableName, TableStatus: out.tableDescription.tableStatus, KeySchema: buildKeySchema(schema), GlobalSecondaryIndexes: schema.gsis?.map(g => ({ IndexName: g.indexName, KeySchema: buildGSIKeySchema(g), Projection: g.projection, IndexStatus: 'DELETING' })) ?? [] } };
 }
 
-function handleUpdateTable(store: ItemStore, body: Record<string, unknown>): object {
+async function handleUpdateTable(store: ItemStore, body: Record<string, unknown>): Promise<object> {
   const b = body as any;
   validateTableName(b.TableName);
   if (b.GlobalSecondaryIndexUpdates !== undefined && !Array.isArray(b.GlobalSecondaryIndexUpdates)) {
@@ -450,166 +389,84 @@ function handleUpdateTable(store: ItemStore, body: Record<string, unknown>): obj
       const gsiHash = u.Create.KeySchema.find((k: any) => k.KeyType === 'HASH');
       const gsiRange = u.Create.KeySchema.find((k: any) => k.KeyType === 'RANGE');
       const proj = u.Create.Projection?.ProjectionType ?? 'ALL';
-      return {
-        Create: {
-          indexName: u.Create.IndexName,
-          hashKey: { name: gsiHash.AttributeName, type: attrType(gsiHash.AttributeName) as any },
-          sortKey: gsiRange ? { name: gsiRange.AttributeName, type: attrType(gsiRange.AttributeName) as any } : undefined,
-          projection: proj === 'INCLUDE' ? { INCLUDE: u.Create.Projection?.NonKeyAttributes ?? [] } : proj,
-        },
-      };
+      return { Create: { indexName: u.Create.IndexName, hashKey: { name: gsiHash.AttributeName, type: attrType(gsiHash.AttributeName) as any }, sortKey: gsiRange ? { name: gsiRange.AttributeName, type: attrType(gsiRange.AttributeName) as any } : undefined, projection: proj === 'INCLUDE' ? { INCLUDE: u.Create.Projection?.NonKeyAttributes ?? [] } : proj } };
     }
-    if (u.Delete) {
-      return { Delete: { indexName: u.Delete.IndexName } };
-    }
-    if (u.Update) {
-      return { Update: { indexName: u.Update.IndexName } };
-    }
+    if (u.Delete) return { Delete: { indexName: u.Delete.IndexName } };
+    if (u.Update) return { Update: { indexName: u.Update.IndexName } };
     throw new ValidationException('GlobalSecondaryIndexUpdate must specify Create, Update, or Delete');
   });
 
-  const out = updateTable(store, { tableName: TableName, gsiUpdates });
+  const out = await updateTable(store, { tableName: TableName, gsiUpdates });
   const schema = out.tableDescription;
-  return {
-    TableDescription: {
-      TableName: schema.tableName,
-      TableStatus: schema.tableStatus,
-      KeySchema: buildKeySchema(schema),
-      GlobalSecondaryIndexes: schema.gsis?.map(g => ({
-        IndexName: g.indexName,
-        KeySchema: buildGSIKeySchema(g),
-        Projection: g.projection,
-        IndexStatus: 'ACTIVE',
-      })) ?? [],
-    },
-  };
+  return { TableDescription: { TableName: schema.tableName, TableStatus: schema.tableStatus, KeySchema: buildKeySchema(schema), GlobalSecondaryIndexes: schema.gsis?.map(g => ({ IndexName: g.indexName, KeySchema: buildGSIKeySchema(g), Projection: g.projection, IndexStatus: 'ACTIVE' })) ?? [] } };
 }
 
-function handleDescribeTimeToLive(store: ItemStore, body: Record<string, unknown>): object {
+async function handleDescribeTimeToLive(store: ItemStore, body: Record<string, unknown>): Promise<object> {
   const { TableName } = body as { TableName: string };
   validateTableName(TableName);
-  const attr = store.getTtlAttribute(TableName);
-  return {
-    TimeToLiveDescription: attr
-      ? { TimeToLiveStatus: 'ENABLED', AttributeName: attr }
-      : { TimeToLiveStatus: 'DISABLED' },
-  };
+  const attr = await store.getTtlAttribute(TableName);
+  return { TimeToLiveDescription: attr ? { TimeToLiveStatus: 'ENABLED', AttributeName: attr } : { TimeToLiveStatus: 'DISABLED' } };
 }
 
-function handleUpdateTimeToLive(store: ItemStore, body: Record<string, unknown>): object {
+async function handleUpdateTimeToLive(store: ItemStore, body: Record<string, unknown>): Promise<object> {
   validateTableName((body as any).TableName);
-  return updateTimeToLive(store, body);
+  return await updateTimeToLive(store, body);
 }
 
-function handleListStreams(store: ItemStore, body: Record<string, unknown>): object {
-  return listStreams(store, body);
-}
+async function handleListStreams(store: ItemStore, body: Record<string, unknown>): Promise<object> { return await listStreams(store, body); }
+async function handleDescribeStream(store: ItemStore, body: Record<string, unknown>): Promise<object> { return await describeStream(store, body); }
+async function handleGetShardIterator(store: ItemStore, body: Record<string, unknown>): Promise<object> { return await getShardIterator(store, body); }
+async function handleGetRecords(store: ItemStore, body: Record<string, unknown>): Promise<object> { validateLimit((body as any).Limit, 1000); return await getRecords(store, body); }
+async function handleTagResource(store: ItemStore, body: Record<string, unknown>): Promise<object> { return await tagResource(store, body); }
+async function handleUntagResource(store: ItemStore, body: Record<string, unknown>): Promise<object> { return await untagResource(store, body); }
+async function handleListTagsOfResource(store: ItemStore, body: Record<string, unknown>): Promise<object> { return await listTagsOfResource(store, body); }
 
-function handleDescribeStream(store: ItemStore, body: Record<string, unknown>): object {
-  return describeStream(store, body);
-}
-
-function handleGetShardIterator(store: ItemStore, body: Record<string, unknown>): object {
-  return getShardIterator(store, body);
-}
-
-function handleGetRecords(store: ItemStore, body: Record<string, unknown>): object {
-  // DDB Streams documents `Limit` as 1..1000 inclusive.
-  validateLimit((body as any).Limit, 1000);
-  return getRecords(store, body);
-}
-
-function handleTagResource(store: ItemStore, body: Record<string, unknown>): object {
-  return tagResource(store, body);
-}
-
-function handleUntagResource(store: ItemStore, body: Record<string, unknown>): object {
-  return untagResource(store, body);
-}
-
-function handleListTagsOfResource(store: ItemStore, body: Record<string, unknown>): object {
-  return listTagsOfResource(store, body);
-}
-
-// ─── Backup / Restore handlers ──────────────────────────────────────────────
-// All six operations live in `src/operations/backup.ts` and run synchronously
-// against a per-store BackupRegistry. PITR replay uses
-// `WalManager.restoreToTimeSync` so dispatch stays sync.
-
-function handleCreateBackup(store: ItemStore, body: Record<string, unknown>): object {
+async function handleCreateBackup(store: ItemStore, body: Record<string, unknown>): Promise<object> {
   const b = body as any;
   validateTableName(b.TableName);
-  if (typeof b.BackupName !== 'string' || b.BackupName.length === 0) {
-    throw new ValidationException('BackupName must be a non-empty string');
-  }
-  return createBackup(store, { TableName: b.TableName, BackupName: b.BackupName });
+  if (typeof b.BackupName !== 'string' || b.BackupName.length === 0) throw new ValidationException('BackupName must be a non-empty string');
+  return await createBackup(store, { TableName: b.TableName, BackupName: b.BackupName });
 }
 
-function handleDescribeBackup(store: ItemStore, body: Record<string, unknown>): object {
+async function handleDescribeBackup(store: ItemStore, body: Record<string, unknown>): Promise<object> {
   const b = body as any;
-  if (typeof b.BackupArn !== 'string' || b.BackupArn.length === 0) {
-    throw new ValidationException('BackupArn must be a non-empty string');
-  }
-  return describeBackup(store, { BackupArn: b.BackupArn });
+  if (typeof b.BackupArn !== 'string' || b.BackupArn.length === 0) throw new ValidationException('BackupArn must be a non-empty string');
+  return await describeBackup(store, { BackupArn: b.BackupArn });
 }
 
-function handleDeleteBackup(store: ItemStore, body: Record<string, unknown>): object {
+async function handleDeleteBackup(store: ItemStore, body: Record<string, unknown>): Promise<object> {
   const b = body as any;
-  if (typeof b.BackupArn !== 'string' || b.BackupArn.length === 0) {
-    throw new ValidationException('BackupArn must be a non-empty string');
-  }
-  return deleteBackup(store, { BackupArn: b.BackupArn });
+  if (typeof b.BackupArn !== 'string' || b.BackupArn.length === 0) throw new ValidationException('BackupArn must be a non-empty string');
+  return await deleteBackup(store, { BackupArn: b.BackupArn });
 }
 
-function handleListBackups(store: ItemStore, body: Record<string, unknown>): object {
+async function handleListBackups(store: ItemStore, body: Record<string, unknown>): Promise<object> {
   const b = body as any;
   if (b.TableName !== undefined) validateTableName(b.TableName);
   validateLimit(b.Limit);
   if (b.BackupType !== undefined) {
     const allowed = new Set(['USER', 'SYSTEM', 'AWS_BACKUP', 'ALL']);
-    if (typeof b.BackupType !== 'string' || !allowed.has(b.BackupType)) {
-      throw new ValidationException(`BackupType must be one of USER|SYSTEM|AWS_BACKUP|ALL; got ${b.BackupType}`);
-    }
+    if (typeof b.BackupType !== 'string' || !allowed.has(b.BackupType)) throw new ValidationException(`BackupType must be one of USER|SYSTEM|AWS_BACKUP|ALL; got ${b.BackupType}`);
   }
-  if (b.ExclusiveStartBackupArn !== undefined && typeof b.ExclusiveStartBackupArn !== 'string') {
-    throw new ValidationException('ExclusiveStartBackupArn must be a string');
-  }
-  return listBackups(store, {
-    TableName: b.TableName,
-    BackupType: b.BackupType,
-    Limit: b.Limit,
-    ExclusiveStartBackupArn: b.ExclusiveStartBackupArn,
-  });
+  if (b.ExclusiveStartBackupArn !== undefined && typeof b.ExclusiveStartBackupArn !== 'string') throw new ValidationException('ExclusiveStartBackupArn must be a string');
+  return await listBackups(store, { TableName: b.TableName, BackupType: b.BackupType, Limit: b.Limit, ExclusiveStartBackupArn: b.ExclusiveStartBackupArn });
 }
 
-function handleRestoreTableFromBackup(store: ItemStore, body: Record<string, unknown>): object {
+async function handleRestoreTableFromBackup(store: ItemStore, body: Record<string, unknown>): Promise<object> {
   const b = body as any;
   validateTableName(b.TargetTableName);
-  if (typeof b.BackupArn !== 'string' || b.BackupArn.length === 0) {
-    throw new ValidationException('BackupArn must be a non-empty string');
-  }
-  return restoreTableFromBackup(store, { TargetTableName: b.TargetTableName, BackupArn: b.BackupArn });
+  if (typeof b.BackupArn !== 'string' || b.BackupArn.length === 0) throw new ValidationException('BackupArn must be a non-empty string');
+  return await restoreTableFromBackup(store, { TargetTableName: b.TargetTableName, BackupArn: b.BackupArn });
 }
 
-function handleRestoreTableToPointInTime(store: ItemStore, body: Record<string, unknown>): object {
+async function handleRestoreTableToPointInTime(store: ItemStore, body: Record<string, unknown>): Promise<object> {
   const b = body as any;
   validateTableName(b.TargetTableName);
   validateTableName(b.SourceTableName);
-  if (b.RestoreDateTime !== undefined && typeof b.RestoreDateTime !== 'number') {
-    throw new ValidationException('RestoreDateTime must be a number (epoch seconds)');
-  }
-  if (b.UseLatestRestorableTime !== undefined && typeof b.UseLatestRestorableTime !== 'boolean') {
-    throw new ValidationException('UseLatestRestorableTime must be a boolean');
-  }
-  if (b.RestoreDateTime === undefined && !b.UseLatestRestorableTime) {
-    throw new ValidationException('Either RestoreDateTime or UseLatestRestorableTime must be supplied');
-  }
-  return restoreTableToPointInTime(store, {
-    TargetTableName: b.TargetTableName,
-    SourceTableName: b.SourceTableName,
-    RestoreDateTime: b.RestoreDateTime,
-    UseLatestRestorableTime: b.UseLatestRestorableTime,
-  });
+  if (b.RestoreDateTime !== undefined && typeof b.RestoreDateTime !== 'number') throw new ValidationException('RestoreDateTime must be a number (epoch seconds)');
+  if (b.UseLatestRestorableTime !== undefined && typeof b.UseLatestRestorableTime !== 'boolean') throw new ValidationException('UseLatestRestorableTime must be a boolean');
+  if (b.RestoreDateTime === undefined && !b.UseLatestRestorableTime) throw new ValidationException('Either RestoreDateTime or UseLatestRestorableTime must be supplied');
+  return await restoreTableToPointInTime(store, { TargetTableName: b.TargetTableName, SourceTableName: b.SourceTableName, RestoreDateTime: b.RestoreDateTime, UseLatestRestorableTime: b.UseLatestRestorableTime });
 }
 
 const HANDLERS: Record<string, Handler> = {
@@ -637,7 +494,6 @@ const HANDLERS: Record<string, Handler> = {
   TagResource: handleTagResource,
   UntagResource: handleUntagResource,
   ListTagsOfResource: handleListTagsOfResource,
-  // Backup / restore (DDB Backup family — see src/operations/backup.ts).
   CreateBackup: handleCreateBackup,
   DescribeBackup: handleDescribeBackup,
   DeleteBackup: handleDeleteBackup,
@@ -646,13 +502,12 @@ const HANDLERS: Record<string, Handler> = {
   RestoreTableToPointInTime: handleRestoreTableToPointInTime,
 };
 
-export function dispatch(store: ItemStore, target: string, body: Record<string, unknown>): { status: number; body: object } {
-  // X-Amz-Target: DynamoDB_20120810.PutItem → extract operation name
+export async function dispatch(store: ItemStore, target: string, body: Record<string, unknown>): Promise<{ status: number; body: object }> {
   const opName = target.split('.').pop() ?? '';
   const handler = HANDLERS[opName];
   if (!handler) return { status: 400, body: { __type: 'UnknownOperationException', message: `Unknown operation: ${opName}` } };
   try {
-    return { status: 200, body: handler(store, body) };
+    return { status: 200, body: await handler(store, body) };
   } catch (err) {
     return mapError(err);
   }

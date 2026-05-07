@@ -7,20 +7,20 @@ import { ResourceInUseException, ResourceNotFoundException, ValidationException 
 
 let store: ItemStore;
 
-beforeEach(() => {
+beforeEach(async () => {
   store = new ItemStore();
-  createTable(store, {
+  await createTable(store, {
     tableName: 'foo',
     hashKey: { name: 'id', type: 'S' },
   });
 });
 
 describe('UpdateTable operation', () => {
-  it('adds a GSI and backfills existing items', () => {
-    putItem(store, { tableName: 'foo', item: { id: { S: '1' }, gk: { S: 'a' }, v: { S: 'x' } } });
-    putItem(store, { tableName: 'foo', item: { id: { S: '2' }, gk: { S: 'a' }, v: { S: 'y' } } });
+  it('adds a GSI and backfills existing items', async () => {
+    await putItem(store, { tableName: 'foo', item: { id: { S: '1' }, gk: { S: 'a' }, v: { S: 'x' } } });
+    await putItem(store, { tableName: 'foo', item: { id: { S: '2' }, gk: { S: 'a' }, v: { S: 'y' } } });
 
-    const out = updateTable(store, {
+    const out = await updateTable(store, {
       tableName: 'foo',
       gsiUpdates: [{
         Create: { indexName: 'gsi1', hashKey: { name: 'gk', type: 'S' }, projection: 'ALL' },
@@ -34,12 +34,12 @@ describe('UpdateTable operation', () => {
     expect(items).toHaveLength(2);
   });
 
-  it('removes a GSI', () => {
-    updateTable(store, {
+  it('removes a GSI', async () => {
+    await updateTable(store, {
       tableName: 'foo',
       gsiUpdates: [{ Create: { indexName: 'gsi1', hashKey: { name: 'gk', type: 'S' }, projection: 'ALL' } }],
     });
-    const out = updateTable(store, {
+    const out = await updateTable(store, {
       tableName: 'foo',
       gsiUpdates: [{ Delete: { indexName: 'gsi1' } }],
     });
@@ -47,42 +47,42 @@ describe('UpdateTable operation', () => {
     expect(() => store.queryGSI('foo', 'gsi1', { S: 'a' })).toThrow();
   });
 
-  it('rejects creating a GSI that already exists', () => {
-    updateTable(store, {
+  it('rejects creating a GSI that already exists', async () => {
+    await updateTable(store, {
       tableName: 'foo',
       gsiUpdates: [{ Create: { indexName: 'gsi1', hashKey: { name: 'gk', type: 'S' }, projection: 'ALL' } }],
     });
-    expect(() => updateTable(store, {
+    await expect(async () => await updateTable(store, {
       tableName: 'foo',
       gsiUpdates: [{ Create: { indexName: 'gsi1', hashKey: { name: 'gk', type: 'S' }, projection: 'ALL' } }],
-    })).toThrow(ResourceInUseException);
+    })).rejects.toThrow(ResourceInUseException);
   });
 
-  it('rejects deleting a GSI that does not exist', () => {
-    expect(() => updateTable(store, {
+  it('rejects deleting a GSI that does not exist', async () => {
+    await expect(async () => await updateTable(store, {
       tableName: 'foo',
       gsiUpdates: [{ Delete: { indexName: 'gsi-nope' } }],
-    })).toThrow(ResourceNotFoundException);
+    })).rejects.toThrow(ResourceNotFoundException);
   });
 
-  it('rejects an update with both Create and Delete', () => {
-    expect(() => updateTable(store, {
+  it('rejects an update with both Create and Delete', async () => {
+    await expect(async () => await updateTable(store, {
       tableName: 'foo',
       gsiUpdates: [{
         Create: { indexName: 'gsi1', hashKey: { name: 'gk', type: 'S' } },
         Delete: { indexName: 'gsi2' },
       }],
-    })).toThrow(ValidationException);
+    })).rejects.toThrow(ValidationException);
   });
 
-  it('rejects an empty update entry', () => {
-    expect(() => updateTable(store, {
+  it('rejects an empty update entry', async () => {
+    await expect(async () => await updateTable(store, {
       tableName: 'foo',
       gsiUpdates: [{}],
-    })).toThrow(ValidationException);
+    })).rejects.toThrow(ValidationException);
   });
 
-  it('rejects exceeding the 20-GSI limit', () => {
+  it('rejects exceeding the 20-GSI limit', async () => {
     const updates = Array.from({ length: 21 }, (_, i) => ({
       Create: {
         indexName: `gsi-${i}`,
@@ -90,16 +90,16 @@ describe('UpdateTable operation', () => {
         projection: 'ALL' as const,
       },
     }));
-    expect(() => updateTable(store, { tableName: 'foo', gsiUpdates: updates })).toThrow(ValidationException);
+    await expect(async () => await updateTable(store, { tableName: 'foo', gsiUpdates: updates })).rejects.toThrow(ValidationException);
   });
 
-  it('throws ResourceNotFoundException for missing table', () => {
-    expect(() => updateTable(store, { tableName: 'nope', gsiUpdates: [] })).toThrow(ResourceNotFoundException);
+  it('throws ResourceNotFoundException for missing table', async () => {
+    await expect(async () => await updateTable(store, { tableName: 'nope', gsiUpdates: [] })).rejects.toThrow(ResourceNotFoundException);
   });
 
-  it('handles INCLUDE projection on Create', () => {
-    putItem(store, { tableName: 'foo', item: { id: { S: '1' }, gk: { S: 'a' }, extra: { S: 'kept' }, omitted: { S: 'no' } } });
-    updateTable(store, {
+  it('handles INCLUDE projection on Create', async () => {
+    await putItem(store, { tableName: 'foo', item: { id: { S: '1' }, gk: { S: 'a' }, extra: { S: 'kept' }, omitted: { S: 'no' } } });
+    await updateTable(store, {
       tableName: 'foo',
       gsiUpdates: [{
         Create: { indexName: 'gsi1', hashKey: { name: 'gk', type: 'S' }, projection: { INCLUDE: ['extra'] } },

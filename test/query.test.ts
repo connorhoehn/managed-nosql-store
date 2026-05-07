@@ -5,9 +5,9 @@ import { putItem } from '../src/operations/put-item';
 import { query } from '../src/operations/query';
 
 let store: ItemStore;
-beforeEach(() => {
+beforeEach(async () => {
   store = new ItemStore();
-  createTable(store, { tableName: 'posts', hashKey: { name: 'roomId', type: 'S' }, sortKey: { name: 'postId', type: 'S' } });
+  await createTable(store, { tableName: 'posts', hashKey: { name: 'roomId', type: 'S' }, sortKey: { name: 'postId', type: 'S' } });
   const items = [
     { roomId: { S: 'room1' }, postId: { S: 'p01' }, author: { S: 'alice' }, score: { N: '10' } },
     { roomId: { S: 'room1' }, postId: { S: 'p02' }, author: { S: 'bob' }, score: { N: '20' } },
@@ -16,12 +16,12 @@ beforeEach(() => {
     { roomId: { S: 'room1' }, postId: { S: 'p05' }, author: { S: 'alice' }, score: { N: '50' } },
     { roomId: { S: 'room2' }, postId: { S: 'p01' }, author: { S: 'dave' }, score: { N: '99' } },
   ];
-  for (const item of items) putItem(store, { tableName: 'posts', item });
+  for (const item of items) await putItem(store, { tableName: 'posts', item });
 });
 
 describe('Query', () => {
-  it('returns all items for a hash key', () => {
-    const out = query(store, {
+  it('returns all items for a hash key', async () => {
+    const out = await query(store, {
       tableName: 'posts',
       keyConditionExpression: 'roomId = :r',
       expressionAttributeValues: { ':r': { S: 'room1' } },
@@ -30,8 +30,8 @@ describe('Query', () => {
     expect(out.count).toBe(5);
   });
 
-  it('sort key = exact match', () => {
-    const out = query(store, {
+  it('sort key = exact match', async () => {
+    const out = await query(store, {
       tableName: 'posts',
       keyConditionExpression: 'roomId = :r AND postId = :p',
       expressionAttributeValues: { ':r': { S: 'room1' }, ':p': { S: 'p02' } },
@@ -40,8 +40,8 @@ describe('Query', () => {
     expect(out.items[0]['author']).toEqual({ S: 'bob' });
   });
 
-  it('sort key begins_with', () => {
-    const out = query(store, {
+  it('sort key begins_with', async () => {
+    const out = await query(store, {
       tableName: 'posts',
       keyConditionExpression: 'roomId = :r AND begins_with(postId, :prefix)',
       expressionAttributeValues: { ':r': { S: 'room1' }, ':prefix': { S: 'p0' } },
@@ -49,8 +49,8 @@ describe('Query', () => {
     expect(out.items).toHaveLength(5);
   });
 
-  it('sort key BETWEEN', () => {
-    const out = query(store, {
+  it('sort key BETWEEN', async () => {
+    const out = await query(store, {
       tableName: 'posts',
       keyConditionExpression: 'roomId = :r AND postId BETWEEN :lo AND :hi',
       expressionAttributeValues: { ':r': { S: 'room1' }, ':lo': { S: 'p02' }, ':hi': { S: 'p04' } },
@@ -58,8 +58,8 @@ describe('Query', () => {
     expect(out.items).toHaveLength(3);
   });
 
-  it('sort key > operator', () => {
-    const out = query(store, {
+  it('sort key > operator', async () => {
+    const out = await query(store, {
       tableName: 'posts',
       keyConditionExpression: 'roomId = :r AND postId > :p',
       expressionAttributeValues: { ':r': { S: 'room1' }, ':p': { S: 'p03' } },
@@ -67,8 +67,8 @@ describe('Query', () => {
     expect(out.items).toHaveLength(2);
   });
 
-  it('results are ascending by default', () => {
-    const out = query(store, {
+  it('results are ascending by default', async () => {
+    const out = await query(store, {
       tableName: 'posts',
       keyConditionExpression: 'roomId = :r',
       expressionAttributeValues: { ':r': { S: 'room1' } },
@@ -77,8 +77,8 @@ describe('Query', () => {
     expect(ids).toEqual(['p01', 'p02', 'p03', 'p04', 'p05']);
   });
 
-  it('ScanIndexForward=false returns descending', () => {
-    const out = query(store, {
+  it('ScanIndexForward=false returns descending', async () => {
+    const out = await query(store, {
       tableName: 'posts',
       keyConditionExpression: 'roomId = :r',
       expressionAttributeValues: { ':r': { S: 'room1' } },
@@ -88,8 +88,8 @@ describe('Query', () => {
     expect(ids).toEqual(['p05', 'p04', 'p03', 'p02', 'p01']);
   });
 
-  it('Limit truncates results', () => {
-    const out = query(store, {
+  it('Limit truncates results', async () => {
+    const out = await query(store, {
       tableName: 'posts',
       keyConditionExpression: 'roomId = :r',
       expressionAttributeValues: { ':r': { S: 'room1' } },
@@ -99,8 +99,8 @@ describe('Query', () => {
     expect(out.lastEvaluatedKey).toBeDefined();
   });
 
-  it('FilterExpression narrows post-key results', () => {
-    const out = query(store, {
+  it('FilterExpression narrows post-key results', async () => {
+    const out = await query(store, {
       tableName: 'posts',
       keyConditionExpression: 'roomId = :r',
       filterExpression: 'author = :a',
@@ -110,8 +110,8 @@ describe('Query', () => {
     expect(out.scannedCount).toBe(5);
   });
 
-  it('FilterExpression with numeric comparison', () => {
-    const out = query(store, {
+  it('FilterExpression with numeric comparison', async () => {
+    const out = await query(store, {
       tableName: 'posts',
       keyConditionExpression: 'roomId = :r',
       filterExpression: 'score >= :s',
@@ -120,8 +120,8 @@ describe('Query', () => {
     expect(out.items).toHaveLength(3);
   });
 
-  it('different hash key returns only its items', () => {
-    const out = query(store, {
+  it('different hash key returns only its items', async () => {
+    const out = await query(store, {
       tableName: 'posts',
       keyConditionExpression: 'roomId = :r',
       expressionAttributeValues: { ':r': { S: 'room2' } },
@@ -130,8 +130,8 @@ describe('Query', () => {
     expect(out.items[0]['author']).toEqual({ S: 'dave' });
   });
 
-  it('ExpressionAttributeNames in key condition', () => {
-    const out = query(store, {
+  it('ExpressionAttributeNames in key condition', async () => {
+    const out = await query(store, {
       tableName: 'posts',
       keyConditionExpression: '#r = :r',
       expressionAttributeNames: { '#r': 'roomId' },
@@ -140,8 +140,8 @@ describe('Query', () => {
     expect(out.items).toHaveLength(5);
   });
 
-  it('ProjectionExpression limits returned attributes', () => {
-    const out = query(store, {
+  it('ProjectionExpression limits returned attributes', async () => {
+    const out = await query(store, {
       tableName: 'posts',
       keyConditionExpression: 'roomId = :r',
       expressionAttributeValues: { ':r': { S: 'room1' } },
@@ -156,8 +156,8 @@ describe('Query', () => {
   // are bounded by Limit. amazon/dynamodb-local caps ScannedCount at Limit.
   // Ref: https://docs.aws.amazon.com/amazondynamodb/latest/APIReference/API_Query.html
   describe('ScannedCount honors Limit (DDB parity)', () => {
-    it('Limit + no filter: ScannedCount == Count == Limit', () => {
-      const out = query(store, {
+    it('Limit + no filter: ScannedCount == Count == Limit', async () => {
+      const out = await query(store, {
         tableName: 'posts',
         keyConditionExpression: 'roomId = :r',
         expressionAttributeValues: { ':r': { S: 'room1' } },
@@ -168,10 +168,10 @@ describe('Query', () => {
       expect(out.scannedCount).toBeLessThanOrEqual(3);
     });
 
-    it('Limit + filter that drops items: ScannedCount == Limit, Count <= ScannedCount', () => {
+    it('Limit + filter that drops items: ScannedCount == Limit, Count <= ScannedCount', async () => {
       // 5 room1 items: alice, bob, alice, carol, alice. Limit=3 examines first 3
       // (alice, bob, alice); filter keeps alice -> Count=2, ScannedCount=3.
-      const out = query(store, {
+      const out = await query(store, {
         tableName: 'posts',
         keyConditionExpression: 'roomId = :r',
         filterExpression: 'author = :a',
@@ -183,8 +183,8 @@ describe('Query', () => {
       expect(out.count).toBeLessThanOrEqual(out.scannedCount);
     });
 
-    it('Limit + filter that keeps all items: ScannedCount == Count == Limit', () => {
-      const out = query(store, {
+    it('Limit + filter that keeps all items: ScannedCount == Count == Limit', async () => {
+      const out = await query(store, {
         tableName: 'posts',
         keyConditionExpression: 'roomId = :r',
         filterExpression: 'score >= :s',
@@ -195,8 +195,8 @@ describe('Query', () => {
       expect(out.count).toBe(4);
     });
 
-    it('No Limit + filter: ScannedCount = matches, Count = post-filter', () => {
-      const out = query(store, {
+    it('No Limit + filter: ScannedCount = matches, Count = post-filter', async () => {
+      const out = await query(store, {
         tableName: 'posts',
         keyConditionExpression: 'roomId = :r',
         filterExpression: 'author = :a',
@@ -206,8 +206,8 @@ describe('Query', () => {
       expect(out.count).toBe(3);
     });
 
-    it('Limit larger than matches: ScannedCount = matches, no LastEvaluatedKey', () => {
-      const out = query(store, {
+    it('Limit larger than matches: ScannedCount = matches, no LastEvaluatedKey', async () => {
+      const out = await query(store, {
         tableName: 'posts',
         keyConditionExpression: 'roomId = :r',
         expressionAttributeValues: { ':r': { S: 'room1' } },
@@ -218,8 +218,8 @@ describe('Query', () => {
       expect(out.lastEvaluatedKey).toBeUndefined();
     });
 
-    it('Limit + filter that drops everything: ScannedCount == Limit, Count == 0, LastEvaluatedKey set', () => {
-      const out = query(store, {
+    it('Limit + filter that drops everything: ScannedCount == Limit, Count == 0, LastEvaluatedKey set', async () => {
+      const out = await query(store, {
         tableName: 'posts',
         keyConditionExpression: 'roomId = :r',
         filterExpression: 'author = :a',

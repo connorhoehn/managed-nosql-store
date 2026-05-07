@@ -11,8 +11,8 @@ beforeEach(() => {
 });
 
 describe('LSI (Local Secondary Index)', () => {
-  it('queries LSI with alternate sort key', () => {
-    createTable(store, {
+  it('queries LSI with alternate sort key', async () => {
+    await createTable(store, {
       tableName: 'orders',
       hashKey: { name: 'customerId', type: 'S' },
       sortKey: { name: 'orderId', type: 'S' },
@@ -26,7 +26,7 @@ describe('LSI (Local Secondary Index)', () => {
     });
 
     // Insert orders for same customer with different dates
-    putItem(store, {
+    await putItem(store, {
       tableName: 'orders',
       item: {
         customerId: { S: 'cust-1' },
@@ -36,7 +36,7 @@ describe('LSI (Local Secondary Index)', () => {
       },
     });
 
-    putItem(store, {
+    await putItem(store, {
       tableName: 'orders',
       item: {
         customerId: { S: 'cust-1' },
@@ -46,7 +46,7 @@ describe('LSI (Local Secondary Index)', () => {
       },
     });
 
-    putItem(store, {
+    await putItem(store, {
       tableName: 'orders',
       item: {
         customerId: { S: 'cust-1' },
@@ -57,7 +57,7 @@ describe('LSI (Local Secondary Index)', () => {
     });
 
     // Query base table (sorted by orderId)
-    const baseResult = query(store, {
+    const baseResult = await query(store, {
       tableName: 'orders',
       keyConditionExpression: 'customerId = :cid',
       expressionAttributeValues: { ':cid': { S: 'cust-1' } },
@@ -69,7 +69,7 @@ describe('LSI (Local Secondary Index)', () => {
     expect(baseResult.items[2].orderId).toEqual({ S: 'order-789' });
 
     // Query LSI (sorted by orderDate)
-    const lsiResult = query(store, {
+    const lsiResult = await query(store, {
       tableName: 'orders',
       indexName: 'orders-by-date',
       keyConditionExpression: 'customerId = :cid',
@@ -82,8 +82,8 @@ describe('LSI (Local Secondary Index)', () => {
     expect(lsiResult.items[2].orderDate).toEqual({ S: '2026-05-05' }); // order-456
   });
 
-  it('LSI with sort key condition', () => {
-    createTable(store, {
+  it('LSI with sort key condition', async () => {
+    await createTable(store, {
       tableName: 'events',
       hashKey: { name: 'userId', type: 'S' },
       sortKey: { name: 'eventId', type: 'S' },
@@ -98,7 +98,7 @@ describe('LSI (Local Secondary Index)', () => {
 
     const now = Date.now();
     for (let i = 0; i < 5; i++) {
-      putItem(store, {
+      await putItem(store, {
         tableName: 'events',
         item: {
           userId: { S: 'user-1' },
@@ -110,7 +110,7 @@ describe('LSI (Local Secondary Index)', () => {
     }
 
     // Query LSI with sort key filter
-    const result = query(store, {
+    const result = await query(store, {
       tableName: 'events',
       indexName: 'events-by-timestamp',
       keyConditionExpression: 'userId = :uid AND #ts >= :min',
@@ -127,8 +127,8 @@ describe('LSI (Local Secondary Index)', () => {
     expect(result.items[2].eventId).toEqual({ S: 'event-4' });
   });
 
-  it('LSI with KEYS_ONLY projection', () => {
-    createTable(store, {
+  it('LSI with KEYS_ONLY projection', async () => {
+    await createTable(store, {
       tableName: 'products',
       hashKey: { name: 'categoryId', type: 'S' },
       sortKey: { name: 'productId', type: 'S' },
@@ -141,7 +141,7 @@ describe('LSI (Local Secondary Index)', () => {
       ],
     });
 
-    putItem(store, {
+    await putItem(store, {
       tableName: 'products',
       item: {
         categoryId: { S: 'cat-1' },
@@ -151,7 +151,7 @@ describe('LSI (Local Secondary Index)', () => {
       },
     });
 
-    putItem(store, {
+    await putItem(store, {
       tableName: 'products',
       item: {
         categoryId: { S: 'cat-1' },
@@ -162,7 +162,7 @@ describe('LSI (Local Secondary Index)', () => {
     });
 
     // Query LSI with KEYS_ONLY projection
-    const result = query(store, {
+    const result = await query(store, {
       tableName: 'products',
       indexName: 'products-by-price',
       keyConditionExpression: 'categoryId = :cid',
@@ -177,8 +177,8 @@ describe('LSI (Local Secondary Index)', () => {
     expect(result.items[0].description).toBeUndefined(); // Not projected
   });
 
-  it('LSI with INCLUDE projection', () => {
-    createTable(store, {
+  it('LSI with INCLUDE projection', async () => {
+    await createTable(store, {
       tableName: 'posts',
       hashKey: { name: 'authorId', type: 'S' },
       sortKey: { name: 'postId', type: 'S' },
@@ -191,7 +191,7 @@ describe('LSI (Local Secondary Index)', () => {
       ],
     });
 
-    putItem(store, {
+    await putItem(store, {
       tableName: 'posts',
       item: {
         authorId: { S: 'author-1' },
@@ -203,7 +203,7 @@ describe('LSI (Local Secondary Index)', () => {
       },
     });
 
-    const result = query(store, {
+    const result = await query(store, {
       tableName: 'posts',
       indexName: 'posts-by-date',
       keyConditionExpression: 'authorId = :aid',
@@ -216,8 +216,8 @@ describe('LSI (Local Secondary Index)', () => {
     expect(result.items[0].body).toBeUndefined(); // Not in INCLUDE list
   });
 
-  it('LSI descending order (scanIndexForward=false)', () => {
-    createTable(store, {
+  it('LSI descending order (scanIndexForward=false)', async () => {
+    await createTable(store, {
       tableName: 'scores',
       hashKey: { name: 'gameId', type: 'S' },
       sortKey: { name: 'playerId', type: 'S' },
@@ -231,7 +231,7 @@ describe('LSI (Local Secondary Index)', () => {
     });
 
     for (let i = 0; i < 5; i++) {
-      putItem(store, {
+      await putItem(store, {
         tableName: 'scores',
         item: {
           gameId: { S: 'game-1' },
@@ -241,7 +241,7 @@ describe('LSI (Local Secondary Index)', () => {
       });
     }
 
-    const result = query(store, {
+    const result = await query(store, {
       tableName: 'scores',
       indexName: 'scores-by-score',
       keyConditionExpression: 'gameId = :gid',

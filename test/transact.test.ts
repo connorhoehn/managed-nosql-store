@@ -8,18 +8,18 @@ import { TransactionCanceledException } from '../src/errors';
 
 let store: ItemStore;
 
-beforeEach(() => {
+beforeEach(async () => {
   store = new ItemStore();
-  createTable(store, { tableName: 'accounts', hashKey: { name: 'accountId', type: 'S' } });
-  createTable(store, { tableName: 'ledger', hashKey: { name: 'txId', type: 'S' } });
+  await createTable(store, { tableName: 'accounts', hashKey: { name: 'accountId', type: 'S' } });
+  await createTable(store, { tableName: 'ledger', hashKey: { name: 'txId', type: 'S' } });
 
-  putItem(store, { tableName: 'accounts', item: { accountId: { S: 'acc1' }, balance: { N: '1000' }, status: { S: 'active' } } });
-  putItem(store, { tableName: 'accounts', item: { accountId: { S: 'acc2' }, balance: { N: '500' }, status: { S: 'active' } } });
+  await putItem(store, { tableName: 'accounts', item: { accountId: { S: 'acc1' }, balance: { N: '1000' }, status: { S: 'active' } } });
+  await putItem(store, { tableName: 'accounts', item: { accountId: { S: 'acc2' }, balance: { N: '500' }, status: { S: 'active' } } });
 });
 
 describe('TransactWriteItems', () => {
-  it('all-or-nothing: all succeed → all writes applied', () => {
-    transactWriteItems(store, {
+  it('all-or-nothing: all succeed → all writes applied', async () => {
+    await transactWriteItems(store, {
       transactItems: [
         { Put: { tableName: 'ledger', item: { txId: { S: 'tx1' }, amount: { N: '100' } } } },
         { Update: {
@@ -30,14 +30,14 @@ describe('TransactWriteItems', () => {
         }},
       ],
     });
-    const acc = getItem(store, { tableName: 'accounts', key: { accountId: { S: 'acc1' } } }).item;
+    const acc = (await getItem(store, { tableName: 'accounts', key: { accountId: { S: 'acc1' } } })).item;
     expect(acc?.['balance']).toEqual({ N: '900' });
-    const tx = getItem(store, { tableName: 'ledger', key: { txId: { S: 'tx1' } } }).item;
+    const tx = (await getItem(store, { tableName: 'ledger', key: { txId: { S: 'tx1' } } })).item;
     expect(tx).toBeDefined();
   });
 
-  it('all-or-nothing: one condition fails → none applied', () => {
-    expect(() => transactWriteItems(store, {
+  it('all-or-nothing: one condition fails → none applied', async () => {
+    await expect(async () => await transactWriteItems(store, {
       transactItems: [
         { Put: { tableName: 'ledger', item: { txId: { S: 'tx2' }, amount: { N: '50' } } } },
         { ConditionCheck: {
@@ -47,13 +47,13 @@ describe('TransactWriteItems', () => {
           expressionAttributeValues: { ':min': { N: '9999' } }, // will fail
         }},
       ],
-    })).toThrow(TransactionCanceledException);
+    })).rejects.toThrow(TransactionCanceledException);
     // ledger item should NOT have been written
-    expect(getItem(store, { tableName: 'ledger', key: { txId: { S: 'tx2' } } }).item).toBeUndefined();
+    expect((await getItem(store, { tableName: 'ledger', key: { txId: { S: 'tx2' } } })).item).toBeUndefined();
   });
 
-  it('ConditionCheck passes → transaction proceeds', () => {
-    transactWriteItems(store, {
+  it('ConditionCheck passes → transaction proceeds', async () => {
+    await transactWriteItems(store, {
       transactItems: [
         { ConditionCheck: {
           tableName: 'accounts',
@@ -69,14 +69,14 @@ describe('TransactWriteItems', () => {
         }},
       ],
     });
-    const acc = getItem(store, { tableName: 'accounts', key: { accountId: { S: 'acc1' } } }).item;
+    const acc = (await getItem(store, { tableName: 'accounts', key: { accountId: { S: 'acc1' } } })).item;
     expect(acc?.['balance']).toEqual({ N: '1200' });
   });
 
-  it('TransactCanceledException includes per-item reasons', () => {
+  it('TransactCanceledException includes per-item reasons', async () => {
     let err: TransactionCanceledException | undefined;
     try {
-      transactWriteItems(store, {
+      await transactWriteItems(store, {
         transactItems: [
           { ConditionCheck: {
             tableName: 'accounts',
@@ -93,17 +93,17 @@ describe('TransactWriteItems', () => {
     expect(err!.cancellationReasons[0].code).toBe('ConditionalCheckFailed');
   });
 
-  it('Delete in transaction removes item', () => {
-    transactWriteItems(store, {
+  it('Delete in transaction removes item', async () => {
+    await transactWriteItems(store, {
       transactItems: [
         { Delete: { tableName: 'accounts', key: { accountId: { S: 'acc2' } } } },
       ],
     });
-    expect(getItem(store, { tableName: 'accounts', key: { accountId: { S: 'acc2' } } }).item).toBeUndefined();
+    expect((await getItem(store, { tableName: 'accounts', key: { accountId: { S: 'acc2' } } })).item).toBeUndefined();
   });
 
-  it('Put with condition succeeds when condition met', () => {
-    transactWriteItems(store, {
+  it('Put with condition succeeds when condition met', async () => {
+    await transactWriteItems(store, {
       transactItems: [
         { Put: {
           tableName: 'accounts',
@@ -112,11 +112,11 @@ describe('TransactWriteItems', () => {
         }},
       ],
     });
-    expect(getItem(store, { tableName: 'accounts', key: { accountId: { S: 'acc3' } } }).item).toBeDefined();
+    expect((await getItem(store, { tableName: 'accounts', key: { accountId: { S: 'acc3' } } })).item).toBeDefined();
   });
 
-  it('Put with condition fails when condition not met', () => {
-    expect(() => transactWriteItems(store, {
+  it('Put with condition fails when condition not met', async () => {
+    await expect(async () => await transactWriteItems(store, {
       transactItems: [
         { Put: {
           tableName: 'accounts',
@@ -124,13 +124,13 @@ describe('TransactWriteItems', () => {
           conditionExpression: 'attribute_not_exists(accountId)', // acc1 already exists
         }},
       ],
-    })).toThrow(TransactionCanceledException);
+    })).rejects.toThrow(TransactionCanceledException);
   });
 });
 
 describe('TransactGetItems', () => {
-  it('fetches multiple items in order', () => {
-    const out = transactGetItems(store, {
+  it('fetches multiple items in order', async () => {
+    const out = await transactGetItems(store, {
       transactItems: [
         { tableName: 'accounts', key: { accountId: { S: 'acc1' } } },
         { tableName: 'accounts', key: { accountId: { S: 'acc2' } } },
@@ -141,8 +141,8 @@ describe('TransactGetItems', () => {
     expect(out.responses[1].item?.['balance']).toEqual({ N: '500' });
   });
 
-  it('missing item returns undefined', () => {
-    const out = transactGetItems(store, {
+  it('missing item returns undefined', async () => {
+    const out = await transactGetItems(store, {
       transactItems: [
         { tableName: 'accounts', key: { accountId: { S: 'acc1' } } },
         { tableName: 'accounts', key: { accountId: { S: 'nonexistent' } } },
@@ -152,8 +152,8 @@ describe('TransactGetItems', () => {
     expect(out.responses[1].item).toBeUndefined();
   });
 
-  it('ProjectionExpression limits returned attributes', () => {
-    const out = transactGetItems(store, {
+  it('ProjectionExpression limits returned attributes', async () => {
+    const out = await transactGetItems(store, {
       transactItems: [
         { tableName: 'accounts', key: { accountId: { S: 'acc1' } }, projectionExpression: 'accountId' },
       ],
@@ -162,9 +162,9 @@ describe('TransactGetItems', () => {
     expect(out.responses[0].item?.['balance']).toBeUndefined();
   });
 
-  it('cross-table get', () => {
-    putItem(store, { tableName: 'ledger', item: { txId: { S: 'tx99' }, amount: { N: '50' } } });
-    const out = transactGetItems(store, {
+  it('cross-table get', async () => {
+    await putItem(store, { tableName: 'ledger', item: { txId: { S: 'tx99' }, amount: { N: '50' } } });
+    const out = await transactGetItems(store, {
       transactItems: [
         { tableName: 'accounts', key: { accountId: { S: 'acc1' } } },
         { tableName: 'ledger', key: { txId: { S: 'tx99' } } },

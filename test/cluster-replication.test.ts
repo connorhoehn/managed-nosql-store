@@ -7,9 +7,9 @@ import { transactWriteItems } from '../src/operations/transact';
 
 const NODES = ['node-0', 'node-1', 'node-2'];
 
-function makeCluster(): MultiNodeCluster {
+async function makeCluster(): Promise<MultiNodeCluster> {
   const c = new MultiNodeCluster({ nodes: NODES });
-  c.createTable({
+  await c.createTable({
     tableName: 'items',
     hashKey: { name: 'pk', type: 'S' },
     sortKey: { name: 'sk', type: 'S' },
@@ -17,9 +17,9 @@ function makeCluster(): MultiNodeCluster {
   return c;
 }
 
-function makeClusterWithGSI(): MultiNodeCluster {
+async function makeClusterWithGSI(): Promise<MultiNodeCluster> {
   const c = new MultiNodeCluster({ nodes: NODES });
-  c.createTable({
+  await c.createTable({
     tableName: 'orders',
     hashKey: { name: 'orderId', type: 'S' },
     sortKey: { name: 'itemId', type: 'S' },
@@ -41,9 +41,9 @@ function makeClusterWithGSI(): MultiNodeCluster {
   return c;
 }
 
-function makeClusterWithStreams(): MultiNodeCluster {
+async function makeClusterWithStreams(): Promise<MultiNodeCluster> {
   const c = new MultiNodeCluster({ nodes: NODES });
-  c.createTable({
+  await c.createTable({
     tableName: 'events',
     hashKey: { name: 'pk', type: 'S' },
     sortKey: { name: 'sk', type: 'S' },
@@ -56,15 +56,15 @@ function makeClusterWithStreams(): MultiNodeCluster {
 describe('MultiNodeCluster - Replication Correctness', () => {
   let cluster: MultiNodeCluster;
 
-  beforeEach(() => {
-    cluster = makeCluster();
+  beforeEach(async () => {
+    cluster = await makeCluster();
   });
 
   // ─── Basic Replication ──────────────────────────────────────────────────────
 
   describe('basic write replication', () => {
-    it('write to leader is visible on all followers', () => {
-      cluster.put('items', { pk: { S: 'p1' }, sk: { S: 's1' }, val: { N: '42' } });
+    it('write to leader is visible on all followers', async () => {
+      await cluster.put('items', { pk: { S: 'p1' }, sk: { S: 's1' }, val: { N: '42' } });
 
       for (const node of cluster.getLiveNodes()) {
         const item = node.store.get('items', { pk: { S: 'p1' }, sk: { S: 's1' } });
@@ -73,9 +73,9 @@ describe('MultiNodeCluster - Replication Correctness', () => {
       }
     });
 
-    it('multiple writes replicate in order', () => {
+    it('multiple writes replicate in order', async () => {
       for (let i = 0; i < 10; i++) {
-        cluster.put('items', {
+        await cluster.put('items', {
           pk: { S: 'ordered' },
           sk: { S: `item-${String(i).padStart(3, '0')}` },
           seq: { N: String(i) },
@@ -94,10 +94,10 @@ describe('MultiNodeCluster - Replication Correctness', () => {
       }
     });
 
-    it('overwrites replicate correctly (last write wins)', () => {
-      cluster.put('items', { pk: { S: 'k1' }, sk: { S: 'v1' }, data: { S: 'first' } });
-      cluster.put('items', { pk: { S: 'k1' }, sk: { S: 'v1' }, data: { S: 'second' } });
-      cluster.put('items', { pk: { S: 'k1' }, sk: { S: 'v1' }, data: { S: 'third' } });
+    it('overwrites replicate correctly (last write wins)', async () => {
+      await cluster.put('items', { pk: { S: 'k1' }, sk: { S: 'v1' }, data: { S: 'first' } });
+      await cluster.put('items', { pk: { S: 'k1' }, sk: { S: 'v1' }, data: { S: 'second' } });
+      await cluster.put('items', { pk: { S: 'k1' }, sk: { S: 'v1' }, data: { S: 'third' } });
 
       for (const node of cluster.getLiveNodes()) {
         const item = node.store.get('items', { pk: { S: 'k1' }, sk: { S: 'v1' } });
@@ -105,8 +105,8 @@ describe('MultiNodeCluster - Replication Correctness', () => {
       }
     });
 
-    it('ClusterWriteResult lists all written nodes', () => {
-      const result = cluster.put('items', { pk: { S: 'x' }, sk: { S: 'y' }, v: { N: '1' } });
+    it('ClusterWriteResult lists all written nodes', async () => {
+      const result = await cluster.put('items', { pk: { S: 'x' }, sk: { S: 'y' }, v: { N: '1' } });
       expect(result.writtenTo).toHaveLength(3);
       expect(result.writtenTo).toContain('node-0');
       expect(result.writtenTo).toContain('node-1');
@@ -118,9 +118,9 @@ describe('MultiNodeCluster - Replication Correctness', () => {
   // ─── Large-scale Replication (1000+ items) ──────────────────────────────────
 
   describe('large-scale replication (1000+ items)', () => {
-    it('1000 items written to leader all replicate to followers', () => {
+    it('1000 items written to leader all replicate to followers', async () => {
       for (let i = 0; i < 1000; i++) {
-        cluster.put('items', {
+        await cluster.put('items', {
           pk: { S: `batch-${Math.floor(i / 100)}` },
           sk: { S: `item-${String(i).padStart(4, '0')}` },
           index: { N: String(i) },
@@ -140,9 +140,9 @@ describe('MultiNodeCluster - Replication Correctness', () => {
       }
     });
 
-    it('1500 items with varied data types replicate correctly', () => {
+    it('1500 items with varied data types replicate correctly', async () => {
       for (let i = 0; i < 1500; i++) {
-        cluster.put('items', {
+        await cluster.put('items', {
           pk: { S: `type-test` },
           sk: { S: `i-${String(i).padStart(5, '0')}` },
           numVal: { N: String(i * 3.14) },
@@ -168,9 +168,9 @@ describe('MultiNodeCluster - Replication Correctness', () => {
       }
     });
 
-    it('scan returns same count on all nodes after bulk writes', () => {
+    it('scan returns same count on all nodes after bulk writes', async () => {
       for (let i = 0; i < 1200; i++) {
-        cluster.put('items', {
+        await cluster.put('items', {
           pk: { S: `scan-pk-${i}` },
           sk: { S: 'meta' },
           v: { N: String(i) },
@@ -187,11 +187,11 @@ describe('MultiNodeCluster - Replication Correctness', () => {
   describe('GSI consistency across nodes after replication', () => {
     let gsiCluster: MultiNodeCluster;
 
-    beforeEach(() => {
-      gsiCluster = makeClusterWithGSI();
+    beforeEach(async () => {
+      gsiCluster = await makeClusterWithGSI();
     });
 
-    it('GSI entries are consistent across all nodes', () => {
+    it('GSI entries are consistent across all nodes', async () => {
       gsiCluster.put('orders', {
         orderId: { S: 'order-001' },
         itemId: { S: 'item-A' },
@@ -202,7 +202,7 @@ describe('MultiNodeCluster - Replication Correctness', () => {
       });
 
       for (const node of gsiCluster.getLiveNodes()) {
-        const results = query(node.store, {
+        const results = await query(node.store, {
           tableName: 'orders',
           indexName: 'by-customer',
           keyConditionExpression: 'customerId = :cid',
@@ -214,7 +214,7 @@ describe('MultiNodeCluster - Replication Correctness', () => {
       }
     });
 
-    it('multiple GSI entries replicate for same hash key', () => {
+    it('multiple GSI entries replicate for same hash key', async () => {
       for (let i = 0; i < 20; i++) {
         gsiCluster.put('orders', {
           orderId: { S: `order-${String(i).padStart(3, '0')}` },
@@ -226,7 +226,7 @@ describe('MultiNodeCluster - Replication Correctness', () => {
       }
 
       for (const node of gsiCluster.getLiveNodes()) {
-        const byCustomer = query(node.store, {
+        const byCustomer = await query(node.store, {
           tableName: 'orders',
           indexName: 'by-customer',
           keyConditionExpression: 'customerId = :cid',
@@ -234,7 +234,7 @@ describe('MultiNodeCluster - Replication Correctness', () => {
         });
         expect(byCustomer.items).toHaveLength(20);
 
-        const pendingOrders = query(node.store, {
+        const pendingOrders = await query(node.store, {
           tableName: 'orders',
           indexName: 'by-status',
           keyConditionExpression: '#s = :st',
@@ -245,7 +245,7 @@ describe('MultiNodeCluster - Replication Correctness', () => {
       }
     });
 
-    it('GSI updates replicate when item attributes change', () => {
+    it('GSI updates replicate when item attributes change', async () => {
       gsiCluster.put('orders', {
         orderId: { S: 'order-X' },
         itemId: { S: 'item-Z' },
@@ -265,7 +265,7 @@ describe('MultiNodeCluster - Replication Correctness', () => {
 
       for (const node of gsiCluster.getLiveNodes()) {
         // Old status should return empty
-        const pending = query(node.store, {
+        const pending = await query(node.store, {
           tableName: 'orders',
           indexName: 'by-status',
           keyConditionExpression: '#s = :st',
@@ -275,7 +275,7 @@ describe('MultiNodeCluster - Replication Correctness', () => {
         expect(pending.items).toHaveLength(0);
 
         // New status should return the item
-        const delivered = query(node.store, {
+        const delivered = await query(node.store, {
           tableName: 'orders',
           indexName: 'by-status',
           keyConditionExpression: '#s = :st',
@@ -286,7 +286,7 @@ describe('MultiNodeCluster - Replication Correctness', () => {
       }
     });
 
-    it('sparse GSI correctly handles items missing GSI keys', () => {
+    it('sparse GSI correctly handles items missing GSI keys', async () => {
       // Item WITH GSI key
       gsiCluster.put('orders', {
         orderId: { S: 'has-gsi' },
@@ -304,7 +304,7 @@ describe('MultiNodeCluster - Replication Correctness', () => {
       });
 
       for (const node of gsiCluster.getLiveNodes()) {
-        const results = query(node.store, {
+        const results = await query(node.store, {
           tableName: 'orders',
           indexName: 'by-customer',
           keyConditionExpression: 'customerId = :cid',
@@ -321,12 +321,12 @@ describe('MultiNodeCluster - Replication Correctness', () => {
   describe('streams consistency across nodes', () => {
     let streamCluster: MultiNodeCluster;
 
-    beforeEach(() => {
-      streamCluster = makeClusterWithStreams();
+    beforeEach(async () => {
+      streamCluster = await makeClusterWithStreams();
     });
 
-    it('stream records are created on all nodes for a put', () => {
-      streamCluster.put('events', {
+    it('stream records are created on all nodes for a put', async () => {
+      await streamCluster.put('events', {
         pk: { S: 'ev-1' },
         sk: { S: 'detail' },
         data: { S: 'hello' },
@@ -357,13 +357,13 @@ describe('MultiNodeCluster - Replication Correctness', () => {
       }
     });
 
-    it('stream captures MODIFY events on all nodes after overwrite', () => {
-      streamCluster.put('events', {
+    it('stream captures MODIFY events on all nodes after overwrite', async () => {
+      await streamCluster.put('events', {
         pk: { S: 'mod-1' },
         sk: { S: 'v1' },
         data: { S: 'original' },
       });
-      streamCluster.put('events', {
+      await streamCluster.put('events', {
         pk: { S: 'mod-1' },
         sk: { S: 'v1' },
         data: { S: 'modified' },
@@ -391,9 +391,9 @@ describe('MultiNodeCluster - Replication Correctness', () => {
       }
     });
 
-    it('stream record count matches across all nodes after many writes', () => {
+    it('stream record count matches across all nodes after many writes', async () => {
       for (let i = 0; i < 50; i++) {
-        streamCluster.put('events', {
+        await streamCluster.put('events', {
           pk: { S: `stream-test-${i}` },
           sk: { S: 'data' },
           val: { N: String(i) },
@@ -429,7 +429,7 @@ describe('MultiNodeCluster - Replication Correctness', () => {
   // ─── Batch Writes + Transactions Replicate Atomically ──────────────────────
 
   describe('batch writes replicate atomically', () => {
-    it('batchWriteItem on leader store replicates to all nodes', () => {
+    it('batchWriteItem on leader store replicates to all nodes', async () => {
       // BatchWriteItem operates on a single store, so we simulate cluster-level
       // batch by writing items to leader and manually replicating via cluster.put
       const items = Array.from({ length: 25 }, (_, i) => ({
@@ -440,7 +440,7 @@ describe('MultiNodeCluster - Replication Correctness', () => {
 
       // Use cluster.put for each item (simulates how batch goes through cluster)
       for (const item of items) {
-        cluster.put('items', item);
+        await cluster.put('items', item);
       }
 
       // All 25 items on all nodes
@@ -453,7 +453,7 @@ describe('MultiNodeCluster - Replication Correctness', () => {
       }
     });
 
-    it('batch of 25 items is all-or-nothing on each node', () => {
+    it('batch of 25 items is all-or-nothing on each node', async () => {
       // Write 25 items in a batch
       const items = Array.from({ length: 25 }, (_, i) => ({
         pk: { S: `atomic-${i}` } as const,
@@ -462,7 +462,7 @@ describe('MultiNodeCluster - Replication Correctness', () => {
       }));
 
       for (const item of items) {
-        cluster.put('items', item);
+        await cluster.put('items', item);
       }
 
       // Verify complete set on each node
@@ -474,10 +474,10 @@ describe('MultiNodeCluster - Replication Correctness', () => {
   });
 
   describe('transactions replicate atomically', () => {
-    it('transactWriteItems applied to leader replicates all operations', () => {
+    it('transactWriteItems applied to leader replicates all operations', async () => {
       // First write some items
       for (let i = 0; i < 5; i++) {
-        cluster.put('items', {
+        await cluster.put('items', {
           pk: { S: `txn-${i}` },
           sk: { S: 'v1' },
           counter: { N: '0' },
@@ -485,7 +485,7 @@ describe('MultiNodeCluster - Replication Correctness', () => {
       }
 
       // Execute transaction on leader store: put new items
-      transactWriteItems(cluster.leaderNode.store, {
+      await transactWriteItems(cluster.leaderNode.store, {
         transactItems: [
           { Put: { tableName: 'items', item: { pk: { S: 'txn-new-1' }, sk: { S: 'v1' }, data: { S: 'created-by-txn' } } } },
           { Put: { tableName: 'items', item: { pk: { S: 'txn-new-2' }, sk: { S: 'v1' }, data: { S: 'created-by-txn' } } } },
@@ -498,7 +498,7 @@ describe('MultiNodeCluster - Replication Correctness', () => {
         { pk: { S: 'txn-new-2' }, sk: { S: 'v1' }, data: { S: 'created-by-txn' } },
       ];
       for (const item of txnItems) {
-        cluster.put('items', item);
+        await cluster.put('items', item);
       }
 
       // Verify on all nodes
@@ -512,17 +512,16 @@ describe('MultiNodeCluster - Replication Correctness', () => {
       }
     });
 
-    it('failed transaction does not replicate partial writes', () => {
+    it('failed transaction does not replicate partial writes', async () => {
       // Write initial item
-      cluster.put('items', {
+      await cluster.put('items', {
         pk: { S: 'guard' },
         sk: { S: 'v1' },
         value: { N: '100' },
       });
 
       // Attempt a transaction that should fail (condition check on existing item)
-      expect(() =>
-        transactWriteItems(cluster.leaderNode.store, {
+      await expect(async () => await transactWriteItems(cluster.leaderNode.store, {
           transactItems: [
             {
               Put: {
@@ -538,8 +537,7 @@ describe('MultiNodeCluster - Replication Correctness', () => {
               },
             },
           ],
-        }),
-      ).toThrow();
+        }),).rejects.toThrow();
 
       // Verify no partial writes on any node
       for (const node of cluster.getLiveNodes()) {
@@ -555,8 +553,8 @@ describe('MultiNodeCluster - Replication Correctness', () => {
   // ─── Edge Cases ────────────────────────────────────────────────────────────
 
   describe('replication edge cases', () => {
-    it('empty item (only keys) replicates', () => {
-      cluster.put('items', { pk: { S: 'empty' }, sk: { S: 'keys-only' } });
+    it('empty item (only keys) replicates', async () => {
+      await cluster.put('items', { pk: { S: 'empty' }, sk: { S: 'keys-only' } });
 
       for (const node of cluster.getLiveNodes()) {
         const item = node.store.get('items', { pk: { S: 'empty' }, sk: { S: 'keys-only' } });
@@ -565,7 +563,7 @@ describe('MultiNodeCluster - Replication Correctness', () => {
       }
     });
 
-    it('items with complex nested structures replicate faithfully', () => {
+    it('items with complex nested structures replicate faithfully', async () => {
       const complexItem = {
         pk: { S: 'complex' },
         sk: { S: 'nested' },
@@ -586,7 +584,7 @@ describe('MultiNodeCluster - Replication Correctness', () => {
         },
       };
 
-      cluster.put('items', complexItem);
+      await cluster.put('items', complexItem);
 
       for (const node of cluster.getLiveNodes()) {
         const item = node.store.get('items', { pk: { S: 'complex' }, sk: { S: 'nested' } });
@@ -595,8 +593,8 @@ describe('MultiNodeCluster - Replication Correctness', () => {
       }
     });
 
-    it('table DDL (createTable) replicates to all nodes', () => {
-      cluster.createTable({
+    it('table DDL (createTable) replicates to all nodes', async () => {
+      await cluster.createTable({
         tableName: 'new-table',
         hashKey: { name: 'id', type: 'S' },
       });
@@ -607,10 +605,10 @@ describe('MultiNodeCluster - Replication Correctness', () => {
       }
     });
 
-    it('write with dead follower only replicates to live nodes', () => {
+    it('write with dead follower only replicates to live nodes', async () => {
       cluster.killNode('node-2');
 
-      const result = cluster.put('items', {
+      const result = await cluster.put('items', {
         pk: { S: 'partial' },
         sk: { S: 'rep' },
         val: { N: '1' },

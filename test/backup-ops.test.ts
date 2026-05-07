@@ -26,9 +26,9 @@ function tempDir(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'mns-backup-ops-test-'));
 }
 
-function makeStoreWithTable(): ItemStore {
+async function makeStoreWithTable(): Promise<ItemStore> {
   const store = new ItemStore();
-  createTable(store, {
+  await createTable(store, {
     tableName: 'orders',
     hashKey: { name: 'orderId', type: 'S' },
     sortKey: { name: 'ts', type: 'N' },
@@ -51,7 +51,7 @@ function attachRegistry(store: ItemStore, dir: string): { wal: WalManager } {
   return { wal };
 }
 
-function call(store: ItemStore, op: string, body: object): { status: number; body: any } {
+async function call(store: ItemStore, op: string, body: object): Promise<{ status: number; body: any }> {
   return dispatch(store, `DynamoDB_20120810.${op}`, body as Record<string, unknown>);
 }
 
@@ -59,20 +59,20 @@ describe('Backup ops — happy path', () => {
   let store: ItemStore;
   let dir: string;
 
-  beforeEach(() => {
-    store = makeStoreWithTable();
+  beforeEach(async () => {
+    store = await makeStoreWithTable();
     dir = tempDir();
     attachRegistry(store, dir);
-    putItem(store, { tableName: 'orders', item: { orderId: { S: 'o1' }, ts: { N: '1' }, custId: { S: 'c1' }, amount: { N: '10' } } });
-    putItem(store, { tableName: 'orders', item: { orderId: { S: 'o2' }, ts: { N: '2' }, custId: { S: 'c2' }, amount: { N: '20' } } });
+    await putItem(store, { tableName: 'orders', item: { orderId: { S: 'o1' }, ts: { N: '1' }, custId: { S: 'c1' }, amount: { N: '10' } } });
+    await putItem(store, { tableName: 'orders', item: { orderId: { S: 'o2' }, ts: { N: '2' }, custId: { S: 'c2' }, amount: { N: '20' } } });
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  it('CreateBackup returns BackupDetails with synthetic ARN', () => {
-    const res = call(store, 'CreateBackup', { TableName: 'orders', BackupName: 'nightly-1' });
+  it('CreateBackup returns BackupDetails with synthetic ARN', async () => {
+    const res = await call(store, 'CreateBackup', { TableName: 'orders', BackupName: 'nightly-1' });
     expect(res.status).toBe(200);
     const details = res.body.BackupDetails;
     expect(details.BackupName).toBe('nightly-1');
@@ -83,10 +83,10 @@ describe('Backup ops — happy path', () => {
     expect(typeof details.BackupCreationDateTime).toBe('number');
   });
 
-  it('DescribeBackup returns BackupDescription including SourceTableDetails', () => {
-    const create = call(store, 'CreateBackup', { TableName: 'orders', BackupName: 'desc-1' });
+  it('DescribeBackup returns BackupDescription including SourceTableDetails', async () => {
+    const create = await call(store, 'CreateBackup', { TableName: 'orders', BackupName: 'desc-1' });
     const arn = create.body.BackupDetails.BackupArn;
-    const res = call(store, 'DescribeBackup', { BackupArn: arn });
+    const res = await call(store, 'DescribeBackup', { BackupArn: arn });
     expect(res.status).toBe(200);
     const desc = res.body.BackupDescription;
     expect(desc.BackupDetails.BackupArn).toBe(arn);
@@ -100,23 +100,23 @@ describe('Backup ops — happy path', () => {
     expect(desc.SourceTableFeatureDetails.GlobalSecondaryIndexes[0].IndexName).toBe('by-cust');
   });
 
-  it('DeleteBackup removes the snapshot and reports DELETED status', () => {
-    const create = call(store, 'CreateBackup', { TableName: 'orders', BackupName: 'del-1' });
+  it('DeleteBackup removes the snapshot and reports DELETED status', async () => {
+    const create = await call(store, 'CreateBackup', { TableName: 'orders', BackupName: 'del-1' });
     const arn = create.body.BackupDetails.BackupArn;
-    const res = call(store, 'DeleteBackup', { BackupArn: arn });
+    const res = await call(store, 'DeleteBackup', { BackupArn: arn });
     expect(res.status).toBe(200);
     expect(res.body.BackupDescription.BackupDetails.BackupStatus).toBe('DELETED');
     // Subsequent describe should now 400 with ResourceNotFoundException.
-    const after = call(store, 'DescribeBackup', { BackupArn: arn });
+    const after = await call(store, 'DescribeBackup', { BackupArn: arn });
     expect(after.status).toBe(400);
     expect(after.body.__type).toBe('ResourceNotFoundException');
   });
 
-  it('ListBackups returns BackupSummaries (most-recent first)', () => {
-    call(store, 'CreateBackup', { TableName: 'orders', BackupName: 'list-1' });
-    call(store, 'CreateBackup', { TableName: 'orders', BackupName: 'list-2' });
-    call(store, 'CreateBackup', { TableName: 'orders', BackupName: 'list-3' });
-    const res = call(store, 'ListBackups', {});
+  it('ListBackups returns BackupSummaries (most-recent first)', async () => {
+    await call(store, 'CreateBackup', { TableName: 'orders', BackupName: 'list-1' });
+    await call(store, 'CreateBackup', { TableName: 'orders', BackupName: 'list-2' });
+    await call(store, 'CreateBackup', { TableName: 'orders', BackupName: 'list-3' });
+    const res = await call(store, 'ListBackups', {});
     expect(res.status).toBe(200);
     expect(res.body.BackupSummaries).toHaveLength(3);
     // Names round-trip through the registry's backupName map.
@@ -136,32 +136,32 @@ describe('ListBackups — pagination + filters', () => {
   let store: ItemStore;
   let dir: string;
 
-  beforeEach(() => {
-    store = makeStoreWithTable();
+  beforeEach(async () => {
+    store = await makeStoreWithTable();
     dir = tempDir();
     attachRegistry(store, dir);
     // Create 5 backups so we can paginate Limit=2 across 3 pages.
     for (let i = 0; i < 5; i++) {
       // Slight stagger so timestamps differ (snapshotId already includes random suffix).
-      call(store, 'CreateBackup', { TableName: 'orders', BackupName: `b-${i}` });
+      await call(store, 'CreateBackup', { TableName: 'orders', BackupName: `b-${i}` });
     }
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  it('paginates with Limit + ExclusiveStartBackupArn', () => {
-    const page1 = call(store, 'ListBackups', { Limit: 2 });
+  it('paginates with Limit + ExclusiveStartBackupArn', async () => {
+    const page1 = await call(store, 'ListBackups', { Limit: 2 });
     expect(page1.status).toBe(200);
     expect(page1.body.BackupSummaries).toHaveLength(2);
     expect(page1.body.LastEvaluatedBackupArn).toBeDefined();
 
-    const page2 = call(store, 'ListBackups', { Limit: 2, ExclusiveStartBackupArn: page1.body.LastEvaluatedBackupArn });
+    const page2 = await call(store, 'ListBackups', { Limit: 2, ExclusiveStartBackupArn: page1.body.LastEvaluatedBackupArn });
     expect(page2.body.BackupSummaries).toHaveLength(2);
     expect(page2.body.LastEvaluatedBackupArn).toBeDefined();
 
-    const page3 = call(store, 'ListBackups', { Limit: 2, ExclusiveStartBackupArn: page2.body.LastEvaluatedBackupArn });
+    const page3 = await call(store, 'ListBackups', { Limit: 2, ExclusiveStartBackupArn: page2.body.LastEvaluatedBackupArn });
     expect(page3.body.BackupSummaries).toHaveLength(1);
     expect(page3.body.LastEvaluatedBackupArn).toBeUndefined();
 
@@ -174,21 +174,21 @@ describe('ListBackups — pagination + filters', () => {
     expect(new Set(all).size).toBe(5);
   });
 
-  it('TableName filter limits to matching backups', () => {
+  it('TableName filter limits to matching backups', async () => {
     // Add another table + a backup of it.
-    createTable(store, { tableName: 'inventory', hashKey: { name: 'sku', type: 'S' } });
-    call(store, 'CreateBackup', { TableName: 'inventory', BackupName: 'inv-1' });
+    await createTable(store, { tableName: 'inventory', hashKey: { name: 'sku', type: 'S' } });
+    await call(store, 'CreateBackup', { TableName: 'inventory', BackupName: 'inv-1' });
 
-    const all = call(store, 'ListBackups', {});
+    const all = await call(store, 'ListBackups', {});
     expect(all.body.BackupSummaries).toHaveLength(6);
 
-    const onlyInv = call(store, 'ListBackups', { TableName: 'inventory' });
+    const onlyInv = await call(store, 'ListBackups', { TableName: 'inventory' });
     expect(onlyInv.body.BackupSummaries).toHaveLength(1);
     expect(onlyInv.body.BackupSummaries[0].TableName).toBe('inventory');
   });
 
-  it('BackupType=SYSTEM returns empty (no SYSTEM-type backups produced locally)', () => {
-    const res = call(store, 'ListBackups', { BackupType: 'SYSTEM' });
+  it('BackupType=SYSTEM returns empty (no SYSTEM-type backups produced locally)', async () => {
+    const res = await call(store, 'ListBackups', { BackupType: 'SYSTEM' });
     expect(res.status).toBe(200);
     expect(res.body.BackupSummaries).toHaveLength(0);
   });
@@ -198,23 +198,23 @@ describe('RestoreTableFromBackup — table reconstruction', () => {
   let store: ItemStore;
   let dir: string;
 
-  beforeEach(() => {
-    store = makeStoreWithTable();
+  beforeEach(async () => {
+    store = await makeStoreWithTable();
     dir = tempDir();
     attachRegistry(store, dir);
-    putItem(store, { tableName: 'orders', item: { orderId: { S: 'o1' }, ts: { N: '1' }, amount: { N: '10' } } });
-    putItem(store, { tableName: 'orders', item: { orderId: { S: 'o2' }, ts: { N: '2' }, amount: { N: '20' } } });
-    putItem(store, { tableName: 'orders', item: { orderId: { S: 'o3' }, ts: { N: '3' }, amount: { N: '30' } } });
+    await putItem(store, { tableName: 'orders', item: { orderId: { S: 'o1' }, ts: { N: '1' }, amount: { N: '10' } } });
+    await putItem(store, { tableName: 'orders', item: { orderId: { S: 'o2' }, ts: { N: '2' }, amount: { N: '20' } } });
+    await putItem(store, { tableName: 'orders', item: { orderId: { S: 'o3' }, ts: { N: '3' }, amount: { N: '30' } } });
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  it('restored table exists with all backed-up items', () => {
-    const create = call(store, 'CreateBackup', { TableName: 'orders', BackupName: 'restore-src' });
+  it('restored table exists with all backed-up items', async () => {
+    const create = await call(store, 'CreateBackup', { TableName: 'orders', BackupName: 'restore-src' });
     const arn = create.body.BackupDetails.BackupArn;
-    const res = call(store, 'RestoreTableFromBackup', { TargetTableName: 'orders-restored', BackupArn: arn });
+    const res = await call(store, 'RestoreTableFromBackup', { TargetTableName: 'orders-restored', BackupArn: arn });
     expect(res.status).toBe(200);
     expect(res.body.TableDescription.TableName).toBe('orders-restored');
     expect(res.body.TableDescription.ItemCount).toBe(3);
@@ -226,11 +226,11 @@ describe('RestoreTableFromBackup — table reconstruction', () => {
     expect(ids).toEqual(['o1', 'o2', 'o3']);
   });
 
-  it('restoring to existing table name throws ResourceInUseException', () => {
-    const create = call(store, 'CreateBackup', { TableName: 'orders', BackupName: 'restore-conflict' });
+  it('restoring to existing table name throws ResourceInUseException', async () => {
+    const create = await call(store, 'CreateBackup', { TableName: 'orders', BackupName: 'restore-conflict' });
     const arn = create.body.BackupDetails.BackupArn;
     // Target name already exists (the source table is still around).
-    const res = call(store, 'RestoreTableFromBackup', { TargetTableName: 'orders', BackupArn: arn });
+    const res = await call(store, 'RestoreTableFromBackup', { TargetTableName: 'orders', BackupArn: arn });
     expect(res.status).toBe(400);
     expect(res.body.__type).toBe('ResourceInUseException');
   });
@@ -241,8 +241,8 @@ describe('RestoreTableToPointInTime — WAL replay', () => {
   let dir: string;
   let wal: WalManager;
 
-  beforeEach(() => {
-    store = makeStoreWithTable();
+  beforeEach(async () => {
+    store = await makeStoreWithTable();
     dir = tempDir();
     const r = attachRegistry(store, dir);
     wal = r.wal;
@@ -257,10 +257,10 @@ describe('RestoreTableToPointInTime — WAL replay', () => {
     // T0: write items 0-4 + record in WAL, take snapshot.
     for (let i = 0; i < 5; i++) {
       const item = { orderId: { S: `o${i}` }, ts: { N: '1' }, v: { N: String(i) } };
-      putItem(store, { tableName: 'orders', item });
+      await putItem(store, { tableName: 'orders', item });
       await wal.recordPut('orders', item);
     }
-    call(store, 'CreateBackup', { TableName: 'orders', BackupName: 'pitr-base' });
+    await call(store, 'CreateBackup', { TableName: 'orders', BackupName: 'pitr-base' });
 
     // T1: write items 5-9 — these should be visible at "now" but not at t0.
     const tBetween = Math.floor(Date.now() / 1000) + 1;
@@ -270,12 +270,12 @@ describe('RestoreTableToPointInTime — WAL replay', () => {
     await new Promise(r => setTimeout(r, 50));
     for (let i = 5; i < 10; i++) {
       const item = { orderId: { S: `o${i}` }, ts: { N: '1' }, v: { N: String(i) } };
-      putItem(store, { tableName: 'orders', item });
+      await putItem(store, { tableName: 'orders', item });
       await wal.recordPut('orders', item);
     }
 
     // Restore to "now" (latest) — should see all 10 items.
-    const res = call(store, 'RestoreTableToPointInTime', {
+    const res = await call(store, 'RestoreTableToPointInTime', {
       TargetTableName: 'orders-now',
       SourceTableName: 'orders',
       UseLatestRestorableTime: true,
@@ -295,10 +295,10 @@ describe('RestoreTableToPointInTime — WAL replay', () => {
     // wait so floor-to-second of "now" is strictly past the snapshot.
     for (let i = 0; i < 3; i++) {
       const item = { orderId: { S: `o${i}` }, ts: { N: '1' }, v: { N: String(i) } };
-      putItem(store, { tableName: 'orders', item });
+      await putItem(store, { tableName: 'orders', item });
       await wal.recordPut('orders', item);
     }
-    call(store, 'CreateBackup', { TableName: 'orders', BackupName: 'pitr-mid' });
+    await call(store, 'CreateBackup', { TableName: 'orders', BackupName: 'pitr-mid' });
     // Wait so the snapshot's ms timestamp is in a strictly earlier whole
     // second than `targetSeconds` (which uses `Math.floor(now/1000)`).
     await new Promise(r => setTimeout(r, 1100));
@@ -307,12 +307,12 @@ describe('RestoreTableToPointInTime — WAL replay', () => {
     await new Promise(r => setTimeout(r, 1100));
     for (let i = 3; i < 6; i++) {
       const item = { orderId: { S: `o${i}` }, ts: { N: '1' }, v: { N: String(i) } };
-      putItem(store, { tableName: 'orders', item });
+      await putItem(store, { tableName: 'orders', item });
       await wal.recordPut('orders', item);
     }
 
     // Restore to targetSeconds — should only have items 0-2 (snapshot + WAL ≤ target).
-    const res = call(store, 'RestoreTableToPointInTime', {
+    const res = await call(store, 'RestoreTableToPointInTime', {
       TargetTableName: 'orders-pit',
       SourceTableName: 'orders',
       RestoreDateTime: targetSeconds,
@@ -324,9 +324,9 @@ describe('RestoreTableToPointInTime — WAL replay', () => {
     expect(ids).toEqual(['o0', 'o1', 'o2']);
   });
 
-  it('errors when no snapshot precedes the requested point', () => {
+  it('errors when no snapshot precedes the requested point', async () => {
     // No snapshots taken yet — restoreToTimeSync surfaces an Error → 500.
-    const res = call(store, 'RestoreTableToPointInTime', {
+    const res = await call(store, 'RestoreTableToPointInTime', {
       TargetTableName: 'orders-pit',
       SourceTableName: 'orders',
       RestoreDateTime: Math.floor(Date.now() / 1000),
@@ -342,63 +342,63 @@ describe('Backup ops — error cases', () => {
   let store: ItemStore;
   let dir: string;
 
-  beforeEach(() => {
-    store = makeStoreWithTable();
+  beforeEach(async () => {
+    store = await makeStoreWithTable();
     dir = tempDir();
     attachRegistry(store, dir);
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  it('CreateBackup on missing source table → ResourceNotFoundException', () => {
-    const res = call(store, 'CreateBackup', { TableName: 'nope', BackupName: 'x' });
+  it('CreateBackup on missing source table → ResourceNotFoundException', async () => {
+    const res = await call(store, 'CreateBackup', { TableName: 'nope', BackupName: 'x' });
     expect(res.status).toBe(400);
     expect(res.body.__type).toBe('ResourceNotFoundException');
   });
 
-  it('DescribeBackup on unknown ARN → ResourceNotFoundException (BackupNotFound)', () => {
+  it('DescribeBackup on unknown ARN → ResourceNotFoundException (BackupNotFound)', async () => {
     const fakeArn = 'arn:aws:dynamodb:local:000000000000:table/orders/backup/snapshot-9999999999-zzz999';
-    const res = call(store, 'DescribeBackup', { BackupArn: fakeArn });
+    const res = await call(store, 'DescribeBackup', { BackupArn: fakeArn });
     expect(res.status).toBe(400);
     expect(res.body.__type).toBe('ResourceNotFoundException');
     expect(res.body.message).toContain('snapshot-9999999999-zzz999');
   });
 
-  it('DescribeBackup with malformed ARN → ValidationException', () => {
-    const res = call(store, 'DescribeBackup', { BackupArn: 'not-an-arn' });
+  it('DescribeBackup with malformed ARN → ValidationException', async () => {
+    const res = await call(store, 'DescribeBackup', { BackupArn: 'not-an-arn' });
     expect(res.status).toBe(400);
     expect(res.body.__type).toBe('ValidationException');
   });
 
-  it('DeleteBackup on unknown ARN → ResourceNotFoundException', () => {
+  it('DeleteBackup on unknown ARN → ResourceNotFoundException', async () => {
     const fakeArn = 'arn:aws:dynamodb:local:000000000000:table/orders/backup/snapshot-9999999999-zzz999';
-    const res = call(store, 'DeleteBackup', { BackupArn: fakeArn });
+    const res = await call(store, 'DeleteBackup', { BackupArn: fakeArn });
     expect(res.status).toBe(400);
     expect(res.body.__type).toBe('ResourceNotFoundException');
   });
 
-  it('CreateBackup with empty BackupName → ValidationException', () => {
-    const res = call(store, 'CreateBackup', { TableName: 'orders', BackupName: '' });
+  it('CreateBackup with empty BackupName → ValidationException', async () => {
+    const res = await call(store, 'CreateBackup', { TableName: 'orders', BackupName: '' });
     expect(res.status).toBe(400);
     expect(res.body.__type).toBe('ValidationException');
   });
 
-  it('ListBackups with negative Limit → ValidationException', () => {
-    const res = call(store, 'ListBackups', { Limit: -1 });
+  it('ListBackups with negative Limit → ValidationException', async () => {
+    const res = await call(store, 'ListBackups', { Limit: -1 });
     expect(res.status).toBe(400);
     expect(res.body.__type).toBe('ValidationException');
   });
 
-  it('RestoreTableFromBackup missing TargetTableName → ValidationException', () => {
-    const res = call(store, 'RestoreTableFromBackup', { BackupArn: 'arn:aws:dynamodb:local:000000000000:table/orders/backup/whatever' });
+  it('RestoreTableFromBackup missing TargetTableName → ValidationException', async () => {
+    const res = await call(store, 'RestoreTableFromBackup', { BackupArn: 'arn:aws:dynamodb:local:000000000000:table/orders/backup/whatever' });
     expect(res.status).toBe(400);
     expect(res.body.__type).toBe('ValidationException');
   });
 
-  it('RestoreTableToPointInTime without RestoreDateTime nor UseLatestRestorableTime → ValidationException', () => {
-    const res = call(store, 'RestoreTableToPointInTime', { TargetTableName: 'orders-pit', SourceTableName: 'orders' });
+  it('RestoreTableToPointInTime without RestoreDateTime nor UseLatestRestorableTime → ValidationException', async () => {
+    const res = await call(store, 'RestoreTableToPointInTime', { TargetTableName: 'orders-pit', SourceTableName: 'orders' });
     expect(res.status).toBe(400);
     expect(res.body.__type).toBe('ValidationException');
   });

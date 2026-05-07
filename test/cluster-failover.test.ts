@@ -3,9 +3,9 @@ import { MultiNodeCluster } from '../src/cluster/MultiNodeCluster';
 
 const NODES = ['node-0', 'node-1', 'node-2', 'node-3', 'node-4'];
 
-function makeCluster(nodes: string[] = NODES.slice(0, 3)): MultiNodeCluster {
+async function makeCluster(nodes: string[] = NODES.slice(0, 3)): Promise<MultiNodeCluster> {
   const c = new MultiNodeCluster({ nodes });
-  c.createTable({
+  await c.createTable({
     tableName: 'data',
     hashKey: { name: 'pk', type: 'S' },
     sortKey: { name: 'sk', type: 'S' },
@@ -13,9 +13,9 @@ function makeCluster(nodes: string[] = NODES.slice(0, 3)): MultiNodeCluster {
   return c;
 }
 
-function make5NodeCluster(): MultiNodeCluster {
+async function make5NodeCluster(): Promise<MultiNodeCluster> {
   const c = new MultiNodeCluster({ nodes: NODES });
-  c.createTable({
+  await c.createTable({
     tableName: 'data',
     hashKey: { name: 'pk', type: 'S' },
     sortKey: { name: 'sk', type: 'S' },
@@ -29,11 +29,11 @@ describe('MultiNodeCluster - Leader Failover', () => {
   describe('kill leader and verify new leader election', () => {
     let cluster: MultiNodeCluster;
 
-    beforeEach(() => {
-      cluster = makeCluster();
+    beforeEach(async () => {
+      cluster = await makeCluster();
     });
 
-    it('killing the leader elects a new leader', () => {
+    it('killing the leader elects a new leader', async () => {
       const originalLeader = cluster.leaderId;
       expect(originalLeader).toBe('node-0');
 
@@ -43,7 +43,7 @@ describe('MultiNodeCluster - Leader Failover', () => {
       expect(cluster.leaderId).toBe('node-1');
     });
 
-    it('new leader is the lowest-index live node', () => {
+    it('new leader is the lowest-index live node', async () => {
       cluster.killNode('node-0');
       expect(cluster.leaderId).toBe('node-1');
 
@@ -51,7 +51,7 @@ describe('MultiNodeCluster - Leader Failover', () => {
       expect(cluster.leaderId).toBe('node-2');
     });
 
-    it('election happens within 5ms (in-process)', () => {
+    it('election happens within 5ms (in-process)', async () => {
       const start = Date.now();
       cluster.killNode('node-0');
       const elapsed = Date.now() - start;
@@ -60,7 +60,7 @@ describe('MultiNodeCluster - Leader Failover', () => {
       expect(cluster.leaderId).toBe('node-1');
     });
 
-    it('election count increments on each leader change', () => {
+    it('election count increments on each leader change', async () => {
       const initial = cluster.electionCount();
       cluster.killNode('node-0');
       expect(cluster.electionCount()).toBe(initial + 1);
@@ -69,7 +69,7 @@ describe('MultiNodeCluster - Leader Failover', () => {
       expect(cluster.electionCount()).toBe(initial + 2);
     });
 
-    it('becameLeaderAt timestamp is set on the new leader', () => {
+    it('becameLeaderAt timestamp is set on the new leader', async () => {
       const before = Date.now();
       cluster.killNode('node-0');
       const after = Date.now();
@@ -80,14 +80,14 @@ describe('MultiNodeCluster - Leader Failover', () => {
       expect(newLeader.becameLeaderAt!).toBeLessThanOrEqual(after);
     });
 
-    it('5-node cluster: leader kill leaves 4 live nodes', () => {
-      const c5 = make5NodeCluster();
+    it('5-node cluster: leader kill leaves 4 live nodes', async () => {
+      const c5 = await make5NodeCluster();
       c5.killNode('node-0');
       expect(c5.getLiveNodes()).toHaveLength(4);
       expect(c5.leaderId).toBe('node-1');
     });
 
-    it('killing a non-leader node does not trigger election', () => {
+    it('killing a non-leader node does not trigger election', async () => {
       const electionsBefore = cluster.electionCount();
       cluster.killNode('node-2');
       expect(cluster.electionCount()).toBe(electionsBefore);
@@ -100,14 +100,14 @@ describe('MultiNodeCluster - Leader Failover', () => {
   describe('writes to new leader replicate to remaining followers', () => {
     let cluster: MultiNodeCluster;
 
-    beforeEach(() => {
-      cluster = makeCluster();
+    beforeEach(async () => {
+      cluster = await makeCluster();
     });
 
-    it('write after failover replicates to surviving nodes', () => {
+    it('write after failover replicates to surviving nodes', async () => {
       cluster.killNode('node-0');
 
-      cluster.put('data', { pk: { S: 'post-failover' }, sk: { S: 'a' }, v: { N: '1' } });
+      await cluster.put('data', { pk: { S: 'post-failover' }, sk: { S: 'a' }, v: { N: '1' } });
 
       const liveNodes = cluster.getLiveNodes();
       expect(liveNodes).toHaveLength(2);
@@ -119,11 +119,11 @@ describe('MultiNodeCluster - Leader Failover', () => {
       }
     });
 
-    it('many writes after failover all replicate', () => {
+    it('many writes after failover all replicate', async () => {
       cluster.killNode('node-0');
 
       for (let i = 0; i < 500; i++) {
-        cluster.put('data', {
+        await cluster.put('data', {
           pk: { S: `after-fail-${i}` },
           sk: { S: 'meta' },
           val: { N: String(i) },
@@ -139,17 +139,17 @@ describe('MultiNodeCluster - Leader Failover', () => {
       }
     });
 
-    it('writes before and after failover are all preserved', () => {
+    it('writes before and after failover are all preserved', async () => {
       // Write before failover
       for (let i = 0; i < 100; i++) {
-        cluster.put('data', { pk: { S: `pre-${i}` }, sk: { S: 'v' }, v: { N: String(i) } });
+        await cluster.put('data', { pk: { S: `pre-${i}` }, sk: { S: 'v' }, v: { N: String(i) } });
       }
 
       cluster.killNode('node-0');
 
       // Write after failover
       for (let i = 0; i < 100; i++) {
-        cluster.put('data', { pk: { S: `post-${i}` }, sk: { S: 'v' }, v: { N: String(i + 100) } });
+        await cluster.put('data', { pk: { S: `post-${i}` }, sk: { S: 'v' }, v: { N: String(i + 100) } });
       }
 
       // Verify all writes on live nodes
@@ -161,12 +161,12 @@ describe('MultiNodeCluster - Leader Failover', () => {
       }
     });
 
-    it('consistent read works on new leader after failover', () => {
+    it('consistent read works on new leader after failover', async () => {
       cluster.killNode('node-0');
 
-      cluster.put('data', { pk: { S: 'cr-test' }, sk: { S: 'x' }, v: { S: 'consistent' } });
+      await cluster.put('data', { pk: { S: 'cr-test' }, sk: { S: 'x' }, v: { S: 'consistent' } });
 
-      const result = cluster.get('data', { pk: { S: 'cr-test' }, sk: { S: 'x' } }, true);
+      const result = await cluster.get('data', { pk: { S: 'cr-test' }, sk: { S: 'x' } }, true);
       expect(result).toBeDefined();
       expect(result!.v).toEqual({ S: 'consistent' });
     });
@@ -177,25 +177,25 @@ describe('MultiNodeCluster - Leader Failover', () => {
   describe('old leader rejoins and catches up', () => {
     let cluster: MultiNodeCluster;
 
-    beforeEach(() => {
-      cluster = makeCluster();
+    beforeEach(async () => {
+      cluster = await makeCluster();
     });
 
-    it('revived node catches up with all writes made during downtime', () => {
+    it('revived node catches up with all writes made during downtime', async () => {
       // Write before kill
       for (let i = 0; i < 50; i++) {
-        cluster.put('data', { pk: { S: `before-${i}` }, sk: { S: 'v' }, v: { N: String(i) } });
+        await cluster.put('data', { pk: { S: `before-${i}` }, sk: { S: 'v' }, v: { N: String(i) } });
       }
 
       cluster.killNode('node-0');
 
       // Write during downtime
       for (let i = 0; i < 50; i++) {
-        cluster.put('data', { pk: { S: `during-${i}` }, sk: { S: 'v' }, v: { N: String(i + 50) } });
+        await cluster.put('data', { pk: { S: `during-${i}` }, sk: { S: 'v' }, v: { N: String(i + 50) } });
       }
 
       // Revive old leader
-      cluster.reviveNode('node-0');
+      await cluster.reviveNode('node-0');
 
       const revivedNode = cluster.getNode('node-0')!;
 
@@ -206,19 +206,19 @@ describe('MultiNodeCluster - Leader Failover', () => {
       }
     });
 
-    it('revived node has exactly the same data as leader', () => {
+    it('revived node has exactly the same data as leader', async () => {
       for (let i = 0; i < 200; i++) {
-        cluster.put('data', { pk: { S: `item-${i}` }, sk: { S: 'v' }, v: { N: String(i) } });
+        await cluster.put('data', { pk: { S: `item-${i}` }, sk: { S: 'v' }, v: { N: String(i) } });
       }
 
       cluster.killNode('node-2');
 
       // More writes while node-2 is down
       for (let i = 200; i < 400; i++) {
-        cluster.put('data', { pk: { S: `item-${i}` }, sk: { S: 'v' }, v: { N: String(i) } });
+        await cluster.put('data', { pk: { S: `item-${i}` }, sk: { S: 'v' }, v: { N: String(i) } });
       }
 
-      cluster.reviveNode('node-2');
+      await cluster.reviveNode('node-2');
 
       const leader = cluster.leaderNode;
       const revived = cluster.getNode('node-2')!;
@@ -230,31 +230,31 @@ describe('MultiNodeCluster - Leader Failover', () => {
       expect(revivedItems.length).toBe(400);
     });
 
-    it('revived node can serve eventual reads correctly', () => {
-      cluster.put('data', { pk: { S: 'read-test' }, sk: { S: 'v' }, v: { S: 'hello' } });
+    it('revived node can serve eventual reads correctly', async () => {
+      await cluster.put('data', { pk: { S: 'read-test' }, sk: { S: 'v' }, v: { S: 'hello' } });
       cluster.killNode('node-2');
 
-      cluster.put('data', { pk: { S: 'read-test' }, sk: { S: 'v' }, v: { S: 'updated-while-dead' } });
+      await cluster.put('data', { pk: { S: 'read-test' }, sk: { S: 'v' }, v: { S: 'updated-while-dead' } });
 
-      cluster.reviveNode('node-2');
+      await cluster.reviveNode('node-2');
 
       const revived = cluster.getNode('node-2')!;
       const item = revived.store.get('data', { pk: { S: 'read-test' }, sk: { S: 'v' } });
       expect(item!.v).toEqual({ S: 'updated-while-dead' });
     });
 
-    it('multiple nodes revived all catch up fully', () => {
-      cluster.put('data', { pk: { S: 'base' }, sk: { S: 'v' }, v: { N: '1' } });
+    it('multiple nodes revived all catch up fully', async () => {
+      await cluster.put('data', { pk: { S: 'base' }, sk: { S: 'v' }, v: { N: '1' } });
 
       cluster.killNode('node-1');
       cluster.killNode('node-2');
 
       // Write with only leader alive
-      cluster.put('data', { pk: { S: 'solo-write' }, sk: { S: 'v' }, v: { N: '42' } });
+      await cluster.put('data', { pk: { S: 'solo-write' }, sk: { S: 'v' }, v: { N: '42' } });
 
       // Revive both
-      cluster.reviveNode('node-1');
-      cluster.reviveNode('node-2');
+      await cluster.reviveNode('node-1');
+      await cluster.reviveNode('node-2');
 
       for (const nodeId of ['node-1', 'node-2']) {
         const node = cluster.getNode(nodeId)!;
@@ -263,11 +263,11 @@ describe('MultiNodeCluster - Leader Failover', () => {
       }
     });
 
-    it('revived leader does not reclaim leadership', () => {
+    it('revived leader does not reclaim leadership', async () => {
       cluster.killNode('node-0');
       expect(cluster.leaderId).toBe('node-1');
 
-      cluster.reviveNode('node-0');
+      await cluster.reviveNode('node-0');
 
       // node-1 should remain leader (node-0 is just a follower now)
       expect(cluster.leaderId).toBe('node-1');
@@ -277,8 +277,8 @@ describe('MultiNodeCluster - Leader Failover', () => {
   // ─── Rapid Leader Changes ─────────────────────────────────────────────────
 
   describe('rapid leader changes', () => {
-    it('three consecutive leader kills in 5-node cluster', () => {
-      const c5 = make5NodeCluster();
+    it('three consecutive leader kills in 5-node cluster', async () => {
+      const c5 = await make5NodeCluster();
 
       c5.killNode('node-0');
       expect(c5.leaderId).toBe('node-1');
@@ -290,7 +290,7 @@ describe('MultiNodeCluster - Leader Failover', () => {
       expect(c5.leaderId).toBe('node-3');
 
       // Still operational
-      c5.put('data', { pk: { S: 'survived' }, sk: { S: 'v' }, v: { S: 'yes' } });
+      await c5.put('data', { pk: { S: 'survived' }, sk: { S: 'v' }, v: { S: 'yes' } });
 
       for (const node of c5.getLiveNodes()) {
         const item = node.store.get('data', { pk: { S: 'survived' }, sk: { S: 'v' } });
@@ -298,19 +298,19 @@ describe('MultiNodeCluster - Leader Failover', () => {
       }
     });
 
-    it('kill-revive-kill cycle: data integrity maintained', () => {
-      const cluster = makeCluster();
+    it('kill-revive-kill cycle: data integrity maintained', async () => {
+      const cluster = await makeCluster();
 
-      cluster.put('data', { pk: { S: 'cycle-1' }, sk: { S: 'v' }, v: { N: '1' } });
+      await cluster.put('data', { pk: { S: 'cycle-1' }, sk: { S: 'v' }, v: { N: '1' } });
       cluster.killNode('node-0');
 
-      cluster.put('data', { pk: { S: 'cycle-2' }, sk: { S: 'v' }, v: { N: '2' } });
-      cluster.reviveNode('node-0');
+      await cluster.put('data', { pk: { S: 'cycle-2' }, sk: { S: 'v' }, v: { N: '2' } });
+      await cluster.reviveNode('node-0');
 
-      cluster.put('data', { pk: { S: 'cycle-3' }, sk: { S: 'v' }, v: { N: '3' } });
+      await cluster.put('data', { pk: { S: 'cycle-3' }, sk: { S: 'v' }, v: { N: '3' } });
       cluster.killNode('node-1');
 
-      cluster.put('data', { pk: { S: 'cycle-4' }, sk: { S: 'v' }, v: { N: '4' } });
+      await cluster.put('data', { pk: { S: 'cycle-4' }, sk: { S: 'v' }, v: { N: '4' } });
 
       // Verify on live nodes
       for (const node of cluster.getLiveNodes()) {
@@ -322,13 +322,13 @@ describe('MultiNodeCluster - Leader Failover', () => {
       }
     });
 
-    it('rapid failover with writes between each election', () => {
-      const c5 = make5NodeCluster();
+    it('rapid failover with writes between each election', async () => {
+      const c5 = await make5NodeCluster();
 
       for (let round = 0; round < 4; round++) {
         // Write some data
         for (let i = 0; i < 10; i++) {
-          c5.put('data', {
+          await c5.put('data', {
             pk: { S: `round-${round}-item-${i}` },
             sk: { S: 'v' },
             v: { N: String(round * 10 + i) },
@@ -357,12 +357,12 @@ describe('MultiNodeCluster - Leader Failover', () => {
   // ─── No Data Loss During Failover ─────────────────────────────────────────
 
   describe('no data loss during failover', () => {
-    it('all acknowledged writes before failure are preserved', () => {
-      const cluster = makeCluster();
+    it('all acknowledged writes before failure are preserved', async () => {
+      const cluster = await makeCluster();
 
       // Write 1000 items (all acknowledged)
       for (let i = 0; i < 1000; i++) {
-        const result = cluster.put('data', {
+        const result = await cluster.put('data', {
           pk: { S: `ack-${i}` },
           sk: { S: 'v' },
           val: { N: String(i) },
@@ -376,61 +376,61 @@ describe('MultiNodeCluster - Leader Failover', () => {
 
       // All 1000 items must be readable on the new leader
       for (let i = 0; i < 1000; i++) {
-        const item = cluster.get('data', { pk: { S: `ack-${i}` }, sk: { S: 'v' } }, true);
+        const item = await cluster.get('data', { pk: { S: `ack-${i}` }, sk: { S: 'v' } }, true);
         expect(item).toBeDefined();
         expect(item!.val).toEqual({ N: String(i) });
       }
     });
 
-    it('data written to multiple tables survives failover', () => {
-      const cluster = makeCluster();
-      cluster.createTable({
+    it('data written to multiple tables survives failover', async () => {
+      const cluster = await makeCluster();
+      await cluster.createTable({
         tableName: 'secondary',
         hashKey: { name: 'id', type: 'S' },
       });
 
       for (let i = 0; i < 100; i++) {
-        cluster.put('data', { pk: { S: `d-${i}` }, sk: { S: 'v' }, v: { N: String(i) } });
-        cluster.put('secondary', { id: { S: `s-${i}` }, val: { S: `data-${i}` } });
+        await cluster.put('data', { pk: { S: `d-${i}` }, sk: { S: 'v' }, v: { N: String(i) } });
+        await cluster.put('secondary', { id: { S: `s-${i}` }, val: { S: `data-${i}` } });
       }
 
       cluster.killNode('node-0');
 
       for (let i = 0; i < 100; i++) {
-        expect(cluster.get('data', { pk: { S: `d-${i}` }, sk: { S: 'v' } }, true)).toBeDefined();
-        expect(cluster.get('secondary', { id: { S: `s-${i}` } }, true)).toBeDefined();
+        expect(await cluster.get('data', { pk: { S: `d-${i}` }, sk: { S: 'v' } }, true)).toBeDefined();
+        expect(await cluster.get('secondary', { id: { S: `s-${i}` } }, true)).toBeDefined();
       }
     });
 
-    it('overwrites are preserved correctly after failover', () => {
-      const cluster = makeCluster();
+    it('overwrites are preserved correctly after failover', async () => {
+      const cluster = await makeCluster();
 
       // Write initial values
       for (let i = 0; i < 50; i++) {
-        cluster.put('data', { pk: { S: `ow-${i}` }, sk: { S: 'v' }, version: { N: '1' } });
+        await cluster.put('data', { pk: { S: `ow-${i}` }, sk: { S: 'v' }, version: { N: '1' } });
       }
 
       // Overwrite with version 2
       for (let i = 0; i < 50; i++) {
-        cluster.put('data', { pk: { S: `ow-${i}` }, sk: { S: 'v' }, version: { N: '2' } });
+        await cluster.put('data', { pk: { S: `ow-${i}` }, sk: { S: 'v' }, version: { N: '2' } });
       }
 
       cluster.killNode('node-0');
 
       // Should see version 2, not version 1
       for (let i = 0; i < 50; i++) {
-        const item = cluster.get('data', { pk: { S: `ow-${i}` }, sk: { S: 'v' } }, true);
+        const item = await cluster.get('data', { pk: { S: `ow-${i}` }, sk: { S: 'v' } }, true);
         expect(item!.version).toEqual({ N: '2' });
       }
     });
 
-    it('failover during sequential writes: all committed writes preserved', () => {
-      const c5 = make5NodeCluster();
+    it('failover during sequential writes: all committed writes preserved', async () => {
+      const c5 = await make5NodeCluster();
       const committedIds: string[] = [];
 
       for (let i = 0; i < 500; i++) {
         const id = `seq-${i}`;
-        c5.put('data', { pk: { S: id }, sk: { S: 'v' }, v: { N: String(i) } });
+        await c5.put('data', { pk: { S: id }, sk: { S: 'v' }, v: { N: String(i) } });
         committedIds.push(id);
 
         // Kill leader at item 250
@@ -441,7 +441,7 @@ describe('MultiNodeCluster - Leader Failover', () => {
 
       // All committed writes should be readable
       for (const id of committedIds) {
-        const item = c5.get('data', { pk: { S: id }, sk: { S: 'v' } }, true);
+        const item = await c5.get('data', { pk: { S: id }, sk: { S: 'v' } }, true);
         expect(item).toBeDefined();
       }
     });

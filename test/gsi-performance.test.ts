@@ -18,9 +18,9 @@ describe('GSI Performance (B1)', () => {
   const TARGET_CUSTOMER = 'customer-42';
   const EXPECTED_MATCH_COUNT = 100;
 
-  beforeAll(() => {
+  beforeAll(async () => {
     store = new ItemStore();
-    createTable(store, {
+    await createTable(store, {
       tableName: TABLE_NAME,
       hashKey: { name: 'orderId', type: 'S' },
       gsis: [
@@ -57,8 +57,8 @@ describe('GSI Performance (B1)', () => {
     }
   });
 
-  it('GSI query on 100k items returns correct results', () => {
-    const out = query(store, {
+  it('GSI query on 100k items returns correct results', async () => {
+    const out = await query(store, {
       tableName: TABLE_NAME,
       indexName: 'by-customer',
       keyConditionExpression: 'customerId = :c',
@@ -72,9 +72,9 @@ describe('GSI Performance (B1)', () => {
     }
   });
 
-  it('GSI query on 100k items completes in <10ms', () => {
+  it('GSI query on 100k items completes in <10ms', async () => {
     // Warm up
-    query(store, {
+    await query(store, {
       tableName: TABLE_NAME,
       indexName: 'by-customer',
       keyConditionExpression: 'customerId = :c',
@@ -85,7 +85,7 @@ describe('GSI Performance (B1)', () => {
     const iterations = 10;
     const start = performance.now();
     for (let i = 0; i < iterations; i++) {
-      query(store, {
+      await query(store, {
         tableName: TABLE_NAME,
         indexName: 'by-customer',
         keyConditionExpression: 'customerId = :c',
@@ -99,10 +99,10 @@ describe('GSI Performance (B1)', () => {
     expect(avgMs).toBeLessThan(10);
   });
 
-  it('GSI query is significantly faster than full table scan', () => {
+  it('GSI query is significantly faster than full table scan', async () => {
     // GSI query (O(log n) range scan)
     const gsiStart = performance.now();
-    const gsiResult = query(store, {
+    const gsiResult = await query(store, {
       tableName: TABLE_NAME,
       indexName: 'by-customer',
       keyConditionExpression: 'customerId = :c',
@@ -124,8 +124,8 @@ describe('GSI Performance (B1)', () => {
     console.log(`GSI query: ${gsiTime.toFixed(2)}ms, Full scan: ${scanTime.toFixed(2)}ms, Speedup: ${(scanTime / gsiTime).toFixed(1)}x`);
   });
 
-  it('GSI sort key ordering is correct', () => {
-    const out = query(store, {
+  it('GSI sort key ordering is correct', async () => {
+    const out = await query(store, {
       tableName: TABLE_NAME,
       indexName: 'by-customer',
       keyConditionExpression: 'customerId = :c',
@@ -138,7 +138,7 @@ describe('GSI Performance (B1)', () => {
     expect(dates).toEqual(sorted);
   });
 
-  it('GSI key change removes old entry and adds new entry', () => {
+  it('GSI key change removes old entry and adds new entry', async () => {
     // Move an order from TARGET_CUSTOMER to a different customer
     const movedOrderId = 'order-000000';
     store.put(TABLE_NAME, {
@@ -151,7 +151,7 @@ describe('GSI Performance (B1)', () => {
     });
 
     // TARGET_CUSTOMER should have one fewer item
-    const out = query(store, {
+    const out = await query(store, {
       tableName: TABLE_NAME,
       indexName: 'by-customer',
       keyConditionExpression: 'customerId = :c',
@@ -160,7 +160,7 @@ describe('GSI Performance (B1)', () => {
     expect(out.items.length).toBe(EXPECTED_MATCH_COUNT - 1);
 
     // New customer should have the item
-    const newOut = query(store, {
+    const newOut = await query(store, {
       tableName: TABLE_NAME,
       indexName: 'by-customer',
       keyConditionExpression: 'customerId = :c',
@@ -170,11 +170,11 @@ describe('GSI Performance (B1)', () => {
     expect(newOut.items[0]['orderId']).toEqual({ S: movedOrderId });
   });
 
-  it('delete propagates to GSI', () => {
+  it('delete propagates to GSI', async () => {
     // Delete an item and verify it's removed from GSI
     store.delete(TABLE_NAME, { orderId: { S: 'order-000001' } });
 
-    const out = query(store, {
+    const out = await query(store, {
       tableName: TABLE_NAME,
       indexName: 'by-customer',
       keyConditionExpression: 'customerId = :c',
@@ -184,9 +184,9 @@ describe('GSI Performance (B1)', () => {
     expect(out.items.length).toBe(EXPECTED_MATCH_COUNT - 2);
   });
 
-  it('multiple GSIs all updated on single write', () => {
+  it('multiple GSIs all updated on single write', async () => {
     // Query the status GSI
-    const statusOut = query(store, {
+    const statusOut = await query(store, {
       tableName: TABLE_NAME,
       indexName: 'by-status',
       keyConditionExpression: 'status = :s',
@@ -204,20 +204,20 @@ describe('GSI Performance (B1)', () => {
     expect(statusOut.items[0]['status']).toBeDefined();
   });
 
-  it('O(log n) scaling: query time does not grow linearly with table size', () => {
+  it('O(log n) scaling: query time does not grow linearly with table size', async () => {
     // Compare query times at different table sizes (using a second table)
     const smallTable = 'perf-small';
     const largeTable = 'perf-large';
 
     const smallStore = new ItemStore();
-    createTable(smallStore, {
+    await createTable(smallStore, {
       tableName: smallTable,
       hashKey: { name: 'id', type: 'S' },
       gsis: [{ indexName: 'by-group', hashKey: { name: 'group', type: 'S' }, projection: 'ALL' }],
     });
 
     const largeStore = new ItemStore();
-    createTable(largeStore, {
+    await createTable(largeStore, {
       tableName: largeTable,
       hashKey: { name: 'id', type: 'S' },
       gsis: [{ indexName: 'by-group', hashKey: { name: 'group', type: 'S' }, projection: 'ALL' }],
@@ -242,7 +242,7 @@ describe('GSI Performance (B1)', () => {
     const smallIterations = 50;
     const smallStart = performance.now();
     for (let i = 0; i < smallIterations; i++) {
-      query(smallStore, {
+      await query(smallStore, {
         tableName: smallTable,
         indexName: 'by-group',
         keyConditionExpression: 'group = :g',
@@ -253,7 +253,7 @@ describe('GSI Performance (B1)', () => {
 
     const largeStart = performance.now();
     for (let i = 0; i < smallIterations; i++) {
-      query(largeStore, {
+      await query(largeStore, {
         tableName: largeTable,
         indexName: 'by-group',
         keyConditionExpression: 'group = :g',

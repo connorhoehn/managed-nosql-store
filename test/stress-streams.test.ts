@@ -34,8 +34,8 @@ function getAllRecords(tableName: string) {
 }
 
 describe('Write 1000+ items, verify stream captures all events in order', () => {
-  beforeEach(() => {
-    createTable(store, {
+  beforeEach(async () => {
+    await createTable(store, {
       tableName: 'stream-stress',
       hashKey: { name: 'pk', type: 'S' },
       sortKey: { name: 'sk', type: 'S' },
@@ -43,9 +43,9 @@ describe('Write 1000+ items, verify stream captures all events in order', () => 
     });
   });
 
-  it('1000 inserts produce 1000 INSERT events in order', () => {
+  it('1000 inserts produce 1000 INSERT events in order', async () => {
     for (let i = 0; i < 1000; i++) {
-      putItem(store, {
+      await putItem(store, {
         tableName: 'stream-stress',
         item: { pk: { S: 'bulk' }, sk: { S: `item${i.toString().padStart(4, '0')}` }, idx: { N: String(i) } },
       });
@@ -67,16 +67,16 @@ describe('Write 1000+ items, verify stream captures all events in order', () => 
     }
   });
 
-  it('500 updates produce INSERT + 500 MODIFY events', () => {
+  it('500 updates produce INSERT + 500 MODIFY events', async () => {
     // Create item first
-    putItem(store, {
+    await putItem(store, {
       tableName: 'stream-stress',
       item: { pk: { S: 'hot' }, sk: { S: 'target' }, counter: { N: '0' } },
     });
 
     // 500 updates to same item
     for (let i = 1; i <= 500; i++) {
-      updateItem(store, {
+      await updateItem(store, {
         tableName: 'stream-stress',
         key: { pk: { S: 'hot' }, sk: { S: 'target' } },
         updateExpression: 'SET counter = :v',
@@ -100,10 +100,10 @@ describe('Write 1000+ items, verify stream captures all events in order', () => 
     }
   });
 
-  it('mixed insert/update/delete operations — event types correct', () => {
+  it('mixed insert/update/delete operations — event types correct', async () => {
     // Phase 1: Insert 200 items
     for (let i = 0; i < 200; i++) {
-      putItem(store, {
+      await putItem(store, {
         tableName: 'stream-stress',
         item: { pk: { S: 'mixed' }, sk: { S: `item${i.toString().padStart(3, '0')}` }, val: { N: String(i) } },
       });
@@ -111,7 +111,7 @@ describe('Write 1000+ items, verify stream captures all events in order', () => 
 
     // Phase 2: Update 100 of them
     for (let i = 0; i < 100; i++) {
-      updateItem(store, {
+      await updateItem(store, {
         tableName: 'stream-stress',
         key: { pk: { S: 'mixed' }, sk: { S: `item${i.toString().padStart(3, '0')}` } },
         updateExpression: 'SET val = :v',
@@ -121,7 +121,7 @@ describe('Write 1000+ items, verify stream captures all events in order', () => 
 
     // Phase 3: Delete 50 of them
     for (let i = 0; i < 50; i++) {
-      deleteItem(store, {
+      await deleteItem(store, {
         tableName: 'stream-stress',
         key: { pk: { S: 'mixed' }, sk: { S: `item${i.toString().padStart(3, '0')}` } },
       });
@@ -151,12 +151,12 @@ describe('Write 1000+ items, verify stream captures all events in order', () => 
     expect(firstModifySeq).toBeGreaterThan(lastInsertSeq);
   });
 
-  it('overwrite (PUT existing item) produces MODIFY event', () => {
-    putItem(store, {
+  it('overwrite (PUT existing item) produces MODIFY event', async () => {
+    await putItem(store, {
       tableName: 'stream-stress',
       item: { pk: { S: 'overwrite' }, sk: { S: '1' }, val: { S: 'first' } },
     });
-    putItem(store, {
+    await putItem(store, {
       tableName: 'stream-stress',
       item: { pk: { S: 'overwrite' }, sk: { S: '1' }, val: { S: 'second' } },
     });
@@ -169,16 +169,16 @@ describe('Write 1000+ items, verify stream captures all events in order', () => 
 });
 
 describe('Verify OLD_IMAGE and NEW_IMAGE are correct for every mutation', () => {
-  beforeEach(() => {
-    createTable(store, {
+  beforeEach(async () => {
+    await createTable(store, {
       tableName: 'images',
       hashKey: { name: 'id', type: 'S' },
       streamEnabled: true,
     });
   });
 
-  it('INSERT: NewImage is full item, OldImage is undefined', () => {
-    putItem(store, {
+  it('INSERT: NewImage is full item, OldImage is undefined', async () => {
+    await putItem(store, {
       tableName: 'images',
       item: { id: { S: 'i1' }, name: { S: 'Alice' }, age: { N: '30' } },
     });
@@ -192,12 +192,12 @@ describe('Verify OLD_IMAGE and NEW_IMAGE are correct for every mutation', () => 
     expect(records[0].dynamodb.OldImage).toBeUndefined();
   });
 
-  it('MODIFY: OldImage is previous state, NewImage is new state', () => {
-    putItem(store, {
+  it('MODIFY: OldImage is previous state, NewImage is new state', async () => {
+    await putItem(store, {
       tableName: 'images',
       item: { id: { S: 'i2' }, name: { S: 'Bob' }, score: { N: '10' } },
     });
-    updateItem(store, {
+    await updateItem(store, {
       tableName: 'images',
       key: { id: { S: 'i2' } },
       updateExpression: 'SET score = :v, email = :e',
@@ -219,12 +219,12 @@ describe('Verify OLD_IMAGE and NEW_IMAGE are correct for every mutation', () => 
     expect(modify!.dynamodb.NewImage?.['email']).toEqual({ S: 'bob@test.com' });
   });
 
-  it('REMOVE: OldImage is previous state, NewImage is undefined', () => {
-    putItem(store, {
+  it('REMOVE: OldImage is previous state, NewImage is undefined', async () => {
+    await putItem(store, {
       tableName: 'images',
       item: { id: { S: 'i3' }, data: { S: 'to-delete' } },
     });
-    deleteItem(store, {
+    await deleteItem(store, {
       tableName: 'images',
       key: { id: { S: 'i3' } },
     });
@@ -237,14 +237,14 @@ describe('Verify OLD_IMAGE and NEW_IMAGE are correct for every mutation', () => 
     expect(remove!.dynamodb.NewImage).toBeUndefined();
   });
 
-  it('multiple sequential updates — each MODIFY has correct old/new pair', () => {
-    putItem(store, {
+  it('multiple sequential updates — each MODIFY has correct old/new pair', async () => {
+    await putItem(store, {
       tableName: 'images',
       item: { id: { S: 'seq' }, version: { N: '0' } },
     });
 
     for (let v = 1; v <= 20; v++) {
-      updateItem(store, {
+      await updateItem(store, {
         tableName: 'images',
         key: { id: { S: 'seq' } },
         updateExpression: 'SET version = :v',
@@ -263,12 +263,12 @@ describe('Verify OLD_IMAGE and NEW_IMAGE are correct for every mutation', () => 
     }
   });
 
-  it('overwrite via PUT — OldImage is old item, NewImage is new item', () => {
-    putItem(store, {
+  it('overwrite via PUT — OldImage is old item, NewImage is new item', async () => {
+    await putItem(store, {
       tableName: 'images',
       item: { id: { S: 'ow' }, val: { S: 'v1' }, extra: { N: '42' } },
     });
-    putItem(store, {
+    await putItem(store, {
       tableName: 'images',
       item: { id: { S: 'ow' }, val: { S: 'v2' } }, // No extra attribute
     });
@@ -290,8 +290,8 @@ describe('TTL deletions appear in stream', () => {
     if (sweeper) sweeper.stop();
   });
 
-  it('TTL-expired items generate REMOVE events in stream', () => {
-    createTable(store, {
+  it('TTL-expired items generate REMOVE events in stream', async () => {
+    await createTable(store, {
       tableName: 'ttl-stream',
       hashKey: { name: 'id', type: 'S' },
       ttlAttribute: 'expiresAt',
@@ -303,7 +303,7 @@ describe('TTL deletions appear in stream', () => {
 
     // Insert 50 items that are already expired
     for (let i = 0; i < 50; i++) {
-      putItem(store, {
+      await putItem(store, {
         tableName: 'ttl-stream',
         item: { id: { S: `expired${i}` }, expiresAt: { N: String(past) }, data: { S: `data${i}` } },
       });
@@ -311,7 +311,7 @@ describe('TTL deletions appear in stream', () => {
 
     // Insert 20 items that are NOT expired
     for (let i = 0; i < 20; i++) {
-      putItem(store, {
+      await putItem(store, {
         tableName: 'ttl-stream',
         item: { id: { S: `active${i}` }, expiresAt: { N: String(now + 3600) }, data: { S: `alive${i}` } },
       });
@@ -319,7 +319,7 @@ describe('TTL deletions appear in stream', () => {
 
     // Sweep
     sweeper = new TTLSweeper(store, { sweepIntervalMs: 300000 });
-    sweeper.sweepNow();
+    await sweeper.sweepNow();
 
     const records = getAllRecords('ttl-stream');
 
@@ -338,8 +338,8 @@ describe('TTL deletions appear in stream', () => {
     }
   });
 
-  it('TTL deletion REMOVE event has correct OldImage', () => {
-    createTable(store, {
+  it('TTL deletion REMOVE event has correct OldImage', async () => {
+    await createTable(store, {
       tableName: 'ttl-image',
       hashKey: { name: 'id', type: 'S' },
       ttlAttribute: 'expiry',
@@ -347,13 +347,13 @@ describe('TTL deletions appear in stream', () => {
     });
 
     const now = Math.floor(Date.now() / 1000);
-    putItem(store, {
+    await putItem(store, {
       tableName: 'ttl-image',
       item: { id: { S: 'ttl1' }, expiry: { N: String(now - 100) }, payload: { S: 'important' }, score: { N: '99' } },
     });
 
     sweeper = new TTLSweeper(store, { sweepIntervalMs: 300000 });
-    sweeper.sweepNow();
+    await sweeper.sweepNow();
 
     const records = getAllRecords('ttl-image');
     const remove = records.find(r => r.eventName === 'REMOVE');
@@ -365,8 +365,8 @@ describe('TTL deletions appear in stream', () => {
 });
 
 describe('Stream after GSI key changes', () => {
-  beforeEach(() => {
-    createTable(store, {
+  beforeEach(async () => {
+    await createTable(store, {
       tableName: 'gsi-stream',
       hashKey: { name: 'pk', type: 'S' },
       sortKey: { name: 'sk', type: 'S' },
@@ -380,14 +380,14 @@ describe('Stream after GSI key changes', () => {
     });
   });
 
-  it('changing GSI hash key produces MODIFY event with correct images', () => {
-    putItem(store, {
+  it('changing GSI hash key produces MODIFY event with correct images', async () => {
+    await putItem(store, {
       tableName: 'gsi-stream',
       item: { pk: { S: 'item1' }, sk: { S: 'v1' }, status: { S: 'pending' }, updatedAt: { S: '2026-01-01' } },
     });
 
     // Change the GSI key (status)
-    updateItem(store, {
+    await updateItem(store, {
       tableName: 'gsi-stream',
       key: { pk: { S: 'item1' }, sk: { S: 'v1' } },
       updateExpression: 'SET #s = :new, updatedAt = :d',
@@ -404,7 +404,7 @@ describe('Stream after GSI key changes', () => {
     expect(modify.dynamodb.NewImage?.['status']).toEqual({ S: 'active' });
 
     // GSI should reflect the change
-    const pendingResults = query(store, {
+    const pendingResults = await query(store, {
       tableName: 'gsi-stream',
       indexName: 'status-index',
       keyConditionExpression: 'status = :s',
@@ -412,7 +412,7 @@ describe('Stream after GSI key changes', () => {
     });
     expect(pendingResults.items).toHaveLength(0);
 
-    const activeResults = query(store, {
+    const activeResults = await query(store, {
       tableName: 'gsi-stream',
       indexName: 'status-index',
       keyConditionExpression: 'status = :s',
@@ -421,10 +421,10 @@ describe('Stream after GSI key changes', () => {
     expect(activeResults.items).toHaveLength(1);
   });
 
-  it('bulk GSI key changes — all reflected in stream and GSI', () => {
+  it('bulk GSI key changes — all reflected in stream and GSI', async () => {
     // Insert 100 items all with status=pending
     for (let i = 0; i < 100; i++) {
-      putItem(store, {
+      await putItem(store, {
         tableName: 'gsi-stream',
         item: {
           pk: { S: `bulk${i}` },
@@ -437,7 +437,7 @@ describe('Stream after GSI key changes', () => {
 
     // Move first 60 to status=active
     for (let i = 0; i < 60; i++) {
-      updateItem(store, {
+      await updateItem(store, {
         tableName: 'gsi-stream',
         key: { pk: { S: `bulk${i}` }, sk: { S: 'v1' } },
         updateExpression: 'SET #s = :new',
@@ -450,7 +450,7 @@ describe('Stream after GSI key changes', () => {
     expect(records).toHaveLength(160); // 100 INSERT + 60 MODIFY
 
     // GSI should have 40 pending and 60 active
-    const pending = query(store, {
+    const pending = await query(store, {
       tableName: 'gsi-stream',
       indexName: 'status-index',
       keyConditionExpression: 'status = :s',
@@ -458,7 +458,7 @@ describe('Stream after GSI key changes', () => {
     });
     expect(pending.items).toHaveLength(40);
 
-    const active = query(store, {
+    const active = await query(store, {
       tableName: 'gsi-stream',
       indexName: 'status-index',
       keyConditionExpression: 'status = :s',
@@ -467,13 +467,13 @@ describe('Stream after GSI key changes', () => {
     expect(active.items).toHaveLength(60);
   });
 
-  it('deleting item with GSI key — stream shows REMOVE, GSI entry gone', () => {
-    putItem(store, {
+  it('deleting item with GSI key — stream shows REMOVE, GSI entry gone', async () => {
+    await putItem(store, {
       tableName: 'gsi-stream',
       item: { pk: { S: 'del-gsi' }, sk: { S: 'v1' }, status: { S: 'active' }, updatedAt: { S: '2026-01-01' } },
     });
 
-    deleteItem(store, {
+    await deleteItem(store, {
       tableName: 'gsi-stream',
       key: { pk: { S: 'del-gsi' }, sk: { S: 'v1' } },
     });
@@ -484,7 +484,7 @@ describe('Stream after GSI key changes', () => {
     expect(remove!.dynamodb.OldImage?.['status']).toEqual({ S: 'active' });
 
     // GSI should not have this item
-    const results = query(store, {
+    const results = await query(store, {
       tableName: 'gsi-stream',
       indexName: 'status-index',
       keyConditionExpression: 'status = :s',
@@ -495,8 +495,8 @@ describe('Stream after GSI key changes', () => {
 });
 
 describe('Stream view type projections under load', () => {
-  beforeEach(() => {
-    createTable(store, {
+  beforeEach(async () => {
+    await createTable(store, {
       tableName: 'view-test',
       hashKey: { name: 'id', type: 'S' },
       streamEnabled: true,
@@ -504,13 +504,13 @@ describe('Stream view type projections under load', () => {
 
     // Generate 100 items with updates
     for (let i = 0; i < 50; i++) {
-      putItem(store, {
+      await putItem(store, {
         tableName: 'view-test',
         item: { id: { S: `v${i}` }, val: { S: 'original' } },
       });
     }
     for (let i = 0; i < 50; i++) {
-      updateItem(store, {
+      await updateItem(store, {
         tableName: 'view-test',
         key: { id: { S: `v${i}` } },
         updateExpression: 'SET val = :v',
@@ -560,15 +560,15 @@ describe('Stream view type projections under load', () => {
 });
 
 describe('Stream pagination with getRecords limit', () => {
-  beforeEach(() => {
-    createTable(store, {
+  beforeEach(async () => {
+    await createTable(store, {
       tableName: 'stream-page',
       hashKey: { name: 'id', type: 'S' },
       streamEnabled: true,
     });
 
     for (let i = 0; i < 500; i++) {
-      putItem(store, {
+      await putItem(store, {
         tableName: 'stream-page',
         item: { id: { S: `sp${i.toString().padStart(4, '0')}` }, idx: { N: String(i) } },
       });

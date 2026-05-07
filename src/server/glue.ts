@@ -28,6 +28,7 @@ import {
   ResourceInUseException,
   ValidationException,
   TransactionCanceledException,
+  ProvisionedThroughputExceededException,
 } from '../errors';
 
 // ─── env-var loaders (preserved from RequestThrottle.ts / RequestBodyReader.ts) ─
@@ -98,6 +99,9 @@ function parsePositive(s: string | undefined, fallback: number): number {
  * legacy `mapError` in `handlers.ts` for handler-level errors.
  */
 export function ddbErrorEnvelope(err: Error): { status: number; body: object } {
+  if (err instanceof ProvisionedThroughputExceededException) {
+    return { status: 400, body: { __type: 'ProvisionedThroughputExceededException', message: err.message } };
+  }
   if (err instanceof ConditionalCheckFailedException) {
     return { status: 400, body: { __type: 'ConditionalCheckFailedException', message: err.message } };
   }

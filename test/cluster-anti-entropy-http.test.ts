@@ -49,13 +49,13 @@ describe('Anti-entropy HTTP transport (handoff #361)', () => {
   it('client/server round-trip: subtree + values over the wire', async () => {
     // Spin up an HttpAntiEntropyServer in front of a populated ItemStore.
     const store = new ItemStore();
-    createTable(store, {
+    await createTable(store, {
       tableName: 'rt',
       hashKey: { name: 'pk', type: 'S' },
       sortKey: { name: 'sk', type: 'S' },
     });
     for (let i = 0; i < 5; i++) {
-      putItem(store, {
+      await putItem(store, {
         tableName: 'rt',
         item: { pk: { S: `k-${i}` }, sk: { S: 'x' }, v: { N: String(i) } },
       });
@@ -119,7 +119,7 @@ describe('Anti-entropy HTTP transport (handoff #361)', () => {
       antiEntropy: { alertOnDivergence: false },
       http: { enabled: true, peerEndpoints, timeoutMs: 5_000 },
     });
-    cluster.createTable({
+    await cluster.createTable({
       tableName: 'items',
       hashKey: { name: 'pk', type: 'S' },
       sortKey: { name: 'sk', type: 'S' },
@@ -128,7 +128,7 @@ describe('Anti-entropy HTTP transport (handoff #361)', () => {
 
     try {
       // Seed and inject divergence on a non-leader replica.
-      cluster.put('items', {
+      await cluster.put('items', {
         pk: { S: 'drift' },
         sk: { S: 'k' },
         v: { N: '100' },

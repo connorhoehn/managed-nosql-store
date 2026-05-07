@@ -10,20 +10,20 @@ import { HttpServer } from '../src/server/HttpServer';
 
 let store: ItemStore;
 
-beforeEach(() => {
+beforeEach(async () => {
   store = new ItemStore();
-  createTable(store, { tableName: 'users', hashKey: { name: 'userId', type: 'S' } });
-  createTable(store, { tableName: 'orders', hashKey: { name: 'orderId', type: 'S' } });
+  await createTable(store, { tableName: 'users', hashKey: { name: 'userId', type: 'S' } });
+  await createTable(store, { tableName: 'orders', hashKey: { name: 'orderId', type: 'S' } });
 
-  putItem(store, { tableName: 'users', item: { userId: { S: 'u1' }, name: { S: 'Alice' } } });
-  putItem(store, { tableName: 'users', item: { userId: { S: 'u2' }, name: { S: 'Bob' } } });
-  putItem(store, { tableName: 'users', item: { userId: { S: 'u3' }, name: { S: 'Carol' } } });
-  putItem(store, { tableName: 'orders', item: { orderId: { S: 'o1' }, total: { N: '100' } } });
+  await putItem(store, { tableName: 'users', item: { userId: { S: 'u1' }, name: { S: 'Alice' } } });
+  await putItem(store, { tableName: 'users', item: { userId: { S: 'u2' }, name: { S: 'Bob' } } });
+  await putItem(store, { tableName: 'users', item: { userId: { S: 'u3' }, name: { S: 'Carol' } } });
+  await putItem(store, { tableName: 'orders', item: { orderId: { S: 'o1' }, total: { N: '100' } } });
 });
 
 describe('BatchGetItem', () => {
-  it('fetches multiple items from one table', () => {
-    const out = batchGetItem(store, {
+  it('fetches multiple items from one table', async () => {
+    const out = await batchGetItem(store, {
       requestItems: {
         users: { keys: [{ userId: { S: 'u1' } }, { userId: { S: 'u2' } }] },
       },
@@ -32,8 +32,8 @@ describe('BatchGetItem', () => {
     expect(out.unprocessedKeys).toEqual({});
   });
 
-  it('missing keys are omitted from response', () => {
-    const out = batchGetItem(store, {
+  it('missing keys are omitted from response', async () => {
+    const out = await batchGetItem(store, {
       requestItems: {
         users: { keys: [{ userId: { S: 'u1' } }, { userId: { S: 'missing' } }] },
       },
@@ -41,8 +41,8 @@ describe('BatchGetItem', () => {
     expect(out.responses['users']).toHaveLength(1);
   });
 
-  it('fetches from multiple tables', () => {
-    const out = batchGetItem(store, {
+  it('fetches from multiple tables', async () => {
+    const out = await batchGetItem(store, {
       requestItems: {
         users: { keys: [{ userId: { S: 'u1' } }] },
         orders: { keys: [{ orderId: { S: 'o1' } }] },
@@ -52,8 +52,8 @@ describe('BatchGetItem', () => {
     expect(out.responses['orders']).toHaveLength(1);
   });
 
-  it('ProjectionExpression limits returned attributes', () => {
-    const out = batchGetItem(store, {
+  it('ProjectionExpression limits returned attributes', async () => {
+    const out = await batchGetItem(store, {
       requestItems: {
         users: {
           keys: [{ userId: { S: 'u1' } }],
@@ -67,8 +67,8 @@ describe('BatchGetItem', () => {
 });
 
 describe('BatchWriteItem', () => {
-  it('puts multiple items', () => {
-    batchWriteItem(store, {
+  it('puts multiple items', async () => {
+    await batchWriteItem(store, {
       requestItems: {
         users: [
           { PutRequest: { item: { userId: { S: 'u4' }, name: { S: 'Dave' } } } },
@@ -76,12 +76,12 @@ describe('BatchWriteItem', () => {
         ],
       },
     });
-    expect(getItem(store, { tableName: 'users', key: { userId: { S: 'u4' } } }).item).toBeDefined();
-    expect(getItem(store, { tableName: 'users', key: { userId: { S: 'u5' } } }).item).toBeDefined();
+    expect((await getItem(store, { tableName: 'users', key: { userId: { S: 'u4' } } })).item).toBeDefined();
+    expect((await getItem(store, { tableName: 'users', key: { userId: { S: 'u5' } } })).item).toBeDefined();
   });
 
-  it('deletes items', () => {
-    batchWriteItem(store, {
+  it('deletes items', async () => {
+    await batchWriteItem(store, {
       requestItems: {
         users: [
           { DeleteRequest: { key: { userId: { S: 'u1' } } } },
@@ -89,24 +89,24 @@ describe('BatchWriteItem', () => {
         ],
       },
     });
-    expect(getItem(store, { tableName: 'users', key: { userId: { S: 'u1' } } }).item).toBeUndefined();
-    expect(getItem(store, { tableName: 'users', key: { userId: { S: 'u2' } } }).item).toBeUndefined();
-    expect(getItem(store, { tableName: 'users', key: { userId: { S: 'u3' } } }).item).toBeDefined();
+    expect((await getItem(store, { tableName: 'users', key: { userId: { S: 'u1' } } })).item).toBeUndefined();
+    expect((await getItem(store, { tableName: 'users', key: { userId: { S: 'u2' } } })).item).toBeUndefined();
+    expect((await getItem(store, { tableName: 'users', key: { userId: { S: 'u3' } } })).item).toBeDefined();
   });
 
-  it('mixes puts and deletes across tables', () => {
-    batchWriteItem(store, {
+  it('mixes puts and deletes across tables', async () => {
+    await batchWriteItem(store, {
       requestItems: {
         users: [{ PutRequest: { item: { userId: { S: 'u6' }, name: { S: 'Frank' } } } }],
         orders: [{ DeleteRequest: { key: { orderId: { S: 'o1' } } } }],
       },
     });
-    expect(getItem(store, { tableName: 'users', key: { userId: { S: 'u6' } } }).item).toBeDefined();
-    expect(getItem(store, { tableName: 'orders', key: { orderId: { S: 'o1' } } }).item).toBeUndefined();
+    expect((await getItem(store, { tableName: 'users', key: { userId: { S: 'u6' } } })).item).toBeDefined();
+    expect((await getItem(store, { tableName: 'orders', key: { orderId: { S: 'o1' } } })).item).toBeUndefined();
   });
 
-  it('returns empty unprocessedItems', () => {
-    const out = batchWriteItem(store, {
+  it('returns empty unprocessedItems', async () => {
+    const out = await batchWriteItem(store, {
       requestItems: {
         users: [{ PutRequest: { item: { userId: { S: 'u7' }, name: { S: 'Grace' } } } }],
       },
@@ -131,13 +131,13 @@ describe('BatchWriteItem', () => {
 
 describe('BatchWriteItem wire shape (handler dispatch)', () => {
   let s: ItemStore;
-  beforeEach(() => {
+  beforeEach(async () => {
     s = new ItemStore();
-    createTable(s, { tableName: 'users', hashKey: { name: 'userId', type: 'S' } });
+    await createTable(s, { tableName: 'users', hashKey: { name: 'userId', type: 'S' } });
   });
 
-  it('all-success response includes UnprocessedItems: {}', () => {
-    const result = dispatch(s, 'DynamoDB_20120810.BatchWriteItem', {
+  it('all-success response includes UnprocessedItems: {}', async () => {
+    const result = await dispatch(s, 'DynamoDB_20120810.BatchWriteItem', {
       RequestItems: {
         users: [{ PutRequest: { Item: { userId: { S: 'a' }, name: { S: 'Alice' } } } }],
       },
@@ -148,14 +148,14 @@ describe('BatchWriteItem wire shape (handler dispatch)', () => {
     expect(body.UnprocessedItems).toEqual({});
   });
 
-  it('empty request still returns UnprocessedItems', () => {
-    const result = dispatch(s, 'DynamoDB_20120810.BatchWriteItem', { RequestItems: {} });
+  it('empty request still returns UnprocessedItems', async () => {
+    const result = await dispatch(s, 'DynamoDB_20120810.BatchWriteItem', { RequestItems: {} });
     expect(result.status).toBe(200);
     expect((result.body as any).UnprocessedItems).toEqual({});
   });
 
-  it('SDK destructure pattern works on success', () => {
-    const result = dispatch(s, 'DynamoDB_20120810.BatchWriteItem', {
+  it('SDK destructure pattern works on success', async () => {
+    const result = await dispatch(s, 'DynamoDB_20120810.BatchWriteItem', {
       RequestItems: {
         users: [
           { PutRequest: { Item: { userId: { S: 'b' }, name: { S: 'Bob' } } } },
@@ -173,17 +173,17 @@ describe('BatchWriteItem wire shape (handler dispatch)', () => {
 
 describe('BatchGetItem wire shape (handler dispatch)', () => {
   let s: ItemStore;
-  beforeEach(() => {
+  beforeEach(async () => {
     s = new ItemStore();
-    createTable(s, { tableName: 'users', hashKey: { name: 'userId', type: 'S' } });
-    dispatch(s, 'DynamoDB_20120810.PutItem', {
+    await createTable(s, { tableName: 'users', hashKey: { name: 'userId', type: 'S' } });
+    await dispatch(s, 'DynamoDB_20120810.PutItem', {
       TableName: 'users',
       Item: { userId: { S: 'u1' }, name: { S: 'Alice' } },
     });
   });
 
-  it('all-success response includes both Responses and UnprocessedKeys', () => {
-    const result = dispatch(s, 'DynamoDB_20120810.BatchGetItem', {
+  it('all-success response includes both Responses and UnprocessedKeys', async () => {
+    const result = await dispatch(s, 'DynamoDB_20120810.BatchGetItem', {
       RequestItems: { users: { Keys: [{ userId: { S: 'u1' } }] } },
     });
     expect(result.status).toBe(200);
@@ -194,16 +194,16 @@ describe('BatchGetItem wire shape (handler dispatch)', () => {
     expect((body.Responses as any).users).toHaveLength(1);
   });
 
-  it('empty request still returns Responses and UnprocessedKeys', () => {
-    const result = dispatch(s, 'DynamoDB_20120810.BatchGetItem', { RequestItems: {} });
+  it('empty request still returns Responses and UnprocessedKeys', async () => {
+    const result = await dispatch(s, 'DynamoDB_20120810.BatchGetItem', { RequestItems: {} });
     expect(result.status).toBe(200);
     const body = result.body as any;
     expect(body.Responses).toEqual({});
     expect(body.UnprocessedKeys).toEqual({});
   });
 
-  it('SDK destructure pattern works on success', () => {
-    const result = dispatch(s, 'DynamoDB_20120810.BatchGetItem', {
+  it('SDK destructure pattern works on success', async () => {
+    const result = await dispatch(s, 'DynamoDB_20120810.BatchGetItem', {
       RequestItems: { users: { Keys: [{ userId: { S: 'u1' } }] } },
     });
     const { Responses, UnprocessedKeys } = result.body as {

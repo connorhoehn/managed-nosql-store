@@ -14,17 +14,17 @@ import {
 
 let store: ItemStore;
 
-beforeEach(() => {
+beforeEach(async () => {
   store = new ItemStore();
-  createTable(store, { tableName: 'counters', hashKey: { name: 'id', type: 'S' } });
-  putItem(store, {
+  await createTable(store, { tableName: 'counters', hashKey: { name: 'id', type: 'S' } });
+  await putItem(store, {
     tableName: 'counters',
     item: { id: { S: 'c1' }, n: { N: '0' } },
   });
 });
 
-function readCounter(id: string): number {
-  const item = getItem(store, { tableName: 'counters', key: { id: { S: id } } }).item;
+async function readCounter(id: string): Promise<number> {
+  const item = (await getItem(store, { tableName: 'counters', key: { id: { S: id } } })).item;
   if (!item) throw new Error(`counter ${id} missing`);
   return Number((item['n'] as { N: string }).N);
 }
@@ -41,90 +41,90 @@ function incrementCounterTxn(id: string, by: number) {
 }
 
 describe('TransactWriteItems idempotency (sync)', () => {
-  it('same ClientRequestToken replayed → counter incremented exactly once', () => {
+  it('same ClientRequestToken replayed → counter incremented exactly once', async () => {
     const cache = new IdempotencyCache();
     const token = 'tok-1';
 
-    transactWriteItems(store, {
+    await transactWriteItems(store, {
       transactItems: [incrementCounterTxn('c1', 5)],
       clientRequestToken: token,
       idempotencyCache: cache,
     });
-    transactWriteItems(store, {
+    await transactWriteItems(store, {
       transactItems: [incrementCounterTxn('c1', 5)],
       clientRequestToken: token,
       idempotencyCache: cache,
     });
-    transactWriteItems(store, {
+    await transactWriteItems(store, {
       transactItems: [incrementCounterTxn('c1', 5)],
       clientRequestToken: token,
       idempotencyCache: cache,
     });
 
-    expect(readCounter('c1')).toBe(5);
+    expect(await readCounter('c1')).toBe(5);
   });
 
-  it('different tokens → independent applies', () => {
+  it('different tokens → independent applies', async () => {
     const cache = new IdempotencyCache();
-    transactWriteItems(store, {
+    await transactWriteItems(store, {
       transactItems: [incrementCounterTxn('c1', 3)],
       clientRequestToken: 'a',
       idempotencyCache: cache,
     });
-    transactWriteItems(store, {
+    await transactWriteItems(store, {
       transactItems: [incrementCounterTxn('c1', 4)],
       clientRequestToken: 'b',
       idempotencyCache: cache,
     });
-    transactWriteItems(store, {
+    await transactWriteItems(store, {
       transactItems: [incrementCounterTxn('c1', 5)],
       clientRequestToken: 'c',
       idempotencyCache: cache,
     });
-    expect(readCounter('c1')).toBe(12);
+    expect(await readCounter('c1')).toBe(12);
   });
 
-  it('omitted ClientRequestToken disables dedup (unchanged legacy behaviour)', () => {
-    transactWriteItems(store, { transactItems: [incrementCounterTxn('c1', 1)] });
-    transactWriteItems(store, { transactItems: [incrementCounterTxn('c1', 1)] });
-    transactWriteItems(store, { transactItems: [incrementCounterTxn('c1', 1)] });
-    expect(readCounter('c1')).toBe(3);
+  it('omitted ClientRequestToken disables dedup (unchanged legacy behaviour)', async () => {
+    await transactWriteItems(store, { transactItems: [incrementCounterTxn('c1', 1)] });
+    await transactWriteItems(store, { transactItems: [incrementCounterTxn('c1', 1)] });
+    await transactWriteItems(store, { transactItems: [incrementCounterTxn('c1', 1)] });
+    expect(await readCounter('c1')).toBe(3);
   });
 
-  it('token expires after window → next call applies fresh', () => {
+  it('token expires after window → next call applies fresh', async () => {
     let now = 1_000_000;
     const cache = new IdempotencyCache({ windowMs: 1000, now: () => now });
     const token = 'expiring';
 
-    transactWriteItems(store, {
+    await transactWriteItems(store, {
       transactItems: [incrementCounterTxn('c1', 7)],
       clientRequestToken: token,
       idempotencyCache: cache,
     });
-    expect(readCounter('c1')).toBe(7);
+    expect(await readCounter('c1')).toBe(7);
 
     // Same token within window → no-op replay.
     now += 500;
-    transactWriteItems(store, {
+    await transactWriteItems(store, {
       transactItems: [incrementCounterTxn('c1', 7)],
       clientRequestToken: token,
       idempotencyCache: cache,
     });
-    expect(readCounter('c1')).toBe(7);
+    expect(await readCounter('c1')).toBe(7);
 
     // Window elapsed → fresh apply.
     now += 1500;
-    transactWriteItems(store, {
+    await transactWriteItems(store, {
       transactItems: [incrementCounterTxn('c1', 7)],
       clientRequestToken: token,
       idempotencyCache: cache,
     });
-    expect(readCounter('c1')).toBe(14);
+    expect(await readCounter('c1')).toBe(14);
   });
 
-  it('cached error is replayed (failed transactions are also idempotent)', () => {
+  it('cached error is replayed (failed transactions are also idempotent)', async () => {
     const cache = new IdempotencyCache();
-    putItem(store, { tableName: 'counters', item: { id: { S: 'guard' }, n: { N: '0' } } });
+    await putItem(store, { tableName: 'counters', item: { id: { S: 'guard' }, n: { N: '0' } } });
 
     const failingInput = {
       transactItems: [
@@ -141,9 +141,9 @@ describe('TransactWriteItems idempotency (sync)', () => {
       idempotencyCache: cache,
     };
 
-    expect(() => transactWriteItems(store, failingInput)).toThrow();
+    await expect(async () => await transactWriteItems(store, failingInput)).rejects.toThrow();
     // Replay should re-throw the same outcome without re-evaluating.
-    expect(() => transactWriteItems(store, failingInput)).toThrow();
+    await expect(async () => await transactWriteItems(store, failingInput)).rejects.toThrow();
   });
 });
 
@@ -184,7 +184,7 @@ describe('TransactWriteItems idempotency (async + concurrent coalescing)', () =>
 
     expect(promises).toHaveLength(5);
     expect(executions).toBe(1);
-    expect(readCounter('c1')).toBe(99);
+    expect(await readCounter('c1')).toBe(99);
   });
 
   it('concurrent calls with different tokens → all apply independently', async () => {
@@ -215,7 +215,7 @@ describe('TransactWriteItems idempotency (async + concurrent coalescing)', () =>
     ]);
 
     expect(executions).toBe(3);
-    expect(readCounter('c1')).toBe(7);
+    expect(await readCounter('c1')).toBe(7);
   });
 
   it('async replay after completion returns cached result without re-apply', async () => {
@@ -244,7 +244,7 @@ describe('TransactWriteItems idempotency (async + concurrent coalescing)', () =>
     await transactWriteItemsAsync(store, input);
     await transactWriteItemsAsync(store, input);
     expect(executions).toBe(1);
-    expect(readCounter('c1')).toBe(42);
+    expect(await readCounter('c1')).toBe(42);
   });
 });
 

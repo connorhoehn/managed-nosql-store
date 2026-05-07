@@ -19,9 +19,9 @@ import { MultiNodeCluster } from '../src/cluster/MultiNodeCluster';
  * - Eventual consistency after partition healing
  */
 
-function makeRegionCluster(): MultiNodeCluster {
+async function makeRegionCluster(): Promise<MultiNodeCluster> {
   const c = new MultiNodeCluster({ nodes: ['us-east-1', 'eu-west-1', 'ap-south-1'] });
-  c.createTable({
+  await c.createTable({
     tableName: 'global-users',
     hashKey: { name: 'userId', type: 'S' },
     sortKey: { name: 'sortKey', type: 'S' },
@@ -42,12 +42,12 @@ describe('MultiNodeCluster - Global Tables / Cross-Region Patterns', () => {
   describe('multi-region replication', () => {
     let cluster: MultiNodeCluster;
 
-    beforeEach(() => {
-      cluster = makeRegionCluster();
+    beforeEach(async () => {
+      cluster = await makeRegionCluster();
     });
 
-    it('write to primary region replicates to all secondary regions', () => {
-      cluster.put('global-users', {
+    it('write to primary region replicates to all secondary regions', async () => {
+      await cluster.put('global-users', {
         userId: { S: 'user-001' },
         sortKey: { S: 'profile' },
         email: { S: 'alice@example.com' },
@@ -66,12 +66,12 @@ describe('MultiNodeCluster - Global Tables / Cross-Region Patterns', () => {
       }
     });
 
-    it('writes from different users to different regions all converge', () => {
+    it('writes from different users to different regions all converge', async () => {
       // Simulate users writing from their closest region
       // In GlobalTables, these would go to different regional endpoints
 
       // User in US writes
-      cluster.put('global-users', {
+      await cluster.put('global-users', {
         userId: { S: 'us-user' },
         sortKey: { S: 'profile' },
         email: { S: 'us@example.com' },
@@ -79,7 +79,7 @@ describe('MultiNodeCluster - Global Tables / Cross-Region Patterns', () => {
       });
 
       // User in EU writes (same cluster, different item)
-      cluster.put('global-users', {
+      await cluster.put('global-users', {
         userId: { S: 'eu-user' },
         sortKey: { S: 'profile' },
         email: { S: 'eu@example.com' },
@@ -87,7 +87,7 @@ describe('MultiNodeCluster - Global Tables / Cross-Region Patterns', () => {
       });
 
       // User in AP writes
-      cluster.put('global-users', {
+      await cluster.put('global-users', {
         userId: { S: 'ap-user' },
         sortKey: { S: 'profile' },
         email: { S: 'ap@example.com' },
@@ -102,9 +102,9 @@ describe('MultiNodeCluster - Global Tables / Cross-Region Patterns', () => {
       }
     });
 
-    it('large-scale multi-region replication (1000 items)', () => {
+    it('large-scale multi-region replication (1000 items)', async () => {
       for (let i = 0; i < 1000; i++) {
-        cluster.put('global-users', {
+        await cluster.put('global-users', {
           userId: { S: `user-${String(i).padStart(4, '0')}` },
           sortKey: { S: 'profile' },
           email: { S: `user${i}@example.com` },
@@ -117,13 +117,13 @@ describe('MultiNodeCluster - Global Tables / Cross-Region Patterns', () => {
       }
     });
 
-    it('GSI replicates consistently across regions', () => {
-      cluster.put('global-users', {
+    it('GSI replicates consistently across regions', async () => {
+      await cluster.put('global-users', {
         userId: { S: 'gsi-user-1' },
         sortKey: { S: 'profile' },
         email: { S: 'shared@example.com' },
       });
-      cluster.put('global-users', {
+      await cluster.put('global-users', {
         userId: { S: 'gsi-user-2' },
         sortKey: { S: 'profile' },
         email: { S: 'unique@example.com' },
@@ -143,13 +143,13 @@ describe('MultiNodeCluster - Global Tables / Cross-Region Patterns', () => {
   describe('conflict resolution for concurrent writes', () => {
     let cluster: MultiNodeCluster;
 
-    beforeEach(() => {
-      cluster = makeRegionCluster();
+    beforeEach(async () => {
+      cluster = await makeRegionCluster();
     });
 
-    it('last write wins when same key is written sequentially', () => {
+    it('last write wins when same key is written sequentially', async () => {
       // First write
-      cluster.put('global-users', {
+      await cluster.put('global-users', {
         userId: { S: 'contested' },
         sortKey: { S: 'data' },
         value: { S: 'first-write' },
@@ -157,7 +157,7 @@ describe('MultiNodeCluster - Global Tables / Cross-Region Patterns', () => {
       });
 
       // Second write (later timestamp wins)
-      cluster.put('global-users', {
+      await cluster.put('global-users', {
         userId: { S: 'contested' },
         sortKey: { S: 'data' },
         value: { S: 'second-write' },
@@ -175,12 +175,12 @@ describe('MultiNodeCluster - Global Tables / Cross-Region Patterns', () => {
       }
     });
 
-    it('concurrent writes to different attributes: last full write wins', () => {
+    it('concurrent writes to different attributes: last full write wins', async () => {
       // In DynamoDB GlobalTables, the full item is replicated with LWW per-attribute.
       // In our MultiNodeCluster (synchronous replication), last put() wins.
 
       // Region A writes attribute X
-      cluster.put('global-users', {
+      await cluster.put('global-users', {
         userId: { S: 'concurrent' },
         sortKey: { S: 'profile' },
         name: { S: 'NameFromRegionA' },
@@ -188,7 +188,7 @@ describe('MultiNodeCluster - Global Tables / Cross-Region Patterns', () => {
       });
 
       // Region B overwrites with different email (simulating concurrent write)
-      cluster.put('global-users', {
+      await cluster.put('global-users', {
         userId: { S: 'concurrent' },
         sortKey: { S: 'profile' },
         name: { S: 'NameFromRegionB' },
@@ -206,9 +206,9 @@ describe('MultiNodeCluster - Global Tables / Cross-Region Patterns', () => {
       }
     });
 
-    it('write during partition: majority side write is authoritative', () => {
+    it('write during partition: majority side write is authoritative', async () => {
       // Write initial state
-      cluster.put('global-users', {
+      await cluster.put('global-users', {
         userId: { S: 'partitioned-user' },
         sortKey: { S: 'profile' },
         name: { S: 'Original' },
@@ -219,7 +219,7 @@ describe('MultiNodeCluster - Global Tables / Cross-Region Patterns', () => {
       cluster.killNode('ap-south-1');
 
       // Write on majority side (simulates "Region A" getting a newer write)
-      cluster.put('global-users', {
+      await cluster.put('global-users', {
         userId: { S: 'partitioned-user' },
         sortKey: { S: 'profile' },
         name: { S: 'Updated During Partition' },
@@ -227,7 +227,7 @@ describe('MultiNodeCluster - Global Tables / Cross-Region Patterns', () => {
       });
 
       // Heal partition
-      cluster.reviveNode('ap-south-1');
+      await cluster.reviveNode('ap-south-1');
 
       // ap-south-1 should have the authoritative write from majority
       const apItem = cluster.getNode('ap-south-1')!.store.get('global-users', {
@@ -238,12 +238,12 @@ describe('MultiNodeCluster - Global Tables / Cross-Region Patterns', () => {
       expect(apItem!.lastUpdated).toEqual({ S: 'epoch-1' });
     });
 
-    it('many concurrent conflicts: all resolve to same final state', () => {
+    it('many concurrent conflicts: all resolve to same final state', async () => {
       // Simulate rapid "concurrent" writes (sequential in our model, but tests convergence)
       const versions = ['v1', 'v2', 'v3', 'v4', 'v5', 'v6', 'v7', 'v8', 'v9', 'v10'];
 
       for (const version of versions) {
-        cluster.put('global-users', {
+        await cluster.put('global-users', {
           userId: { S: 'high-contention' },
           sortKey: { S: 'data' },
           version: { S: version },
@@ -266,12 +266,12 @@ describe('MultiNodeCluster - Global Tables / Cross-Region Patterns', () => {
   // ─── Eventual Consistency Guarantees ───────────────────────────────────────
 
   describe('eventual consistency guarantees', () => {
-    it('after partition heals, all regions have identical data', () => {
-      const cluster = makeRegionCluster();
+    it('after partition heals, all regions have identical data', async () => {
+      const cluster = await makeRegionCluster();
 
       // Phase 1: Write with all regions up
       for (let i = 0; i < 50; i++) {
-        cluster.put('global-users', {
+        await cluster.put('global-users', {
           userId: { S: `user-${i}` },
           sortKey: { S: 'profile' },
           email: { S: `user${i}@example.com` },
@@ -285,7 +285,7 @@ describe('MultiNodeCluster - Global Tables / Cross-Region Patterns', () => {
 
       // Phase 3: Writes only go to us-east-1
       for (let i = 50; i < 100; i++) {
-        cluster.put('global-users', {
+        await cluster.put('global-users', {
           userId: { S: `user-${i}` },
           sortKey: { S: 'profile' },
           email: { S: `user${i}@example.com` },
@@ -294,8 +294,8 @@ describe('MultiNodeCluster - Global Tables / Cross-Region Patterns', () => {
       }
 
       // Phase 4: Heal partition
-      cluster.reviveNode('eu-west-1');
-      cluster.reviveNode('ap-south-1');
+      await cluster.reviveNode('eu-west-1');
+      await cluster.reviveNode('ap-south-1');
 
       // Phase 5: All regions converge
       const usData = cluster.getNode('us-east-1')!.store.scan('global-users');
@@ -307,10 +307,10 @@ describe('MultiNodeCluster - Global Tables / Cross-Region Patterns', () => {
       expect(apData.length).toBe(100);
     });
 
-    it('stale reads from partitioned region are replaced after healing', () => {
-      const cluster = makeRegionCluster();
+    it('stale reads from partitioned region are replaced after healing', async () => {
+      const cluster = await makeRegionCluster();
 
-      cluster.put('global-users', {
+      await cluster.put('global-users', {
         userId: { S: 'stale-test' },
         sortKey: { S: 'profile' },
         version: { N: '1' },
@@ -319,7 +319,7 @@ describe('MultiNodeCluster - Global Tables / Cross-Region Patterns', () => {
       cluster.killNode('ap-south-1');
 
       // Update version while ap-south-1 is down
-      cluster.put('global-users', {
+      await cluster.put('global-users', {
         userId: { S: 'stale-test' },
         sortKey: { S: 'profile' },
         version: { N: '5' },
@@ -333,7 +333,7 @@ describe('MultiNodeCluster - Global Tables / Cross-Region Patterns', () => {
       expect(staleBefore!.version).toEqual({ N: '1' });
 
       // Heal
-      cluster.reviveNode('ap-south-1');
+      await cluster.reviveNode('ap-south-1');
 
       // Now should have latest
       const afterHeal = cluster.getNode('ap-south-1')!.store.get('global-users', {
@@ -343,13 +343,13 @@ describe('MultiNodeCluster - Global Tables / Cross-Region Patterns', () => {
       expect(afterHeal!.version).toEqual({ N: '5' });
     });
 
-    it('cross-region reads after convergence return consistent results', () => {
-      const cluster = makeRegionCluster();
+    it('cross-region reads after convergence return consistent results', async () => {
+      const cluster = await makeRegionCluster();
 
       // Create complex multi-item dataset
       for (let user = 0; user < 20; user++) {
         for (let attr = 0; attr < 5; attr++) {
-          cluster.put('global-users', {
+          await cluster.put('global-users', {
             userId: { S: `user-${user}` },
             sortKey: { S: `attr-${attr}` },
             value: { S: `user-${user}-attr-${attr}-value` },
@@ -362,7 +362,7 @@ describe('MultiNodeCluster - Global Tables / Cross-Region Patterns', () => {
       cluster.killNode('eu-west-1');
 
       for (let user = 0; user < 20; user++) {
-        cluster.put('global-users', {
+        await cluster.put('global-users', {
           userId: { S: `user-${user}` },
           sortKey: { S: 'attr-0' },
           value: { S: `updated-during-partition` },
@@ -370,7 +370,7 @@ describe('MultiNodeCluster - Global Tables / Cross-Region Patterns', () => {
         });
       }
 
-      cluster.reviveNode('eu-west-1');
+      await cluster.reviveNode('eu-west-1');
 
       // All regions should return same data
       for (let user = 0; user < 20; user++) {
@@ -393,41 +393,41 @@ describe('MultiNodeCluster - Global Tables / Cross-Region Patterns', () => {
       }
     });
 
-    it('multiple partition-heal cycles converge correctly', () => {
-      const cluster = makeRegionCluster();
+    it('multiple partition-heal cycles converge correctly', async () => {
+      const cluster = await makeRegionCluster();
 
       // Cycle 1
-      cluster.put('global-users', {
+      await cluster.put('global-users', {
         userId: { S: 'cycle-test' },
         sortKey: { S: 'data' },
         cycle: { N: '1' },
       });
       cluster.killNode('ap-south-1');
-      cluster.put('global-users', {
+      await cluster.put('global-users', {
         userId: { S: 'cycle-test' },
         sortKey: { S: 'data' },
         cycle: { N: '2' },
       });
-      cluster.reviveNode('ap-south-1');
+      await cluster.reviveNode('ap-south-1');
 
       // Cycle 2
       cluster.killNode('eu-west-1');
-      cluster.put('global-users', {
+      await cluster.put('global-users', {
         userId: { S: 'cycle-test' },
         sortKey: { S: 'data' },
         cycle: { N: '3' },
       });
-      cluster.reviveNode('eu-west-1');
+      await cluster.reviveNode('eu-west-1');
 
       // Cycle 3
       cluster.killNode('us-east-1');
       // New leader takes over
-      cluster.put('global-users', {
+      await cluster.put('global-users', {
         userId: { S: 'cycle-test' },
         sortKey: { S: 'data' },
         cycle: { N: '4' },
       });
-      cluster.reviveNode('us-east-1');
+      await cluster.reviveNode('us-east-1');
 
       // All should converge to cycle 4
       for (const region of ['us-east-1', 'eu-west-1', 'ap-south-1']) {
@@ -439,10 +439,10 @@ describe('MultiNodeCluster - Global Tables / Cross-Region Patterns', () => {
       }
     });
 
-    it('GSI consistency after partition healing across regions', () => {
-      const cluster = makeRegionCluster();
+    it('GSI consistency after partition healing across regions', async () => {
+      const cluster = await makeRegionCluster();
 
-      cluster.put('global-users', {
+      await cluster.put('global-users', {
         userId: { S: 'gsi-partition-user' },
         sortKey: { S: 'profile' },
         email: { S: 'old@example.com' },
@@ -451,13 +451,13 @@ describe('MultiNodeCluster - Global Tables / Cross-Region Patterns', () => {
       cluster.killNode('ap-south-1');
 
       // Update email (triggers GSI update)
-      cluster.put('global-users', {
+      await cluster.put('global-users', {
         userId: { S: 'gsi-partition-user' },
         sortKey: { S: 'profile' },
         email: { S: 'new@example.com' },
       });
 
-      cluster.reviveNode('ap-south-1');
+      await cluster.reviveNode('ap-south-1');
 
       // GSI should be consistent across all regions
       for (const regionId of ['us-east-1', 'eu-west-1', 'ap-south-1']) {
@@ -478,8 +478,8 @@ describe('MultiNodeCluster - Global Tables / Cross-Region Patterns', () => {
   // ─── Edge Cases and Robustness ─────────────────────────────────────────────
 
   describe('edge cases', () => {
-    it('empty table replicates correctly across regions', () => {
-      const cluster = makeRegionCluster();
+    it('empty table replicates correctly across regions', async () => {
+      const cluster = await makeRegionCluster();
 
       // Table exists but no data
       for (const region of cluster.getLiveNodes()) {
@@ -488,8 +488,8 @@ describe('MultiNodeCluster - Global Tables / Cross-Region Patterns', () => {
       }
     });
 
-    it('single item with many attributes replicates to all regions', () => {
-      const cluster = makeRegionCluster();
+    it('single item with many attributes replicates to all regions', async () => {
+      const cluster = await makeRegionCluster();
 
       const bigItem: Record<string, any> = {
         userId: { S: 'many-attrs' },
@@ -502,7 +502,7 @@ describe('MultiNodeCluster - Global Tables / Cross-Region Patterns', () => {
         bigItem[`attr_${i}`] = { S: `value_${i}` };
       }
 
-      cluster.put('global-users', bigItem);
+      await cluster.put('global-users', bigItem);
 
       for (const region of cluster.getLiveNodes()) {
         const item = region.store.get('global-users', {
@@ -515,11 +515,11 @@ describe('MultiNodeCluster - Global Tables / Cross-Region Patterns', () => {
       }
     });
 
-    it('delete followed by recreate: all regions see latest state', () => {
-      const cluster = makeRegionCluster();
+    it('delete followed by recreate: all regions see latest state', async () => {
+      const cluster = await makeRegionCluster();
 
       // Create
-      cluster.put('global-users', {
+      await cluster.put('global-users', {
         userId: { S: 'phoenix' },
         sortKey: { S: 'profile' },
         name: { S: 'Original' },
@@ -527,7 +527,7 @@ describe('MultiNodeCluster - Global Tables / Cross-Region Patterns', () => {
 
       // Simulate delete by overwriting with a "deleted" marker
       // (MultiNodeCluster doesn't have a delete method, so we overwrite)
-      cluster.put('global-users', {
+      await cluster.put('global-users', {
         userId: { S: 'phoenix' },
         sortKey: { S: 'profile' },
         name: { S: 'Recreated' },
@@ -544,13 +544,13 @@ describe('MultiNodeCluster - Global Tables / Cross-Region Patterns', () => {
       }
     });
 
-    it('rapid region failover cycle maintains data integrity', () => {
-      const cluster = makeRegionCluster();
+    it('rapid region failover cycle maintains data integrity', async () => {
+      const cluster = await makeRegionCluster();
       const regions = ['us-east-1', 'eu-west-1', 'ap-south-1'];
 
       // Write initial data
       for (let i = 0; i < 30; i++) {
-        cluster.put('global-users', {
+        await cluster.put('global-users', {
           userId: { S: `user-${i}` },
           sortKey: { S: 'profile' },
           email: { S: `user${i}@test.com` },
@@ -561,12 +561,12 @@ describe('MultiNodeCluster - Global Tables / Cross-Region Patterns', () => {
       for (const region of regions) {
         cluster.killNode(region);
         // Write while this region is down
-        cluster.put('global-users', {
+        await cluster.put('global-users', {
           userId: { S: 'during-cycle' },
           sortKey: { S: 'data' },
           downRegion: { S: region },
         });
-        cluster.reviveNode(region);
+        await cluster.reviveNode(region);
       }
 
       // Final state should be the last write

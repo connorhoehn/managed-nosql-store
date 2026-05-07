@@ -27,19 +27,19 @@ describe('Backup — snapshot roundtrip', () => {
   let dir: string;
   let mgr: SnapshotManager;
 
-  beforeEach(() => {
+  beforeEach(async () => {
     dir = tempDir();
     mgr = new SnapshotManager({ backupDir: dir, retentionDays: 35 });
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  it('backup → restore recovers exact state', () => {
-    const store = makeStore();
+  it('backup → restore recovers exact state', async () => {
+    const store = await makeStore();
     for (let i = 0; i < 50; i++) {
-      putItem(store, {
+      await putItem(store, {
         tableName: 'orders',
         item: { orderId: { S: `order-${i}` }, ts: { N: String(1000 + i) }, v: { N: String(i) } },
       });
@@ -53,7 +53,7 @@ describe('Backup — snapshot roundtrip', () => {
     const restored = mgr.rebuildStore(data);
 
     for (let i = 0; i < 50; i++) {
-      const item = getItem(restored, {
+      const item = await getItem(restored, {
         tableName: 'orders',
         key: { orderId: { S: `order-${i}` }, ts: { N: String(1000 + i) } },
       });
@@ -62,8 +62,8 @@ describe('Backup — snapshot roundtrip', () => {
     }
   });
 
-  it('listSnapshots returns created snapshots, most recent first', () => {
-    const store = makeStore();
+  it('listSnapshots returns created snapshots, most recent first', async () => {
+    const store = await makeStore();
     mgr.createSnapshot(store);
     mgr.createSnapshot(store);
     const snaps = mgr.listSnapshots();
@@ -71,25 +71,25 @@ describe('Backup — snapshot roundtrip', () => {
     expect(snaps[0].timestamp).toBeGreaterThanOrEqual(snaps[1].timestamp);
   });
 
-  it('deleteSnapshot removes snapshot files', () => {
-    const store = makeStore();
+  it('deleteSnapshot removes snapshot files', async () => {
+    const store = await makeStore();
     const meta = mgr.createSnapshot(store);
     mgr.deleteSnapshot(meta.snapshotId);
     expect(mgr.listSnapshots()).toHaveLength(0);
   });
 
-  it('restoreSnapshot throws for unknown snapshotId', () => {
+  it('restoreSnapshot throws for unknown snapshotId', async () => {
     expect(() => mgr.restoreSnapshot('nonexistent-id')).toThrow('Snapshot not found');
   });
 
-  it('rebuildStore reconstructs GSI schemas correctly', () => {
+  it('rebuildStore reconstructs GSI schemas correctly', async () => {
     const store = new ItemStore();
-    createTable(store, {
+    await createTable(store, {
       tableName: 'products',
       hashKey: { name: 'pk', type: 'S' },
       gsis: [{ indexName: 'by-cat', hashKey: { name: 'cat', type: 'S' }, projection: 'ALL' }],
     });
-    putItem(store, { tableName: 'products', item: { pk: { S: 'p1' }, cat: { S: 'shoes' } } });
+    await putItem(store, { tableName: 'products', item: { pk: { S: 'p1' }, cat: { S: 'shoes' } } });
 
     const data = mgr.restoreSnapshot(mgr.createSnapshot(store).snapshotId);
     const restored = mgr.rebuildStore(data);
@@ -105,14 +105,14 @@ describe('PITR — WAL-based point-in-time restore', () => {
   let mgr: SnapshotManager;
   let wal: WalManager;
 
-  beforeEach(() => {
+  beforeEach(async () => {
     backupDir = tempDir();
     walDir = tempDir();
     mgr = new SnapshotManager({ backupDir, retentionDays: 35 });
     wal = new WalManager({ walDir, retentionDays: 35 });
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     fs.rmSync(backupDir, { recursive: true, force: true });
     fs.rmSync(walDir, { recursive: true, force: true });
   });
@@ -122,12 +122,12 @@ describe('PITR — WAL-based point-in-time restore', () => {
   });
 
   it('restoreToTime recovers state at arbitrary past timestamp', async () => {
-    const store = makeStore();
+    const store = await makeStore();
 
     // T0: write items 0-9, take snapshot
     for (let i = 0; i < 10; i++) {
       const item = { orderId: { S: `order-${i}` }, ts: { N: String(1000 + i) }, v: { N: String(i) } };
-      putItem(store, { tableName: 'orders', item });
+      await putItem(store, { tableName: 'orders', item });
       await wal.recordPut('orders', item);
     }
     const snap = mgr.createSnapshot(store);
@@ -144,7 +144,7 @@ describe('PITR — WAL-based point-in-time restore', () => {
     // T2: restore to t0 (snapshot time) — should only have items 0-9
     const restoredAtT0 = await wal.restoreToTime(t0, mgr);
     for (let i = 0; i < 10; i++) {
-      const item = getItem(restoredAtT0, {
+      const item = await getItem(restoredAtT0, {
         tableName: 'orders',
         key: { orderId: { S: `order-${i}` }, ts: { N: String(1000 + i) } },
       });
@@ -153,11 +153,11 @@ describe('PITR — WAL-based point-in-time restore', () => {
   });
 
   it('restoreToTime replays WAL entries after snapshot', async () => {
-    const store = makeStore();
+    const store = await makeStore();
 
     // Snapshot with 5 items
     for (let i = 0; i < 5; i++) {
-      putItem(store, { tableName: 'orders', item: { orderId: { S: `o${i}` }, ts: { N: '1' }, v: { N: String(i) } } });
+      await putItem(store, { tableName: 'orders', item: { orderId: { S: `o${i}` }, ts: { N: '1' }, v: { N: String(i) } } });
     }
     mgr.createSnapshot(store);
 
@@ -169,14 +169,14 @@ describe('PITR — WAL-based point-in-time restore', () => {
     const restored = await wal.restoreToTime(Date.now(), mgr);
     // All 8 items visible (5 from snapshot + 3 from WAL)
     for (let i = 0; i < 8; i++) {
-      const item = getItem(restored, { tableName: 'orders', key: { orderId: { S: `o${i}` }, ts: { N: '1' } } });
+      const item = await getItem(restored, { tableName: 'orders', key: { orderId: { S: `o${i}` }, ts: { N: '1' } } });
       expect(item.item).toBeDefined();
     }
   });
 
   it('restoreToTime throws when no snapshot exists before target time', async () => {
     // Create snapshot but target a time before it
-    const store = makeStore();
+    const store = await makeStore();
     mgr.createSnapshot(store);
     await expect(wal.restoreToTime(0, mgr)).rejects.toThrow('No snapshot found');
   });

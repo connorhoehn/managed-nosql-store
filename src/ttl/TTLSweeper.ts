@@ -2,6 +2,7 @@ import { InMemoryTTLStore } from 'distributed-core';
 import { ItemStore, WriteObserver } from '../store/ItemStore';
 import { Item, Key, TableSchema } from '../types';
 
+
 export interface TTLSweeperConfig {
   sweepIntervalMs: number; // Default 5 minutes = 300000ms
   onItemExpired?: (tableName: string, item: Item) => void; // Hook for stream events
@@ -103,7 +104,7 @@ export class TTLSweeper {
   start(): void {
     if (this.running) return;
     this.running = true;
-    this.intervalHandle = setInterval(() => this.sweep(), this.config.sweepIntervalMs);
+    this.intervalHandle = setInterval(() => { this.sweep(); }, this.config.sweepIntervalMs);
   }
 
   stop(): void {

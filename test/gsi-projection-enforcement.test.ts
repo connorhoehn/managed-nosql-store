@@ -33,8 +33,8 @@ beforeEach(() => {
 
 describe('GSI projection enforcement', () => {
   describe('Projection.Type = ALL', () => {
-    beforeEach(() => {
-      createTable(store, {
+    beforeEach(async () => {
+      await createTable(store, {
         tableName: 'tbl-all',
         hashKey: { name: 'pk', type: 'S' },
         sortKey: { name: 'sk', type: 'S' },
@@ -45,7 +45,7 @@ describe('GSI projection enforcement', () => {
           projection: 'ALL',
         }],
       });
-      putItem(store, {
+      await putItem(store, {
         tableName: 'tbl-all',
         item: {
           pk: { S: 'p1' }, sk: { S: 's1' },
@@ -56,8 +56,8 @@ describe('GSI projection enforcement', () => {
       });
     });
 
-    it('returns ALL attributes including base-only fields', () => {
-      const out = query(store, {
+    it('returns ALL attributes including base-only fields', async () => {
+      const out = await query(store, {
         tableName: 'tbl-all',
         indexName: 'gsi1',
         keyConditionExpression: 'gsiHk = :h',
@@ -77,8 +77,8 @@ describe('GSI projection enforcement', () => {
   });
 
   describe('Projection.Type = KEYS_ONLY', () => {
-    beforeEach(() => {
-      createTable(store, {
+    beforeEach(async () => {
+      await createTable(store, {
         tableName: 'tbl-keys',
         hashKey: { name: 'pk', type: 'S' },
         sortKey: { name: 'sk', type: 'S' },
@@ -89,7 +89,7 @@ describe('GSI projection enforcement', () => {
           projection: 'KEYS_ONLY',
         }],
       });
-      putItem(store, {
+      await putItem(store, {
         tableName: 'tbl-keys',
         item: {
           pk: { S: 'p1' }, sk: { S: 's1' },
@@ -100,8 +100,8 @@ describe('GSI projection enforcement', () => {
       });
     });
 
-    it('returns ONLY base-table keys + GSI keys', () => {
-      const out = query(store, {
+    it('returns ONLY base-table keys + GSI keys', async () => {
+      const out = await query(store, {
         tableName: 'tbl-keys',
         indexName: 'gsi1',
         keyConditionExpression: 'gsiHk = :h',
@@ -126,8 +126,8 @@ describe('GSI projection enforcement', () => {
   });
 
   describe('Projection.Type = INCLUDE', () => {
-    beforeEach(() => {
-      createTable(store, {
+    beforeEach(async () => {
+      await createTable(store, {
         tableName: 'tbl-include',
         hashKey: { name: 'pk', type: 'S' },
         sortKey: { name: 'sk', type: 'S' },
@@ -138,7 +138,7 @@ describe('GSI projection enforcement', () => {
           projection: { INCLUDE: ['name'] },
         }],
       });
-      putItem(store, {
+      await putItem(store, {
         tableName: 'tbl-include',
         item: {
           pk: { S: 'p1' }, sk: { S: 's1' },
@@ -149,8 +149,8 @@ describe('GSI projection enforcement', () => {
       });
     });
 
-    it('shadow-vnl regression: returns ONLY pk, sk, gsiHk, gsiSk, name', () => {
-      const out = query(store, {
+    it('shadow-vnl regression: returns ONLY pk, sk, gsiHk, gsiSk, name', async () => {
+      const out = await query(store, {
         tableName: 'tbl-include',
         indexName: 'gsi1',
         keyConditionExpression: 'gsiHk = :h',
@@ -175,11 +175,11 @@ describe('GSI projection enforcement', () => {
       );
     });
 
-    it('UpdateItem on a non-projected attribute does not leak it through GSI', () => {
+    it('UpdateItem on a non-projected attribute does not leak it through GSI', async () => {
       // Adding/changing `aiSummary` (not in INCLUDE list) must not surface it
       // when the item is read back through the GSI — this is the exact
       // shadow-vnl pattern.
-      updateItem(store, {
+      await updateItem(store, {
         tableName: 'tbl-include',
         key: { pk: { S: 'p1' }, sk: { S: 's1' } },
         updateExpression: 'SET aiSummary = :s, version = :v',
@@ -188,7 +188,7 @@ describe('GSI projection enforcement', () => {
           ':v': { N: '8' },
         },
       });
-      const out = query(store, {
+      const out = await query(store, {
         tableName: 'tbl-include',
         indexName: 'gsi1',
         keyConditionExpression: 'gsiHk = :h',
@@ -200,8 +200,8 @@ describe('GSI projection enforcement', () => {
       expect(got.name).toEqual({ S: 'Alice' });
     });
 
-    it('ProjectionExpression on Query further filters within the projected set', () => {
-      const out = query(store, {
+    it('ProjectionExpression on Query further filters within the projected set', async () => {
+      const out = await query(store, {
         tableName: 'tbl-include',
         indexName: 'gsi1',
         keyConditionExpression: 'gsiHk = :h',
@@ -213,10 +213,10 @@ describe('GSI projection enforcement', () => {
       expect(Object.keys(got).sort()).toEqual(['name', 'pk']);
     });
 
-    it('ProjectionExpression for a non-projected attribute returns nothing for it', () => {
+    it('ProjectionExpression for a non-projected attribute returns nothing for it', async () => {
       // `aiSummary` is NOT in INCLUDE; even if the client asks for it via
       // ProjectionExpression, it cannot be returned from the index.
-      const out = query(store, {
+      const out = await query(store, {
         tableName: 'tbl-include',
         indexName: 'gsi1',
         keyConditionExpression: 'gsiHk = :h',
@@ -233,8 +233,8 @@ describe('GSI projection enforcement', () => {
   });
 
   describe('GSI without sort key', () => {
-    it('KEYS_ONLY: returns only base-table keys + GSI hash key', () => {
-      createTable(store, {
+    it('KEYS_ONLY: returns only base-table keys + GSI hash key', async () => {
+      await createTable(store, {
         tableName: 'tbl-no-sk',
         hashKey: { name: 'pk', type: 'S' },
         sortKey: { name: 'sk', type: 'S' },
@@ -244,7 +244,7 @@ describe('GSI projection enforcement', () => {
           projection: 'KEYS_ONLY',
         }],
       });
-      putItem(store, {
+      await putItem(store, {
         tableName: 'tbl-no-sk',
         item: {
           pk: { S: 'p1' }, sk: { S: 's1' },
@@ -252,7 +252,7 @@ describe('GSI projection enforcement', () => {
           extra: { S: 'should not surface' },
         },
       });
-      const out = query(store, {
+      const out = await query(store, {
         tableName: 'tbl-no-sk',
         indexName: 'gsi1',
         keyConditionExpression: 'gsiHk = :h',
@@ -267,8 +267,8 @@ describe('GSI projection enforcement', () => {
 
 describe('LSI projection enforcement', () => {
   describe('Projection.Type = ALL', () => {
-    it('returns ALL attributes', () => {
-      createTable(store, {
+    it('returns ALL attributes', async () => {
+      await createTable(store, {
         tableName: 'tbl-lsi-all',
         hashKey: { name: 'pk', type: 'S' },
         sortKey: { name: 'sk', type: 'S' },
@@ -278,14 +278,14 @@ describe('LSI projection enforcement', () => {
           projection: 'ALL',
         }],
       });
-      putItem(store, {
+      await putItem(store, {
         tableName: 'tbl-lsi-all',
         item: {
           pk: { S: 'p1' }, sk: { S: 's1' }, altSk: { S: 'a1' },
           name: { S: 'Alice' }, aiSummary: { S: 'x' }, version: { N: '1' },
         },
       });
-      const out = query(store, {
+      const out = await query(store, {
         tableName: 'tbl-lsi-all',
         indexName: 'lsi1',
         keyConditionExpression: 'pk = :h',
@@ -299,8 +299,8 @@ describe('LSI projection enforcement', () => {
   });
 
   describe('Projection.Type = KEYS_ONLY', () => {
-    it('returns ONLY base-table keys + LSI sort key', () => {
-      createTable(store, {
+    it('returns ONLY base-table keys + LSI sort key', async () => {
+      await createTable(store, {
         tableName: 'tbl-lsi-keys',
         hashKey: { name: 'pk', type: 'S' },
         sortKey: { name: 'sk', type: 'S' },
@@ -310,14 +310,14 @@ describe('LSI projection enforcement', () => {
           projection: 'KEYS_ONLY',
         }],
       });
-      putItem(store, {
+      await putItem(store, {
         tableName: 'tbl-lsi-keys',
         item: {
           pk: { S: 'p1' }, sk: { S: 's1' }, altSk: { S: 'a1' },
           name: { S: 'Alice' }, aiSummary: { S: 'x' },
         },
       });
-      const out = query(store, {
+      const out = await query(store, {
         tableName: 'tbl-lsi-keys',
         indexName: 'lsi1',
         keyConditionExpression: 'pk = :h',
@@ -331,8 +331,8 @@ describe('LSI projection enforcement', () => {
   });
 
   describe('Projection.Type = INCLUDE', () => {
-    it('returns keys + listed NonKeyAttributes only', () => {
-      createTable(store, {
+    it('returns keys + listed NonKeyAttributes only', async () => {
+      await createTable(store, {
         tableName: 'tbl-lsi-include',
         hashKey: { name: 'pk', type: 'S' },
         sortKey: { name: 'sk', type: 'S' },
@@ -342,7 +342,7 @@ describe('LSI projection enforcement', () => {
           projection: { INCLUDE: ['name'] },
         }],
       });
-      putItem(store, {
+      await putItem(store, {
         tableName: 'tbl-lsi-include',
         item: {
           pk: { S: 'p1' }, sk: { S: 's1' }, altSk: { S: 'a1' },
@@ -350,7 +350,7 @@ describe('LSI projection enforcement', () => {
           aiSummary: { S: 'x' }, version: { N: '1' },
         },
       });
-      const out = query(store, {
+      const out = await query(store, {
         tableName: 'tbl-lsi-include',
         indexName: 'lsi1',
         keyConditionExpression: 'pk = :h',
@@ -366,8 +366,8 @@ describe('LSI projection enforcement', () => {
       );
     });
 
-    it('ProjectionExpression on LSI Query further filters within the projected set', () => {
-      createTable(store, {
+    it('ProjectionExpression on LSI Query further filters within the projected set', async () => {
+      await createTable(store, {
         tableName: 'tbl-lsi-include-pe',
         hashKey: { name: 'pk', type: 'S' },
         sortKey: { name: 'sk', type: 'S' },
@@ -377,14 +377,14 @@ describe('LSI projection enforcement', () => {
           projection: { INCLUDE: ['name', 'age'] },
         }],
       });
-      putItem(store, {
+      await putItem(store, {
         tableName: 'tbl-lsi-include-pe',
         item: {
           pk: { S: 'p1' }, sk: { S: 's1' }, altSk: { S: 'a1' },
           name: { S: 'Alice' }, age: { N: '30' }, aiSummary: { S: 'x' },
         },
       });
-      const out = query(store, {
+      const out = await query(store, {
         tableName: 'tbl-lsi-include-pe',
         indexName: 'lsi1',
         keyConditionExpression: 'pk = :h',

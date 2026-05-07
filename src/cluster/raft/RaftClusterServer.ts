@@ -260,7 +260,7 @@ export class RaftClusterServer {
     if (WRITE_OPERATIONS.has(opName)) {
       await this.handleWrite(opName, body, res);
     } else if (READ_OPERATIONS.has(opName)) {
-      this.handleRead(opName, body, res);
+      await this.handleRead(opName, body, res);
     } else {
       res.json(400, {
         __type: 'UnknownOperationException',
@@ -354,7 +354,7 @@ export class RaftClusterServer {
       case 'PutItem': {
         const store = this.raftNode.getStore();
         if (b.ConditionExpression) {
-          const result = dispatch(store, `DynamoDB_20120810.PutItem`, body);
+          const result = await dispatch(store, `DynamoDB_20120810.PutItem`, body);
           if (result.status !== 200) return result;
         }
         const previousItem = await this.raftNode.put(b.TableName, b.Item as Item);
@@ -379,7 +379,7 @@ export class RaftClusterServer {
       case 'TransactWriteItems': {
         const store = this.raftNode.getStore();
         const target = `DynamoDB_20120810.${opName}`;
-        return dispatch(store, target, body);
+        return await dispatch(store, target, body);
       }
 
       default:
@@ -391,7 +391,7 @@ export class RaftClusterServer {
    * Handle read operations from the local state machine.
    * ConsistentRead=true triggers a readIndex to ensure linearizability.
    */
-  private handleRead(opName: string, body: Record<string, unknown>, res: AdmissionResponse): void {
+  private async handleRead(opName: string, body: Record<string, unknown>, res: AdmissionResponse): Promise<void> {
     const store = this.raftNode.getStore();
     const consistentRead = (body as any).ConsistentRead === true;
 
@@ -406,7 +406,7 @@ export class RaftClusterServer {
     }
 
     const target = `DynamoDB_20120810.${opName}`;
-    const result = dispatch(store, target, body);
+    const result = await dispatch(store, target, body);
     res.json(result.status, result.body, { 'Content-Type': DDB_CT });
   }
 }

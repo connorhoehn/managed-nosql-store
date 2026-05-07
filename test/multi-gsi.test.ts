@@ -7,9 +7,9 @@ import { query } from '../src/operations/query';
 let store: ItemStore;
 
 describe('Multi-GSI stress test', () => {
-  it('supports up to 20 GSIs with mixed projection types', () => {
+  it('supports up to 20 GSIs with mixed projection types', async () => {
     // Create table with 5 GSIs (DDB limit is 20, but 5 is sufficient for stress test)
-    createTable(store = new ItemStore(), {
+    await createTable(store = new ItemStore(), {
       tableName: 'products',
       hashKey: { name: 'productId', type: 'S' },
       sortKey: { name: 'version', type: 'S' },
@@ -57,7 +57,7 @@ describe('Multi-GSI stress test', () => {
     ];
 
     for (const item of items) {
-      putItem(store, {
+      await putItem(store, {
         tableName: 'products',
         item: Object.fromEntries(
           Object.entries(item).map(([k, v]) => [
@@ -69,7 +69,7 @@ describe('Multi-GSI stress test', () => {
     }
 
     // Query GSI1: by-category (ALL projection)
-    const cat1 = query(store, {
+    const cat1 = await query(store, {
       tableName: 'products',
       indexName: 'by-category',
       keyConditionExpression: 'category = :cat',
@@ -79,7 +79,7 @@ describe('Multi-GSI stress test', () => {
     expect(cat1.items[0].description).toBeDefined(); // ALL projection includes all attributes
 
     // Query GSI2: by-brand (KEYS_ONLY projection)
-    const brand1 = query(store, {
+    const brand1 = await query(store, {
       tableName: 'products',
       indexName: 'by-brand',
       keyConditionExpression: 'brand = :b',
@@ -92,7 +92,7 @@ describe('Multi-GSI stress test', () => {
     expect(brand1.items[0].description).toBeUndefined(); // KEYS_ONLY excludes non-key attributes
 
     // Query GSI3: by-rating (INCLUDE projection with title + price)
-    const rating1 = query(store, {
+    const rating1 = await query(store, {
       tableName: 'products',
       indexName: 'by-rating',
       keyConditionExpression: 'category = :cat AND rating >= :min',
@@ -104,7 +104,7 @@ describe('Multi-GSI stress test', () => {
     expect(rating1.items[0].description).toBeUndefined(); // Not in INCLUDE list
 
     // Query GSI4: by-stock (ALL projection)
-    const stock1 = query(store, {
+    const stock1 = await query(store, {
       tableName: 'products',
       indexName: 'by-stock',
       keyConditionExpression: 'warehouseId = :wh AND stockLevel < :max',
@@ -113,7 +113,7 @@ describe('Multi-GSI stress test', () => {
     expect(stock1.items).toHaveLength(2); // stockLevel 30 and 20
 
     // Query GSI5: by-vendor (INCLUDE projection)
-    const vendor1 = query(store, {
+    const vendor1 = await query(store, {
       tableName: 'products',
       indexName: 'by-vendor',
       keyConditionExpression: 'vendorId = :v',
@@ -126,8 +126,8 @@ describe('Multi-GSI stress test', () => {
     expect(vendor1.items[0].description).toBeUndefined(); // Not included
   });
 
-  it('verifies correct fan-out cost for multi-GSI writes', () => {
-    createTable(store = new ItemStore(), {
+  it('verifies correct fan-out cost for multi-GSI writes', async () => {
+    await createTable(store = new ItemStore(), {
       tableName: 'events',
       hashKey: { name: 'eventId', type: 'S' },
       gsis: [
@@ -138,7 +138,7 @@ describe('Multi-GSI stress test', () => {
     });
 
     // Single write should fan out to 3 GSI updates (synchronous in current impl)
-    putItem(store, {
+    await putItem(store, {
       tableName: 'events',
       item: {
         eventId: { S: 'e1' },
@@ -151,7 +151,7 @@ describe('Multi-GSI stress test', () => {
     });
 
     // Verify item is queryable via all 3 GSIs
-    const byUser = query(store, {
+    const byUser = await query(store, {
       tableName: 'events',
       indexName: 'by-user',
       keyConditionExpression: 'userId = :u',
@@ -159,7 +159,7 @@ describe('Multi-GSI stress test', () => {
     });
     expect(byUser.items).toHaveLength(1);
 
-    const byType = query(store, {
+    const byType = await query(store, {
       tableName: 'events',
       indexName: 'by-type',
       keyConditionExpression: 'eventType = :t',
@@ -167,7 +167,7 @@ describe('Multi-GSI stress test', () => {
     });
     expect(byType.items).toHaveLength(1);
 
-    const byTimestamp = query(store, {
+    const byTimestamp = await query(store, {
       tableName: 'events',
       indexName: 'by-timestamp',
       keyConditionExpression: '#d = :date',
@@ -177,33 +177,29 @@ describe('Multi-GSI stress test', () => {
     expect(byTimestamp.items).toHaveLength(1);
   });
 
-  it('enforces 20-GSI limit', () => {
+  it('enforces 20-GSI limit', async () => {
     const gsis = Array.from({ length: 21 }, (_, i) => ({
       indexName: `gsi-${i}`,
       hashKey: { name: `attr${i}`, type: 'S' as const },
       projection: 'ALL' as const,
     }));
-    expect(() =>
-      createTable(new ItemStore(), {
+    await expect(async () => await createTable(new ItemStore(), {
         tableName: 'too-many-gsis',
         hashKey: { name: 'pk', type: 'S' },
         gsis,
-      })
-    ).toThrow('Too many global secondary indexes');
+      })).rejects.toThrow('Too many global secondary indexes');
   });
 
-  it('accepts exactly 20 GSIs', () => {
+  it('accepts exactly 20 GSIs', async () => {
     const gsis = Array.from({ length: 20 }, (_, i) => ({
       indexName: `gsi-${i}`,
       hashKey: { name: `attr${i}`, type: 'S' as const },
       projection: 'KEYS_ONLY' as const,
     }));
-    expect(() =>
-      createTable(new ItemStore(), {
+    await createTable(new ItemStore(), {
         tableName: 'max-gsis',
         hashKey: { name: 'pk', type: 'S' },
         gsis,
-      })
-    ).not.toThrow();
+      });
   });
 });

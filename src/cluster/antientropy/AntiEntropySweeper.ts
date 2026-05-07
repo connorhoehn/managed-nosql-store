@@ -240,7 +240,7 @@ export class AntiEntropySweeper {
     // node may have fewer; we only sync tables both sides know about).
     const tableSets = new Map<string, Set<string>>();
     for (const r of replicas) {
-      tableSets.set(r.id, new Set(r.store.listTables()));
+      tableSets.set(r.id, new Set(await r.store.listTables()));
     }
     const allTables = new Set<string>();
     for (const s of tableSets.values()) {

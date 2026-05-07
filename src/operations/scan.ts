@@ -12,13 +12,13 @@ import {
   ConsumedCapacity,
   validateSelect,
   validateConsistentReadOnIndex,
-  synthReadCapacity,
+  buildReadCapacity,
 } from './capacity';
 
 export interface ScanInput {
   tableName: string;
   filterExpression?: string;
-  /** Parallel scan: 0-based segment index (0 … totalSegments-1). */
+  /** Parallel scan: 0-based segment index (0 ... totalSegments-1). */
   segment?: number;
   totalSegments?: number;
   limit?: number;
@@ -80,22 +80,20 @@ export function scan(store: ItemStore, input: ScanInput): ScanOutput {
   // Resume from ExclusiveStartKey — skip items until we find the key then continue after it
   if (exclusiveStartKey) {
     const startStr = JSON.stringify(exclusiveStartKey);
+    const filtered: Item[] = [];
     let found = false;
-    candidates = candidates.filter(item => {
-      if (found) return true;
-      const itemKey = store.extractKey(tableName, item);
-      if (JSON.stringify(itemKey) === startStr) { found = true; return false; }
-      return false;
-    });
+    for (const item of candidates) {
+      if (found) {
+        filtered.push(item);
+      } else {
+        const itemKey = store.extractKey(tableName, item);
+        if (JSON.stringify(itemKey) === startStr) { found = true; }
+      }
+    }
+    candidates = filtered;
   }
 
   // DynamoDB semantics: Limit applies to scanned items BEFORE FilterExpression
-  // is applied. LastEvaluatedKey is set whenever the Limit was HIT — i.e., the
-  // slice equals the limit — even if we don't yet know whether more items
-  // exist. amazon/dynamodb-local emits LEK whenever the page filled to Limit,
-  // regardless of whether additional candidates remain. The caller must
-  // paginate via LEK; the next page may return zero items if the end of the
-  // dataset was reached exactly. ScannedCount is bounded by Limit.
   const totalCandidates = candidates.length;
   let limited = false;
   if (limit !== undefined && totalCandidates > limit) {
@@ -105,10 +103,6 @@ export function scan(store: ItemStore, input: ScanInput): ScanOutput {
   const scannedCount = candidates.length;
 
   let lastEvaluatedKey: Key | undefined;
-  // Emit LEK whenever the slice equals the limit — matches DDB-local. This
-  // includes the boundary case where Count == Limit exactly (totalCandidates
-  // == limit, no truncation), since DDB cannot distinguish "ran out of items"
-  // from "hit the limit" without scanning one more item.
   const hitLimit = limit !== undefined && limit > 0 && scannedCount === limit;
   if (limited || hitLimit) {
     const last = candidates[candidates.length - 1];
@@ -130,10 +124,10 @@ export function scan(store: ItemStore, input: ScanInput): ScanOutput {
   validateSelect(input.select, input.projectionExpression, !!input.indexName);
 
   const items = input.select === 'COUNT' ? [] : candidates;
-  const consumedCapacity = synthReadCapacity(
+  const consumedCapacity = buildReadCapacity(
     input.returnConsumedCapacity,
     tableName,
-    scannedCount,
+    candidates,
     !!input.consistentRead,
     input.indexName,
     isGSI,

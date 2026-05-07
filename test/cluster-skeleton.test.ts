@@ -29,7 +29,7 @@ describe('ClusterManager (skeleton)', () => {
 
   it('can perform replicated PutItem', async () => {
     const store = cluster.getStore();
-    createTable(store, {
+    await createTable(store, {
       tableName: 'test',
       hashKey: { name: 'pk', type: 'S' },
     });
@@ -47,7 +47,7 @@ describe('ClusterManager (skeleton)', () => {
 
   it('can perform replicated GetItem', async () => {
     const store = cluster.getStore();
-    createTable(store, {
+    await createTable(store, {
       tableName: 'test',
       hashKey: { name: 'pk', type: 'S' },
     });

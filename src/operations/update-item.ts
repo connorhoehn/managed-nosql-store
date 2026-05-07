@@ -23,8 +23,7 @@ export function updateItem(store: ItemStore, input: UpdateItemInput): UpdateItem
   const { tableName, key, updateExpression, conditionExpression, returnValues = 'NONE' } = input;
   // H-3: validate the entire ExpressionAttributeNames map up-front so a
   // malicious entry rejects even if the updateExpression never references
-  // its placeholder. resolveName() will re-validate any name it resolves —
-  // this is just fail-fast.
+  // its placeholder.
   validateExpressionAttributeNames(input.expressionAttributeNames);
   const ctx: ExpressionContext = {
     expressionAttributeNames: input.expressionAttributeNames,

@@ -16,14 +16,14 @@ import { ConditionalCheckFailedException } from '../src/errors';
 
 let store: ItemStore;
 
-beforeEach(() => {
+beforeEach(async () => {
   store = new ItemStore();
-  createTable(store, {
+  await createTable(store, {
     tableName: 'concurrent',
     hashKey: { name: 'pk', type: 'S' },
     sortKey: { name: 'sk', type: 'S' },
   });
-  createTable(store, {
+  await createTable(store, {
     tableName: 'counters',
     hashKey: { name: 'id', type: 'S' },
   });
@@ -32,8 +32,8 @@ beforeEach(() => {
 describe('Parallel PutItem operations', () => {
   it('100 parallel puts to distinct keys — all succeed without corruption', async () => {
     const promises = Array.from({ length: 100 }, (_, i) =>
-      Promise.resolve().then(() =>
-        putItem(store, {
+      Promise.resolve().then(async () =>
+        await putItem(store, {
           tableName: 'concurrent',
           item: { pk: { S: `pk${i}` }, sk: { S: `sk${i}` }, val: { N: String(i) } },
         })
@@ -43,7 +43,7 @@ describe('Parallel PutItem operations', () => {
 
     // Verify all 100 items are present and correct
     for (let i = 0; i < 100; i++) {
-      const res = getItem(store, { tableName: 'concurrent', key: { pk: { S: `pk${i}` }, sk: { S: `sk${i}` } } });
+      const res = await getItem(store, { tableName: 'concurrent', key: { pk: { S: `pk${i}` }, sk: { S: `sk${i}` } } });
       expect(res.item).toBeDefined();
       expect(res.item?.['val']).toEqual({ N: String(i) });
     }
@@ -51,8 +51,8 @@ describe('Parallel PutItem operations', () => {
 
   it('200 parallel puts to same partition, different sort keys — no data loss', async () => {
     const promises = Array.from({ length: 200 }, (_, i) =>
-      Promise.resolve().then(() =>
-        putItem(store, {
+      Promise.resolve().then(async () =>
+        await putItem(store, {
           tableName: 'concurrent',
           item: { pk: { S: 'shared' }, sk: { S: `sk${i.toString().padStart(4, '0')}` }, data: { S: `data${i}` } },
         })
@@ -60,7 +60,7 @@ describe('Parallel PutItem operations', () => {
     );
     await Promise.all(promises);
 
-    const out = query(store, {
+    const out = await query(store, {
       tableName: 'concurrent',
       keyConditionExpression: 'pk = :pk',
       expressionAttributeValues: { ':pk': { S: 'shared' } },
@@ -70,8 +70,8 @@ describe('Parallel PutItem operations', () => {
 
   it('150 parallel writes to the SAME key — last write wins, no crash', async () => {
     const promises = Array.from({ length: 150 }, (_, i) =>
-      Promise.resolve().then(() =>
-        putItem(store, {
+      Promise.resolve().then(async () =>
+        await putItem(store, {
           tableName: 'concurrent',
           item: { pk: { S: 'race' }, sk: { S: 'target' }, version: { N: String(i) } },
         })
@@ -79,7 +79,7 @@ describe('Parallel PutItem operations', () => {
     );
     await Promise.all(promises);
 
-    const res = getItem(store, { tableName: 'concurrent', key: { pk: { S: 'race' }, sk: { S: 'target' } } });
+    const res = await getItem(store, { tableName: 'concurrent', key: { pk: { S: 'race' }, sk: { S: 'target' } } });
     expect(res.item).toBeDefined();
     // The final value should be a valid number (one of the writes won)
     const version = parseInt((res.item!['version'] as any).N, 10);
@@ -92,7 +92,7 @@ describe('Parallel GetItem operations', () => {
   it('100 parallel gets on existing items — all return correct data', async () => {
     // Seed data
     for (let i = 0; i < 100; i++) {
-      putItem(store, {
+      await putItem(store, {
         tableName: 'concurrent',
         item: { pk: { S: `reader${i}` }, sk: { S: 'data' }, payload: { S: `value${i}` } },
       });
@@ -100,8 +100,8 @@ describe('Parallel GetItem operations', () => {
 
     const results = await Promise.all(
       Array.from({ length: 100 }, (_, i) =>
-        Promise.resolve().then(() =>
-          getItem(store, { tableName: 'concurrent', key: { pk: { S: `reader${i}` }, sk: { S: 'data' } } })
+        Promise.resolve().then(async () =>
+          await getItem(store, { tableName: 'concurrent', key: { pk: { S: `reader${i}` }, sk: { S: 'data' } } })
         )
       )
     );
@@ -112,15 +112,15 @@ describe('Parallel GetItem operations', () => {
   });
 
   it('200 parallel gets on the SAME key — all return consistent data', async () => {
-    putItem(store, {
+    await putItem(store, {
       tableName: 'concurrent',
       item: { pk: { S: 'hot' }, sk: { S: 'item' }, counter: { N: '42' } },
     });
 
     const results = await Promise.all(
       Array.from({ length: 200 }, () =>
-        Promise.resolve().then(() =>
-          getItem(store, { tableName: 'concurrent', key: { pk: { S: 'hot' }, sk: { S: 'item' } } })
+        Promise.resolve().then(async () =>
+          await getItem(store, { tableName: 'concurrent', key: { pk: { S: 'hot' }, sk: { S: 'item' } } })
         )
       )
     );
@@ -133,14 +133,14 @@ describe('Parallel GetItem operations', () => {
 
 describe('Parallel UpdateItem operations', () => {
   it('100 parallel increments — final value reflects all updates', async () => {
-    putItem(store, {
+    await putItem(store, {
       tableName: 'counters',
       item: { id: { S: 'counter1' }, count: { N: '0' } },
     });
 
     const promises = Array.from({ length: 100 }, () =>
-      Promise.resolve().then(() =>
-        updateItem(store, {
+      Promise.resolve().then(async () =>
+        await updateItem(store, {
           tableName: 'counters',
           key: { id: { S: 'counter1' } },
           updateExpression: 'SET count = count + :one',
@@ -150,19 +150,19 @@ describe('Parallel UpdateItem operations', () => {
     );
     await Promise.all(promises);
 
-    const res = getItem(store, { tableName: 'counters', key: { id: { S: 'counter1' } } });
+    const res = await getItem(store, { tableName: 'counters', key: { id: { S: 'counter1' } } });
     // Since JS is single-threaded in event loop, all 100 increments should apply
     expect(res.item?.['count']).toEqual({ N: '100' });
   });
 
   it('100 parallel updates to distinct keys — all succeed', async () => {
     for (let i = 0; i < 100; i++) {
-      putItem(store, { tableName: 'counters', item: { id: { S: `c${i}` }, val: { N: '0' } } });
+      await putItem(store, { tableName: 'counters', item: { id: { S: `c${i}` }, val: { N: '0' } } });
     }
 
     const promises = Array.from({ length: 100 }, (_, i) =>
-      Promise.resolve().then(() =>
-        updateItem(store, {
+      Promise.resolve().then(async () =>
+        await updateItem(store, {
           tableName: 'counters',
           key: { id: { S: `c${i}` } },
           updateExpression: 'SET val = :v',
@@ -173,7 +173,7 @@ describe('Parallel UpdateItem operations', () => {
     await Promise.all(promises);
 
     for (let i = 0; i < 100; i++) {
-      const res = getItem(store, { tableName: 'counters', key: { id: { S: `c${i}` } } });
+      const res = await getItem(store, { tableName: 'counters', key: { id: { S: `c${i}` } } });
       expect(res.item?.['val']).toEqual({ N: String(i * 10) });
     }
   });
@@ -182,33 +182,33 @@ describe('Parallel UpdateItem operations', () => {
 describe('Parallel DeleteItem operations', () => {
   it('100 parallel deletes — all items removed', async () => {
     for (let i = 0; i < 100; i++) {
-      putItem(store, { tableName: 'counters', item: { id: { S: `del${i}` }, data: { S: 'bye' } } });
+      await putItem(store, { tableName: 'counters', item: { id: { S: `del${i}` }, data: { S: 'bye' } } });
     }
 
     const promises = Array.from({ length: 100 }, (_, i) =>
-      Promise.resolve().then(() =>
-        deleteItem(store, { tableName: 'counters', key: { id: { S: `del${i}` } } })
+      Promise.resolve().then(async () =>
+        await deleteItem(store, { tableName: 'counters', key: { id: { S: `del${i}` } } })
       )
     );
     await Promise.all(promises);
 
     for (let i = 0; i < 100; i++) {
-      const res = getItem(store, { tableName: 'counters', key: { id: { S: `del${i}` } } });
+      const res = await getItem(store, { tableName: 'counters', key: { id: { S: `del${i}` } } });
       expect(res.item).toBeUndefined();
     }
   });
 
   it('100 parallel deletes on the SAME key — no crash, item is gone', async () => {
-    putItem(store, { tableName: 'counters', item: { id: { S: 'target' }, data: { S: 'exists' } } });
+    await putItem(store, { tableName: 'counters', item: { id: { S: 'target' }, data: { S: 'exists' } } });
 
     const promises = Array.from({ length: 100 }, () =>
-      Promise.resolve().then(() =>
-        deleteItem(store, { tableName: 'counters', key: { id: { S: 'target' } } })
+      Promise.resolve().then(async () =>
+        await deleteItem(store, { tableName: 'counters', key: { id: { S: 'target' } } })
       )
     );
     await Promise.all(promises);
 
-    const res = getItem(store, { tableName: 'counters', key: { id: { S: 'target' } } });
+    const res = await getItem(store, { tableName: 'counters', key: { id: { S: 'target' } } });
     expect(res.item).toBeUndefined();
   });
 });
@@ -219,9 +219,9 @@ describe('Race conditions: simultaneous conditional writes to the same key', () 
     let failCount = 0;
 
     const promises = Array.from({ length: 50 }, (_, i) =>
-      Promise.resolve().then(() => {
+      Promise.resolve().then(async () => {
         try {
-          putItem(store, {
+          await putItem(store, {
             tableName: 'counters',
             item: { id: { S: 'unique' }, creator: { S: `writer${i}` } },
             conditionExpression: 'attribute_not_exists(id)',
@@ -242,12 +242,12 @@ describe('Race conditions: simultaneous conditional writes to the same key', () 
     expect(successCount).toBe(1);
     expect(failCount).toBe(49);
 
-    const res = getItem(store, { tableName: 'counters', key: { id: { S: 'unique' } } });
+    const res = await getItem(store, { tableName: 'counters', key: { id: { S: 'unique' } } });
     expect(res.item).toBeDefined();
   });
 
-  it('optimistic locking via version — sequential conditional updates', () => {
-    putItem(store, { tableName: 'counters', item: { id: { S: 'versioned' }, version: { N: '0' }, data: { S: 'initial' } } });
+  it('optimistic locking via version — sequential conditional updates', async () => {
+    await putItem(store, { tableName: 'counters', item: { id: { S: 'versioned' }, version: { N: '0' }, data: { S: 'initial' } } });
 
     let successCount = 0;
     let failCount = 0;
@@ -255,7 +255,7 @@ describe('Race conditions: simultaneous conditional writes to the same key', () 
     // All 100 try to update from version=0 to version=1
     for (let i = 0; i < 100; i++) {
       try {
-        updateItem(store, {
+        await updateItem(store, {
           tableName: 'counters',
           key: { id: { S: 'versioned' } },
           updateExpression: 'SET version = :newV, data = :d',
@@ -275,17 +275,17 @@ describe('Race conditions: simultaneous conditional writes to the same key', () 
 
     expect(successCount).toBe(1);
     expect(failCount).toBe(99);
-    const res = getItem(store, { tableName: 'counters', key: { id: { S: 'versioned' } } });
+    const res = await getItem(store, { tableName: 'counters', key: { id: { S: 'versioned' } } });
     expect(res.item?.['version']).toEqual({ N: '1' });
   });
 
-  it('conditional delete — only first succeeds', () => {
-    putItem(store, { tableName: 'counters', item: { id: { S: 'deleteme' }, status: { S: 'pending' } } });
+  it('conditional delete — only first succeeds', async () => {
+    await putItem(store, { tableName: 'counters', item: { id: { S: 'deleteme' }, status: { S: 'pending' } } });
 
     let successCount = 0;
     for (let i = 0; i < 50; i++) {
       try {
-        deleteItem(store, {
+        await deleteItem(store, {
           tableName: 'counters',
           key: { id: { S: 'deleteme' } },
           conditionExpression: 'attribute_exists(id)',
@@ -305,7 +305,7 @@ describe('Parallel Query/Scan while writes are happening', () => {
   it('interleaved writes and queries — queries always see consistent data', async () => {
     // Seed some initial data
     for (let i = 0; i < 50; i++) {
-      putItem(store, {
+      await putItem(store, {
         tableName: 'concurrent',
         item: { pk: { S: 'mixed' }, sk: { S: `item${i.toString().padStart(3, '0')}` }, val: { N: String(i) } },
       });
@@ -313,8 +313,8 @@ describe('Parallel Query/Scan while writes are happening', () => {
 
     // Fire writes and queries concurrently
     const writePromises = Array.from({ length: 50 }, (_, i) =>
-      Promise.resolve().then(() =>
-        putItem(store, {
+      Promise.resolve().then(async () =>
+        await putItem(store, {
           tableName: 'concurrent',
           item: { pk: { S: 'mixed' }, sk: { S: `item${(50 + i).toString().padStart(3, '0')}` }, val: { N: String(50 + i) } },
         })
@@ -322,8 +322,8 @@ describe('Parallel Query/Scan while writes are happening', () => {
     );
 
     const queryPromises = Array.from({ length: 20 }, () =>
-      Promise.resolve().then(() =>
-        query(store, {
+      Promise.resolve().then(async () =>
+        await query(store, {
           tableName: 'concurrent',
           keyConditionExpression: 'pk = :pk',
           expressionAttributeValues: { ':pk': { S: 'mixed' } },
@@ -346,7 +346,7 @@ describe('Parallel Query/Scan while writes are happening', () => {
     }
 
     // Final state: all 100 items
-    const final = query(store, {
+    const final = await query(store, {
       tableName: 'concurrent',
       keyConditionExpression: 'pk = :pk',
       expressionAttributeValues: { ':pk': { S: 'mixed' } },
@@ -356,7 +356,7 @@ describe('Parallel Query/Scan while writes are happening', () => {
 
   it('parallel scan during writes — scan returns consistent snapshot', async () => {
     for (let i = 0; i < 100; i++) {
-      putItem(store, {
+      await putItem(store, {
         tableName: 'counters',
         item: { id: { S: `scan${i}` }, group: { S: i % 2 === 0 ? 'even' : 'odd' } },
       });
@@ -364,8 +364,8 @@ describe('Parallel Query/Scan while writes are happening', () => {
 
     // More writes + concurrent scans
     const writePromises = Array.from({ length: 50 }, (_, i) =>
-      Promise.resolve().then(() =>
-        putItem(store, {
+      Promise.resolve().then(async () =>
+        await putItem(store, {
           tableName: 'counters',
           item: { id: { S: `scan${100 + i}` }, group: { S: 'new' } },
         })
@@ -373,8 +373,8 @@ describe('Parallel Query/Scan while writes are happening', () => {
     );
 
     const scanPromises = Array.from({ length: 10 }, () =>
-      Promise.resolve().then(() =>
-        scan(store, { tableName: 'counters' })
+      Promise.resolve().then(async () =>
+        await scan(store, { tableName: 'counters' })
       )
     );
 
@@ -392,7 +392,7 @@ describe('Parallel Query/Scan while writes are happening', () => {
   it('mixed read/write/delete — store stays consistent', async () => {
     // Seed 200 items
     for (let i = 0; i < 200; i++) {
-      putItem(store, {
+      await putItem(store, {
         tableName: 'concurrent',
         item: { pk: { S: 'chaos' }, sk: { S: `i${i.toString().padStart(4, '0')}` }, val: { N: String(i) } },
       });
@@ -400,14 +400,14 @@ describe('Parallel Query/Scan while writes are happening', () => {
 
     // Concurrently: 50 deletes, 50 updates, 50 new writes, 50 reads
     const deletes = Array.from({ length: 50 }, (_, i) =>
-      Promise.resolve().then(() =>
-        deleteItem(store, { tableName: 'concurrent', key: { pk: { S: 'chaos' }, sk: { S: `i${i.toString().padStart(4, '0')}` } } })
+      Promise.resolve().then(async () =>
+        await deleteItem(store, { tableName: 'concurrent', key: { pk: { S: 'chaos' }, sk: { S: `i${i.toString().padStart(4, '0')}` } } })
       )
     );
 
     const updates = Array.from({ length: 50 }, (_, i) =>
-      Promise.resolve().then(() =>
-        updateItem(store, {
+      Promise.resolve().then(async () =>
+        await updateItem(store, {
           tableName: 'concurrent',
           key: { pk: { S: 'chaos' }, sk: { S: `i${(50 + i).toString().padStart(4, '0')}` } },
           updateExpression: 'SET val = :v',
@@ -417,8 +417,8 @@ describe('Parallel Query/Scan while writes are happening', () => {
     );
 
     const writes = Array.from({ length: 50 }, (_, i) =>
-      Promise.resolve().then(() =>
-        putItem(store, {
+      Promise.resolve().then(async () =>
+        await putItem(store, {
           tableName: 'concurrent',
           item: { pk: { S: 'chaos' }, sk: { S: `i${(200 + i).toString().padStart(4, '0')}` }, val: { N: String(200 + i) } },
         })
@@ -426,15 +426,15 @@ describe('Parallel Query/Scan while writes are happening', () => {
     );
 
     const reads = Array.from({ length: 50 }, (_, i) =>
-      Promise.resolve().then(() =>
-        getItem(store, { tableName: 'concurrent', key: { pk: { S: 'chaos' }, sk: { S: `i${(100 + i).toString().padStart(4, '0')}` } } })
+      Promise.resolve().then(async () =>
+        await getItem(store, { tableName: 'concurrent', key: { pk: { S: 'chaos' }, sk: { S: `i${(100 + i).toString().padStart(4, '0')}` } } })
       )
     );
 
     await Promise.all([...deletes, ...updates, ...writes, ...reads]);
 
     // Verify final state
-    const final = query(store, {
+    const final = await query(store, {
       tableName: 'concurrent',
       keyConditionExpression: 'pk = :pk',
       expressionAttributeValues: { ':pk': { S: 'chaos' } },
@@ -459,15 +459,15 @@ describe('Parallel Query/Scan while writes are happening', () => {
 });
 
 describe('High contention on single partition', () => {
-  it('500 sequential writes to same partition, verify query returns all', () => {
+  it('500 sequential writes to same partition, verify query returns all', async () => {
     for (let i = 0; i < 500; i++) {
-      putItem(store, {
+      await putItem(store, {
         tableName: 'concurrent',
         item: { pk: { S: 'hot-partition' }, sk: { S: `entry${i.toString().padStart(4, '0')}` }, idx: { N: String(i) } },
       });
     }
 
-    const out = query(store, {
+    const out = await query(store, {
       tableName: 'concurrent',
       keyConditionExpression: 'pk = :pk',
       expressionAttributeValues: { ':pk': { S: 'hot-partition' } },
@@ -479,17 +479,17 @@ describe('High contention on single partition', () => {
     expect(sks).toEqual([...sks].sort());
   });
 
-  it('alternating put/delete on same key 200 times — final state is deterministic', () => {
+  it('alternating put/delete on same key 200 times — final state is deterministic', async () => {
     for (let i = 0; i < 200; i++) {
       if (i % 2 === 0) {
-        putItem(store, { tableName: 'counters', item: { id: { S: 'toggle' }, state: { S: 'on' } } });
+        await putItem(store, { tableName: 'counters', item: { id: { S: 'toggle' }, state: { S: 'on' } } });
       } else {
-        deleteItem(store, { tableName: 'counters', key: { id: { S: 'toggle' } } });
+        await deleteItem(store, { tableName: 'counters', key: { id: { S: 'toggle' } } });
       }
     }
 
     // 200 iterations, last is even (i=198 -> put, i=199 -> delete)
-    const res = getItem(store, { tableName: 'counters', key: { id: { S: 'toggle' } } });
+    const res = await getItem(store, { tableName: 'counters', key: { id: { S: 'toggle' } } });
     expect(res.item).toBeUndefined(); // Last op was delete (i=199)
   });
 });

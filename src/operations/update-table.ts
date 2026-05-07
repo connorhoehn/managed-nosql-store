@@ -1,5 +1,5 @@
 import { ItemStore } from '../store/ItemStore';
-import { GSISchema, TableSchema } from '../types';
+import { GSISchema, TableSchema, BillingMode, ProvisionedThroughput } from '../types';
 import { ValidationException } from '../errors';
 
 const MAX_GSIS = 20;
@@ -24,6 +24,8 @@ export interface GSIUpdate {
 export interface UpdateTableInput {
   tableName: string;
   gsiUpdates?: GSIUpdate[];
+  billingMode?: BillingMode;
+  provisionedThroughput?: ProvisionedThroughput;
 }
 
 export interface UpdateTableOutput {
@@ -71,6 +73,25 @@ export function updateTable(store: ItemStore, input: UpdateTableInput): UpdateTa
     } else if (u.Delete) {
       store.removeGSI(input.tableName, u.Delete.indexName);
     }
+  }
+
+  // Update billing mode / provisioned throughput if specified
+  if (input.billingMode !== undefined || input.provisionedThroughput !== undefined) {
+    const newBillingMode = input.billingMode ?? schema.billingMode;
+    if (newBillingMode === 'PROVISIONED') {
+      const newThroughput = input.provisionedThroughput ?? schema.provisionedThroughput;
+      if (!newThroughput) {
+        throw new ValidationException(
+          'One or more parameter values were invalid: ReadCapacityUnits and WriteCapacityUnits must both be specified when BillingMode is PROVISIONED',
+        );
+      }
+      if (newThroughput.ReadCapacityUnits < 1 || newThroughput.WriteCapacityUnits < 1) {
+        throw new ValidationException(
+          'One or more parameter values were invalid: ReadCapacityUnits and WriteCapacityUnits must be at least 1',
+        );
+      }
+    }
+    store.updateBillingMode(input.tableName, input.billingMode, input.provisionedThroughput);
   }
 
   return {

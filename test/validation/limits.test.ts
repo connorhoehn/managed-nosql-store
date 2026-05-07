@@ -40,11 +40,11 @@ describe('DynamoDB validation limits (E1-E3)', () => {
     } catch {}
   });
 
-  it('E1: rejects items over 400KB', async () => {
+  it('E1: rejects items over 400KB', () => {
     // Create item > 400KB (use large string attribute)
     const largeData = 'x'.repeat(401 * 1024);
 
-    await expect(
+    expect(() =>
       putItem(store, {
         tableName: 'TestTable',
         item: {
@@ -52,14 +52,14 @@ describe('DynamoDB validation limits (E1-E3)', () => {
           data: { S: largeData },
         },
       })
-    ).rejects.toThrow('Item size has exceeded the maximum allowed size of 400 KB');
+    ).toThrow('Item size has exceeded the maximum allowed size of 400 KB');
   });
 
-  it('E1: allows items under 400KB', async () => {
+  it('E1: allows items under 400KB', () => {
     // Create item ~300KB (should succeed)
     const okData = 'x'.repeat(300 * 1024);
 
-    await expect(
+    expect(() =>
       putItem(store, {
         tableName: 'TestTable',
         item: {
@@ -67,7 +67,7 @@ describe('DynamoDB validation limits (E1-E3)', () => {
           data: { S: okData },
         },
       })
-    ).resolves.not.toThrow();
+    ).not.toThrow();
   });
 
   it('E2: BatchWriteItem rejects > 25 items', () => {
@@ -80,14 +80,12 @@ describe('DynamoDB validation limits (E1-E3)', () => {
       });
     }
 
-    expect(() =>
-      batchWriteItem(store, {
+    expect(() => batchWriteItem(store, {
         requestItems: { TestTable: requests },
-      })
-    ).toThrow('Too many items requested for the BatchWriteItem call');
+      })).toThrow('Too many items requested for the BatchWriteItem call');
   });
 
-  it('E2: BatchWriteItem allows <= 25 items', () => {
+  it('E2: BatchWriteItem allows <= 25 items', async () => {
     const requests = [];
     for (let i = 0; i < 25; i++) {
       requests.push({
@@ -97,11 +95,9 @@ describe('DynamoDB validation limits (E1-E3)', () => {
       });
     }
 
-    expect(() =>
-      batchWriteItem(store, {
+    await batchWriteItem(store, {
         requestItems: { TestTable: requests },
-      })
-    ).not.toThrow();
+      });
   });
 
   it('E2: BatchGetItem rejects > 100 keys', () => {
@@ -110,28 +106,24 @@ describe('DynamoDB validation limits (E1-E3)', () => {
       keys.push({ id: { S: `item-${i}` } });
     }
 
-    expect(() =>
-      batchGetItem(store, {
+    expect(() => batchGetItem(store, {
         requestItems: {
           TestTable: { keys },
         },
-      })
-    ).toThrow('Too many items requested for the BatchGetItem call');
+      })).toThrow('Too many items requested for the BatchGetItem call');
   });
 
-  it('E2: BatchGetItem allows <= 100 keys', () => {
+  it('E2: BatchGetItem allows <= 100 keys', async () => {
     const keys = [];
     for (let i = 0; i < 100; i++) {
       keys.push({ id: { S: `item-${i}` } });
     }
 
-    expect(() =>
-      batchGetItem(store, {
+    await batchGetItem(store, {
         requestItems: {
           TestTable: { keys },
         },
-      })
-    ).not.toThrow();
+      });
   });
 
   it('E3: TransactWriteItems rejects > 100 items', () => {
@@ -145,12 +137,10 @@ describe('DynamoDB validation limits (E1-E3)', () => {
       });
     }
 
-    expect(() =>
-      transactWriteItems(store, { transactItems })
-    ).toThrow('Member must have length less than or equal to 100');
+    expect(() => transactWriteItems(store, { transactItems })).toThrow('Member must have length less than or equal to 100');
   });
 
-  it('E3: TransactWriteItems allows <= 100 items', () => {
+  it('E3: TransactWriteItems allows <= 100 items', async () => {
     const transactItems = [];
     for (let i = 0; i < 100; i++) {
       transactItems.push({
@@ -161,9 +151,7 @@ describe('DynamoDB validation limits (E1-E3)', () => {
       });
     }
 
-    expect(() =>
-      transactWriteItems(store, { transactItems })
-    ).not.toThrow();
+    await transactWriteItems(store, { transactItems });
   });
 
   it('E2: BatchWriteItem counts items across all tables', async () => {
@@ -192,13 +180,11 @@ describe('DynamoDB validation limits (E1-E3)', () => {
       });
     }
 
-    expect(() =>
-      batchWriteItem(store, {
+    expect(() => batchWriteItem(store, {
         requestItems: {
           TestTable: requests1,
           TestTable2: requests2,
         },
-      })
-    ).toThrow('Too many items requested for the BatchWriteItem call');
+      })).toThrow('Too many items requested for the BatchWriteItem call');
   });
 });

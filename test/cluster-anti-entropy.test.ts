@@ -14,12 +14,12 @@ import type { Item } from '../src/types';
 
 const NODES = ['node-0', 'node-1', 'node-2'];
 
-function makeCluster(): MultiNodeCluster {
+async function makeCluster(): Promise<MultiNodeCluster> {
   const c = new MultiNodeCluster({
     nodes: NODES,
     antiEntropy: { alertOnDivergence: false },
   });
-  c.createTable({
+  await c.createTable({
     tableName: 'items',
     hashKey: { name: 'pk', type: 'S' },
     sortKey: { name: 'sk', type: 'S' },
@@ -37,13 +37,13 @@ function readEverywhere(cluster: MultiNodeCluster, pk: string, sk: string) {
 describe('MultiNodeCluster - Anti-entropy / Merkle sync', () => {
   let cluster: MultiNodeCluster;
 
-  beforeEach(() => {
-    cluster = makeCluster();
+  beforeEach(async () => {
+    cluster = await makeCluster();
   });
 
   it('quiescent cluster: sweep finds no divergence', async () => {
     for (let i = 0; i < 50; i++) {
-      cluster.put('items', {
+      await cluster.put('items', {
         pk: { S: `quiet-${i}` },
         sk: { S: 'data' },
         v: { N: String(i) },
@@ -56,7 +56,7 @@ describe('MultiNodeCluster - Anti-entropy / Merkle sync', () => {
   });
 
   it('repairs a follower that drifted (overwritten value)', async () => {
-    cluster.put('items', {
+    await cluster.put('items', {
       pk: { S: 'drift' },
       sk: { S: 'k' },
       v: { N: '100' },
@@ -89,7 +89,7 @@ describe('MultiNodeCluster - Anti-entropy / Merkle sync', () => {
   it('repairs a follower that lost an item (missed write)', async () => {
     // Write 5 items normally.
     for (let i = 0; i < 5; i++) {
-      cluster.put('items', {
+      await cluster.put('items', {
         pk: { S: `lost-${i}` },
         sk: { S: 'k' },
         v: { N: String(i) },
@@ -111,7 +111,7 @@ describe('MultiNodeCluster - Anti-entropy / Merkle sync', () => {
   it('removes a phantom item that exists only on a follower', async () => {
     // Write 3 legit items.
     for (let i = 0; i < 3; i++) {
-      cluster.put('items', {
+      await cluster.put('items', {
         pk: { S: `legit-${i}` },
         sk: { S: 'k' },
         v: { N: String(i) },
@@ -139,7 +139,7 @@ describe('MultiNodeCluster - Anti-entropy / Merkle sync', () => {
   it('handles many divergences in a single sweep', async () => {
     // Seed 100 items.
     for (let i = 0; i < 100; i++) {
-      cluster.put('items', {
+      await cluster.put('items', {
         pk: { S: `bulk-${i}` },
         sk: { S: 'k' },
         v: { N: String(i) },
@@ -170,7 +170,7 @@ describe('MultiNodeCluster - Anti-entropy / Merkle sync', () => {
   });
 
   it('onDivergence hook fires for divergent pairs only', async () => {
-    cluster.put('items', { pk: { S: 'h' }, sk: { S: 'k' }, v: { N: '1' } });
+    await cluster.put('items', { pk: { S: 'h' }, sk: { S: 'k' }, v: { N: '1' } });
     const n1 = cluster.getNode('node-1')!;
     n1.store.put('items', { pk: { S: 'h' }, sk: { S: 'k' }, v: { N: '2' } });
 
@@ -184,12 +184,12 @@ describe('MultiNodeCluster - Anti-entropy / Merkle sync', () => {
         },
       },
     });
-    c2.createTable({
+    await c2.createTable({
       tableName: 'items',
       hashKey: { name: 'pk', type: 'S' },
       sortKey: { name: 'sk', type: 'S' },
     });
-    c2.put('items', { pk: { S: 'a' }, sk: { S: 'b' }, v: { N: '1' } });
+    await c2.put('items', { pk: { S: 'a' }, sk: { S: 'b' }, v: { N: '1' } });
     // Inject drift on c2's node-1 too.
     c2.getNode('node-1')!.store.put('items', {
       pk: { S: 'a' },
@@ -205,12 +205,12 @@ describe('MultiNodeCluster - Anti-entropy / Merkle sync', () => {
       nodes: NODES,
       antiEntropy: { intervalMs: 5, alertOnDivergence: false },
     });
-    c.createTable({
+    await c.createTable({
       tableName: 'items',
       hashKey: { name: 'pk', type: 'S' },
       sortKey: { name: 'sk', type: 'S' },
     });
-    c.put('items', { pk: { S: 'p' }, sk: { S: 's' }, v: { N: '1' } });
+    await c.put('items', { pk: { S: 'p' }, sk: { S: 's' }, v: { N: '1' } });
     c.getNode('node-1')!.store.put('items', {
       pk: { S: 'p' },
       sk: { S: 's' },

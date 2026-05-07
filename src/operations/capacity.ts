@@ -1,4 +1,11 @@
 import { ValidationException } from '../errors';
+import { Item } from '../types';
+import {
+  CapacityManager,
+  calculateItemSizeBytes,
+  calculateReadRCU,
+  calculateWriteWCU,
+} from '../capacity';
 
 export type Select = 'ALL_ATTRIBUTES' | 'ALL_PROJECTED_ATTRIBUTES' | 'SPECIFIC_ATTRIBUTES' | 'COUNT';
 export type ReturnConsumedCapacity = 'NONE' | 'TOTAL' | 'INDEXES';
@@ -7,9 +14,10 @@ export interface ConsumedCapacity {
   TableName: string;
   CapacityUnits?: number;
   ReadCapacityUnits?: number;
-  Table?: { CapacityUnits: number; ReadCapacityUnits: number };
-  GlobalSecondaryIndexes?: Record<string, { CapacityUnits: number; ReadCapacityUnits: number }>;
-  LocalSecondaryIndexes?: Record<string, { CapacityUnits: number; ReadCapacityUnits: number }>;
+  WriteCapacityUnits?: number;
+  Table?: { CapacityUnits: number; ReadCapacityUnits?: number; WriteCapacityUnits?: number };
+  GlobalSecondaryIndexes?: Record<string, { CapacityUnits: number; ReadCapacityUnits?: number; WriteCapacityUnits?: number }>;
+  LocalSecondaryIndexes?: Record<string, { CapacityUnits: number; ReadCapacityUnits?: number; WriteCapacityUnits?: number }>;
 }
 
 export function validateSelect(
@@ -40,31 +48,105 @@ export function validateConsistentReadOnIndex(consistentRead: boolean | undefine
 }
 
 /**
- * Synthesize a ConsumedCapacity for a read operation. We do not track real
- * RCUs (everything is in-memory), so the numbers mirror DDB's documented
- * accounting (0.5 units per 4KB read for eventually-consistent, 1.0 for
- * strongly-consistent) so SDK consumers that destructure ConsumedCapacity
- * don't break. This is NOT a capacity simulator.
+ * Build a real ConsumedCapacity based on actual item sizes.
+ * When a CapacityManager is provided, consumption is tracked/enforced through it.
+ * Falls back to size-based calculation when no manager is provided.
  */
-export function synthReadCapacity(
+export function buildReadCapacity(
   mode: ReturnConsumedCapacity | undefined,
   tableName: string,
-  scannedCount: number,
+  items: Item[],
   consistentRead: boolean,
   indexName?: string,
   isGSI?: boolean,
+  capacityManager?: CapacityManager,
+  partitionKey?: string,
 ): ConsumedCapacity | undefined {
   if (!mode || mode === 'NONE') return undefined;
-  const units = scannedCount * (consistentRead ? 1.0 : 0.5);
-  const cc: ConsumedCapacity = { TableName: tableName, CapacityUnits: units, ReadCapacityUnits: units };
+
+  // Calculate real RCU based on item sizes
+  let totalUnits = 0;
+  if (items.length === 0) {
+    // Empty result still costs minimum RCU
+    totalUnits = consistentRead ? 1.0 : 0.5;
+  } else {
+    for (const item of items) {
+      const sizeBytes = calculateItemSizeBytes(item);
+      totalUnits += calculateReadRCU(sizeBytes, consistentRead);
+    }
+  }
+
+  // If we have a capacity manager, record consumption through it
+  if (capacityManager && partitionKey) {
+    // Consumption already happened in the handler; totalUnits is just for reporting
+  }
+
+  const cc: ConsumedCapacity = {
+    TableName: tableName,
+    CapacityUnits: totalUnits,
+    ReadCapacityUnits: totalUnits,
+  };
+
   if (mode === 'INDEXES') {
-    const tableUnits = indexName ? 0 : units;
+    const tableUnits = indexName ? 0 : totalUnits;
     cc.Table = { CapacityUnits: tableUnits, ReadCapacityUnits: tableUnits };
     if (indexName) {
-      const entry = { [indexName]: { CapacityUnits: units, ReadCapacityUnits: units } };
+      const entry = { [indexName]: { CapacityUnits: totalUnits, ReadCapacityUnits: totalUnits } };
       if (isGSI) cc.GlobalSecondaryIndexes = entry;
       else cc.LocalSecondaryIndexes = entry;
     }
   }
+
   return cc;
+}
+
+/**
+ * Build a real ConsumedCapacity for a write operation.
+ */
+export function buildWriteCapacity(
+  mode: ReturnConsumedCapacity | undefined,
+  tableName: string,
+  item: Item,
+  indexName?: string,
+  isGSI?: boolean,
+): ConsumedCapacity | undefined {
+  if (!mode || mode === 'NONE') return undefined;
+
+  const sizeBytes = calculateItemSizeBytes(item);
+  const totalUnits = calculateWriteWCU(sizeBytes);
+
+  const cc: ConsumedCapacity = {
+    TableName: tableName,
+    CapacityUnits: totalUnits,
+    WriteCapacityUnits: totalUnits,
+  };
+
+  if (mode === 'INDEXES') {
+    cc.Table = { CapacityUnits: totalUnits, WriteCapacityUnits: totalUnits };
+    if (indexName) {
+      const entry = { [indexName]: { CapacityUnits: totalUnits, WriteCapacityUnits: totalUnits } };
+      if (isGSI) cc.GlobalSecondaryIndexes = entry;
+      else cc.LocalSecondaryIndexes = entry;
+    }
+  }
+
+  return cc;
+}
+
+/**
+ * Legacy synthesized read capacity (kept for backward compatibility with
+ * callers that don't use CapacityManager yet, e.g. Query/Scan which pass
+ * items through).
+ *
+ * @deprecated Use buildReadCapacity with real item sizes instead.
+ */
+export function synthReadCapacity(
+  mode: ReturnConsumedCapacity | undefined,
+  tableName: string,
+  scannedItems: Item[],
+  consistentRead: boolean,
+  indexName?: string,
+  isGSI?: boolean,
+): ConsumedCapacity | undefined {
+  return buildReadCapacity(mode, tableName, scannedItems, consistentRead, indexName, isGSI);
 }

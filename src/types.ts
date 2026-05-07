@@ -35,6 +35,13 @@ export interface LSISchema {
   projection: { type: ProjectionType; nonKeyAttributes?: string[] };
 }
 
+export type BillingMode = 'PROVISIONED' | 'PAY_PER_REQUEST';
+
+export interface ProvisionedThroughput {
+  ReadCapacityUnits: number;
+  WriteCapacityUnits: number;
+}
+
 export interface TableSchema {
   tableName: string;
   hashKey: KeyDefinition;
@@ -44,6 +51,8 @@ export interface TableSchema {
   streamEnabled?: boolean;
   streamViewType?: 'NEW_IMAGE' | 'OLD_IMAGE' | 'KEYS_ONLY' | 'NEW_AND_OLD_IMAGES';
   ttlAttribute?: string;
+  billingMode?: BillingMode;
+  provisionedThroughput?: ProvisionedThroughput;
 }
 
 export type ReturnValues =

@@ -20,8 +20,8 @@ beforeEach(() => {
 });
 
 describe('10k+ items in a single table', () => {
-  beforeEach(() => {
-    createTable(store, {
+  beforeEach(async () => {
+    await createTable(store, {
       tableName: 'large',
       hashKey: { name: 'pk', type: 'S' },
       sortKey: { name: 'sk', type: 'S' },
@@ -30,7 +30,7 @@ describe('10k+ items in a single table', () => {
     // Insert 10,000 items across 100 partitions
     for (let p = 0; p < 100; p++) {
       for (let s = 0; s < 100; s++) {
-        putItem(store, {
+        await putItem(store, {
           tableName: 'large',
           item: {
             pk: { S: `partition${p.toString().padStart(3, '0')}` },
@@ -43,9 +43,9 @@ describe('10k+ items in a single table', () => {
     }
   });
 
-  it('query returns exactly 100 items for each partition', () => {
+  it('query returns exactly 100 items for each partition', async () => {
     for (let p = 0; p < 100; p++) {
-      const out = query(store, {
+      const out = await query(store, {
         tableName: 'large',
         keyConditionExpression: 'pk = :pk',
         expressionAttributeValues: { ':pk': { S: `partition${p.toString().padStart(3, '0')}` } },
@@ -55,8 +55,8 @@ describe('10k+ items in a single table', () => {
     }
   });
 
-  it('query with sort key range returns correct subset', () => {
-    const out = query(store, {
+  it('query with sort key range returns correct subset', async () => {
+    const out = await query(store, {
       tableName: 'large',
       keyConditionExpression: 'pk = :pk AND sk BETWEEN :lo AND :hi',
       expressionAttributeValues: {
@@ -71,13 +71,13 @@ describe('10k+ items in a single table', () => {
     expect(sks[20]).toBe('sort040');
   });
 
-  it('scan returns all 10,000 items', () => {
+  it('scan returns all 10,000 items', async () => {
     const allItems: any[] = [];
     let exclusiveStartKey: any = undefined;
     let pageCount = 0;
 
     do {
-      const res = scan(store, {
+      const res = await scan(store, {
         tableName: 'large',
         limit: 500,
         exclusiveStartKey,
@@ -92,12 +92,12 @@ describe('10k+ items in a single table', () => {
     expect(new Set(allItems.map(i => `${i.pk.S}|${i.sk.S}`)).size).toBe(10000);
   });
 
-  it('scan with filter still finds correct items', () => {
+  it('scan with filter still finds correct items', async () => {
     const allItems: any[] = [];
     let exclusiveStartKey: any = undefined;
 
     do {
-      const res = scan(store, {
+      const res = await scan(store, {
         tableName: 'large',
         filterExpression: 'category = :cat',
         expressionAttributeValues: { ':cat': { S: 'cat0' } },
@@ -112,13 +112,13 @@ describe('10k+ items in a single table', () => {
     expect(allItems).toHaveLength(1000);
   });
 
-  it('parallel scan with 4 segments covers all items', () => {
+  it('parallel scan with 4 segments covers all items', async () => {
     const allItems: any[] = [];
 
     for (let seg = 0; seg < 4; seg++) {
       let exclusiveStartKey: any = undefined;
       do {
-        const res = scan(store, {
+        const res = await scan(store, {
           tableName: 'large',
           segment: seg,
           totalSegments: 4,
@@ -136,15 +136,15 @@ describe('10k+ items in a single table', () => {
 });
 
 describe('Pagination through large result sets (LastEvaluatedKey)', () => {
-  beforeEach(() => {
-    createTable(store, {
+  beforeEach(async () => {
+    await createTable(store, {
       tableName: 'paginated',
       hashKey: { name: 'pk', type: 'S' },
       sortKey: { name: 'sk', type: 'S' },
     });
 
     for (let i = 0; i < 1000; i++) {
-      putItem(store, {
+      await putItem(store, {
         tableName: 'paginated',
         item: {
           pk: { S: 'singlePartition' },
@@ -155,13 +155,13 @@ describe('Pagination through large result sets (LastEvaluatedKey)', () => {
     }
   });
 
-  it('paginate with limit=1 through 1000 items — no gaps or duplicates', () => {
+  it('paginate with limit=1 through 1000 items — no gaps or duplicates', async () => {
     const allSks: string[] = [];
     let exclusiveStartKey: any = undefined;
     let pages = 0;
 
     do {
-      const res = query(store, {
+      const res = await query(store, {
         tableName: 'paginated',
         keyConditionExpression: 'pk = :pk',
         expressionAttributeValues: { ':pk': { S: 'singlePartition' } },
@@ -179,12 +179,12 @@ describe('Pagination through large result sets (LastEvaluatedKey)', () => {
     expect(allSks).toEqual([...allSks].sort());
   });
 
-  it('paginate with limit=7 (non-dividing) — complete coverage', () => {
+  it('paginate with limit=7 (non-dividing) — complete coverage', async () => {
     const allSks: string[] = [];
     let exclusiveStartKey: any = undefined;
 
     do {
-      const res = query(store, {
+      const res = await query(store, {
         tableName: 'paginated',
         keyConditionExpression: 'pk = :pk',
         expressionAttributeValues: { ':pk': { S: 'singlePartition' } },
@@ -199,12 +199,12 @@ describe('Pagination through large result sets (LastEvaluatedKey)', () => {
     expect(new Set(allSks).size).toBe(1000);
   });
 
-  it('paginate descending — correct reverse order', () => {
+  it('paginate descending — correct reverse order', async () => {
     const allSks: string[] = [];
     let exclusiveStartKey: any = undefined;
 
     do {
-      const res = query(store, {
+      const res = await query(store, {
         tableName: 'paginated',
         keyConditionExpression: 'pk = :pk',
         expressionAttributeValues: { ':pk': { S: 'singlePartition' } },
@@ -225,12 +225,12 @@ describe('Pagination through large result sets (LastEvaluatedKey)', () => {
     }
   });
 
-  it('paginate with filter — filtered items do not break pagination', () => {
+  it('paginate with filter — filtered items do not break pagination', async () => {
     const allItems: any[] = [];
     let exclusiveStartKey: any = undefined;
 
     do {
-      const res = query(store, {
+      const res = await query(store, {
         tableName: 'paginated',
         keyConditionExpression: 'pk = :pk',
         filterExpression: 'idx >= :min',
@@ -247,8 +247,8 @@ describe('Pagination through large result sets (LastEvaluatedKey)', () => {
 });
 
 describe('Multiple GSIs on large tables — consistency', () => {
-  beforeEach(() => {
-    createTable(store, {
+  beforeEach(async () => {
+    await createTable(store, {
       tableName: 'multi-gsi',
       hashKey: { name: 'pk', type: 'S' },
       sortKey: { name: 'sk', type: 'S' },
@@ -273,7 +273,7 @@ describe('Multiple GSIs on large tables — consistency', () => {
     const statuses = ['active', 'archived', 'pending', 'deleted'];
 
     for (let i = 0; i < 2000; i++) {
-      putItem(store, {
+      await putItem(store, {
         tableName: 'multi-gsi',
         item: {
           pk: { S: `user${i % 100}` },
@@ -288,12 +288,12 @@ describe('Multiple GSIs on large tables — consistency', () => {
     }
   });
 
-  it('GSI-category query returns correct items for each category', () => {
+  it('GSI-category query returns correct items for each category', async () => {
     const categories = ['electronics', 'books', 'clothing', 'food', 'toys'];
     let totalCount = 0;
 
     for (const cat of categories) {
-      const out = query(store, {
+      const out = await query(store, {
         tableName: 'multi-gsi',
         indexName: 'gsi-category',
         keyConditionExpression: 'category = :cat',
@@ -309,12 +309,12 @@ describe('Multiple GSIs on large tables — consistency', () => {
     expect(totalCount).toBe(2000);
   });
 
-  it('GSI-status query returns correct items for each status', () => {
+  it('GSI-status query returns correct items for each status', async () => {
     const statuses = ['active', 'archived', 'pending', 'deleted'];
     let totalCount = 0;
 
     for (const status of statuses) {
-      const out = query(store, {
+      const out = await query(store, {
         tableName: 'multi-gsi',
         indexName: 'gsi-status',
         keyConditionExpression: 'status = :s',
@@ -329,8 +329,8 @@ describe('Multiple GSIs on large tables — consistency', () => {
     expect(totalCount).toBe(2000);
   });
 
-  it('GSI-category sort key ordering is correct', () => {
-    const out = query(store, {
+  it('GSI-category sort key ordering is correct', async () => {
+    const out = await query(store, {
       tableName: 'multi-gsi',
       indexName: 'gsi-category',
       keyConditionExpression: 'category = :cat',
@@ -340,11 +340,11 @@ describe('Multiple GSIs on large tables — consistency', () => {
     expect(dates).toEqual([...dates].sort());
   });
 
-  it('GSI stays consistent after updates', () => {
+  it('GSI stays consistent after updates', async () => {
     // Update 100 items: change their category from electronics to books
     for (let i = 0; i < 500; i += 5) {
       // item i has category = electronics (i % 5 == 0)
-      updateItem(store, {
+      await updateItem(store, {
         tableName: 'multi-gsi',
         key: { pk: { S: `user${i % 100}` }, sk: { S: `item${i.toString().padStart(4, '0')}` } },
         updateExpression: 'SET category = :newCat',
@@ -353,7 +353,7 @@ describe('Multiple GSIs on large tables — consistency', () => {
     }
 
     // Electronics should now have 400-100=300
-    const elec = query(store, {
+    const elec = await query(store, {
       tableName: 'multi-gsi',
       indexName: 'gsi-category',
       keyConditionExpression: 'category = :cat',
@@ -362,7 +362,7 @@ describe('Multiple GSIs on large tables — consistency', () => {
     expect(elec.items.length).toBe(300);
 
     // Books should now have 400+100=500
-    const books = query(store, {
+    const books = await query(store, {
       tableName: 'multi-gsi',
       indexName: 'gsi-category',
       keyConditionExpression: 'category = :cat',
@@ -371,10 +371,10 @@ describe('Multiple GSIs on large tables — consistency', () => {
     expect(books.items.length).toBe(500);
   });
 
-  it('GSI stays consistent after deletes', () => {
+  it('GSI stays consistent after deletes', async () => {
     // Delete all items where pk = user0 (20 items)
     for (let i = 0; i < 2000; i += 100) {
-      deleteItem(store, {
+      await deleteItem(store, {
         tableName: 'multi-gsi',
         key: { pk: { S: 'user0' }, sk: { S: `item${i.toString().padStart(4, '0')}` } },
       });
@@ -384,7 +384,7 @@ describe('Multiple GSIs on large tables — consistency', () => {
     const allItems: any[] = [];
     let exclusiveStartKey: any = undefined;
     do {
-      const res = scan(store, { tableName: 'multi-gsi', limit: 500, exclusiveStartKey });
+      const res = await scan(store, { tableName: 'multi-gsi', limit: 500, exclusiveStartKey });
       allItems.push(...res.items);
       exclusiveStartKey = res.lastEvaluatedKey;
     } while (exclusiveStartKey);
@@ -394,7 +394,7 @@ describe('Multiple GSIs on large tables — consistency', () => {
     const categories = ['electronics', 'books', 'clothing', 'food', 'toys'];
     let gsiTotal = 0;
     for (const cat of categories) {
-      const out = query(store, {
+      const out = await query(store, {
         tableName: 'multi-gsi',
         indexName: 'gsi-category',
         keyConditionExpression: 'category = :cat',
@@ -407,14 +407,14 @@ describe('Multiple GSIs on large tables — consistency', () => {
 });
 
 describe('Batch operations at max size repeated many times', () => {
-  beforeEach(() => {
-    createTable(store, {
+  beforeEach(async () => {
+    await createTable(store, {
       tableName: 'batch-stress',
       hashKey: { name: 'id', type: 'S' },
     });
   });
 
-  it('25 puts per batch x 100 batches = 2500 items written correctly', () => {
+  it('25 puts per batch x 100 batches = 2500 items written correctly', async () => {
     for (let batch = 0; batch < 100; batch++) {
       const requests = Array.from({ length: 25 }, (_, i) => ({
         PutRequest: {
@@ -426,7 +426,7 @@ describe('Batch operations at max size repeated many times', () => {
         },
       }));
 
-      batchWriteItem(store, {
+      await batchWriteItem(store, {
         requestItems: { 'batch-stress': requests },
       });
     }
@@ -435,17 +435,17 @@ describe('Batch operations at max size repeated many times', () => {
     const allItems: any[] = [];
     let exclusiveStartKey: any = undefined;
     do {
-      const res = scan(store, { tableName: 'batch-stress', limit: 500, exclusiveStartKey });
+      const res = await scan(store, { tableName: 'batch-stress', limit: 500, exclusiveStartKey });
       allItems.push(...res.items);
       exclusiveStartKey = res.lastEvaluatedKey;
     } while (exclusiveStartKey);
     expect(allItems).toHaveLength(2500);
   });
 
-  it('100 gets per batch x 50 batches — all return correct data', () => {
+  it('100 gets per batch x 50 batches — all return correct data', async () => {
     // Seed 500 items
     for (let i = 0; i < 500; i++) {
-      putItem(store, {
+      await putItem(store, {
         tableName: 'batch-stress',
         item: { id: { S: `key${i.toString().padStart(4, '0')}` }, val: { N: String(i) } },
       });
@@ -458,7 +458,7 @@ describe('Batch operations at max size repeated many times', () => {
         id: { S: `key${((batch * 10 + i) % 500).toString().padStart(4, '0')}` },
       }));
 
-      const out = batchGetItem(store, {
+      const out = await batchGetItem(store, {
         requestItems: { 'batch-stress': { keys } },
       });
 
@@ -470,10 +470,10 @@ describe('Batch operations at max size repeated many times', () => {
     }
   });
 
-  it('batch write 25 deletes x 40 batches = 1000 items deleted', () => {
+  it('batch write 25 deletes x 40 batches = 1000 items deleted', async () => {
     // Seed 1000 items
     for (let i = 0; i < 1000; i++) {
-      putItem(store, {
+      await putItem(store, {
         tableName: 'batch-stress',
         item: { id: { S: `d${i.toString().padStart(4, '0')}` }, data: { S: 'todelete' } },
       });
@@ -487,20 +487,20 @@ describe('Batch operations at max size repeated many times', () => {
         },
       }));
 
-      batchWriteItem(store, {
+      await batchWriteItem(store, {
         requestItems: { 'batch-stress': requests },
       });
     }
 
     // All 1000 should be gone
-    const out = scan(store, { tableName: 'batch-stress' });
+    const out = await scan(store, { tableName: 'batch-stress' });
     expect(out.items).toHaveLength(0);
   });
 
-  it('mixed puts and deletes in single batch — both operations apply correctly', () => {
+  it('mixed puts and deletes in single batch — both operations apply correctly', async () => {
     // Seed some items to delete
     for (let i = 0; i < 100; i++) {
-      putItem(store, {
+      await putItem(store, {
         tableName: 'batch-stress',
         item: { id: { S: `existing${i}` }, data: { S: 'old' } },
       });
@@ -524,7 +524,7 @@ describe('Batch operations at max size repeated many times', () => {
         })),
       ];
 
-      batchWriteItem(store, {
+      await batchWriteItem(store, {
         requestItems: { 'batch-stress': requests },
       });
     }
@@ -533,13 +533,13 @@ describe('Batch operations at max size repeated many times', () => {
     // Actually: batch 0: deletes existing0..9, batch 1: existing5..14, ..., batch 9: existing45..54
     // Some overlap, but items are idempotently deleted.
     // Let's just count final state
-    const out = scan(store, { tableName: 'batch-stress' });
+    const out = await scan(store, { tableName: 'batch-stress' });
     // 300 new items put (20*15), some existing items remain
     expect(out.items.length).toBeGreaterThan(0);
 
     // All new items should exist
     for (let i = 0; i < 300; i++) {
-      const res = getItem(store, {
+      const res = await getItem(store, {
         tableName: 'batch-stress',
         key: { id: { S: `new${i.toString().padStart(4, '0')}` } },
       });
@@ -548,19 +548,19 @@ describe('Batch operations at max size repeated many times', () => {
     }
   });
 
-  it('batch get with 100 keys across multiple tables', () => {
-    createTable(store, {
+  it('batch get with 100 keys across multiple tables', async () => {
+    await createTable(store, {
       tableName: 'batch-stress-2',
       hashKey: { name: 'id', type: 'S' },
     });
 
     // Seed both tables
     for (let i = 0; i < 50; i++) {
-      putItem(store, { tableName: 'batch-stress', item: { id: { S: `a${i}` }, table: { S: '1' } } });
-      putItem(store, { tableName: 'batch-stress-2', item: { id: { S: `b${i}` }, table: { S: '2' } } });
+      await putItem(store, { tableName: 'batch-stress', item: { id: { S: `a${i}` }, table: { S: '1' } } });
+      await putItem(store, { tableName: 'batch-stress-2', item: { id: { S: `b${i}` }, table: { S: '2' } } });
     }
 
-    const out = batchGetItem(store, {
+    const out = await batchGetItem(store, {
       requestItems: {
         'batch-stress': { keys: Array.from({ length: 50 }, (_, i) => ({ id: { S: `a${i}` } })) },
         'batch-stress-2': { keys: Array.from({ length: 50 }, (_, i) => ({ id: { S: `b${i}` } })) },
@@ -573,27 +573,27 @@ describe('Batch operations at max size repeated many times', () => {
 });
 
 describe('Large table with single partition key (no sort key)', () => {
-  beforeEach(() => {
-    createTable(store, {
+  beforeEach(async () => {
+    await createTable(store, {
       tableName: 'flat',
       hashKey: { name: 'id', type: 'S' },
     });
 
     for (let i = 0; i < 5000; i++) {
-      putItem(store, {
+      await putItem(store, {
         tableName: 'flat',
         item: { id: { S: `item${i.toString().padStart(5, '0')}` }, val: { N: String(i) } },
       });
     }
   });
 
-  it('scan paginates correctly through 5000 items with limit=100', () => {
+  it('scan paginates correctly through 5000 items with limit=100', async () => {
     const allIds: string[] = [];
     let exclusiveStartKey: any = undefined;
     let pages = 0;
 
     do {
-      const res = scan(store, { tableName: 'flat', limit: 100, exclusiveStartKey });
+      const res = await scan(store, { tableName: 'flat', limit: 100, exclusiveStartKey });
       allIds.push(...res.items.map(i => (i['id'] as any).S));
       exclusiveStartKey = res.lastEvaluatedKey;
       pages++;
@@ -604,11 +604,11 @@ describe('Large table with single partition key (no sort key)', () => {
     expect(new Set(allIds).size).toBe(5000);
   });
 
-  it('getItem works for any item in the 5000', () => {
+  it('getItem works for any item in the 5000', async () => {
     // Spot-check 100 random items
     for (let i = 0; i < 100; i++) {
       const idx = Math.floor(Math.random() * 5000);
-      const res = getItem(store, {
+      const res = await getItem(store, {
         tableName: 'flat',
         key: { id: { S: `item${idx.toString().padStart(5, '0')}` } },
       });

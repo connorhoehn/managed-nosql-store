@@ -41,9 +41,8 @@ import type { Item, Key, TableSchema } from '../../types';
 import type { ChangeFeedEntry } from '../../streams/projections';
 import type { Stream } from '../../streams/StreamManager';
 import { ItemStore } from '../../store/ItemStore';
-import { putItem } from '../../operations/put-item';
-import { deleteItem } from '../../operations/delete-item';
-import { createTable, CreateTableInput } from '../../operations/create-table';
+import type { CreateTableInput } from '../../operations/create-table';
+
 
 /** Current snapshot format version emitted by this state machine. */
 export const SNAPSHOT_FORMAT_VERSION = 2;
@@ -170,26 +169,42 @@ export class DynamoStateMachine extends RaftStateMachineBase<DynamoCommand, Dyna
   protected applyCommand(command: DynamoCommand, _entry: RaftLogEntry<DynamoCommand>): DynamoCommandResult {
     switch (command.type) {
       case 'put': {
-        const result = putItem(this.store, {
-          tableName: command.tableName,
-          item: command.item,
-          returnValues: 'ALL_OLD',
-        });
-        return { type: 'put', previousItem: result?.attributes };
+        const old = this.store.put(command.tableName, command.item);
+        return { type: 'put', previousItem: old };
       }
 
       case 'delete': {
-        const result = deleteItem(this.store, {
-          tableName: command.tableName,
-          key: command.key,
-          returnValues: 'ALL_OLD',
-        });
-        return { type: 'delete', previousItem: result?.attributes };
+        const old = this.store.delete(command.tableName, command.key);
+        return { type: 'delete', previousItem: old };
       }
 
       case 'create-table': {
         try {
-          createTable(this.store, command.input);
+          this.store.createTable({
+            tableName: command.input.tableName,
+            hashKey: command.input.hashKey,
+            sortKey: command.input.sortKey,
+            gsis: command.input.gsis?.map(g => ({
+              indexName: g.indexName,
+              hashKey: g.hashKey,
+              sortKey: g.sortKey,
+              projection: typeof g.projection === 'string'
+                ? { type: g.projection as 'ALL' | 'KEYS_ONLY', nonKeyAttributes: undefined }
+                : { type: 'INCLUDE' as const, nonKeyAttributes: (g.projection as any).INCLUDE },
+            })),
+            lsis: command.input.lsis?.map(l => ({
+              indexName: l.indexName,
+              sortKey: l.sortKey,
+              projection: typeof l.projection === 'string'
+                ? { type: l.projection as 'ALL' | 'KEYS_ONLY', nonKeyAttributes: undefined }
+                : { type: 'INCLUDE' as const, nonKeyAttributes: (l.projection as any).INCLUDE },
+            })),
+            ttlAttribute: command.input.ttlAttribute,
+            streamEnabled: command.input.streamEnabled,
+            streamViewType: command.input.streamViewType,
+            billingMode: command.input.billingMode,
+            provisionedThroughput: command.input.provisionedThroughput,
+          });
         } catch (err: any) {
           // Table already exists — idempotent (replay safety)
           if (err?.name !== 'ResourceInUseException') throw err;
@@ -356,25 +371,33 @@ export class DynamoStateMachine extends RaftStateMachineBase<DynamoCommand, Dyna
         : l.projection.type as 'ALL' | 'KEYS_ONLY',
     }));
 
-    createTable(this.store, {
+    this.store.createTable({
       tableName: schema.tableName,
       hashKey: schema.hashKey,
       sortKey: schema.sortKey,
-      gsis,
-      lsis,
-      // v2 round-trips the full schema. v1 only had hashKey/sortKey/gsis/lsis;
-      // these undefined values are harmless on v1 imports.
+      gsis: gsis?.map(g => ({
+        indexName: g.indexName,
+        hashKey: g.hashKey,
+        sortKey: g.sortKey,
+        projection: typeof g.projection === 'string'
+          ? { type: g.projection as 'ALL' | 'KEYS_ONLY', nonKeyAttributes: undefined }
+          : { type: 'INCLUDE' as const, nonKeyAttributes: (g.projection as any).INCLUDE },
+      })),
+      lsis: lsis?.map(l => ({
+        indexName: l.indexName,
+        sortKey: l.sortKey,
+        projection: typeof l.projection === 'string'
+          ? { type: l.projection as 'ALL' | 'KEYS_ONLY', nonKeyAttributes: undefined }
+          : { type: 'INCLUDE' as const, nonKeyAttributes: (l.projection as any).INCLUDE },
+      })),
       ttlAttribute: schema.ttlAttribute,
       streamEnabled: schema.streamEnabled,
       streamViewType: schema.streamViewType,
     });
 
-    // Re-insert items via putItem so GSIs are deterministically rebuilt and
-    // change-feed records are emitted. We *don't* want spurious stream
-    // records during restore; the caller overlays the captured cursor +
-    // records via streams.loadSnapshot which clears these spurious entries.
+    // Re-insert items directly so GSIs are deterministically rebuilt.
     for (const { item } of tableData.items) {
-      putItem(this.store, { tableName: schema.tableName, item });
+      this.store.put(schema.tableName, item);
     }
   }
 }

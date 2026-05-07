@@ -9,39 +9,39 @@ import { ConditionalCheckFailedException } from '../src/errors';
 let store: ItemStore;
 const key = { pk: { S: 'item1' } };
 
-beforeEach(() => {
+beforeEach(async () => {
   store = new ItemStore();
-  createTable(store, { tableName: 'items', hashKey: { name: 'pk', type: 'S' } });
-  putItem(store, { tableName: 'items', item: { pk: { S: 'item1' }, status: { S: 'active' } } });
+  await createTable(store, { tableName: 'items', hashKey: { name: 'pk', type: 'S' } });
+  await putItem(store, { tableName: 'items', item: { pk: { S: 'item1' }, status: { S: 'active' } } });
 });
 
 describe('DeleteItem', () => {
-  it('deletes an existing item', () => {
-    deleteItem(store, { tableName: 'items', key });
-    expect(getItem(store, { tableName: 'items', key }).item).toBeUndefined();
+  it('deletes an existing item', async () => {
+    await deleteItem(store, { tableName: 'items', key });
+    expect((await getItem(store, { tableName: 'items', key })).item).toBeUndefined();
   });
 
-  it('delete missing item is a no-op', () => {
-    deleteItem(store, { tableName: 'items', key: { pk: { S: 'ghost' } } });
-    expect(getItem(store, { tableName: 'items', key }).item).toBeDefined();
+  it('delete missing item is a no-op', async () => {
+    await deleteItem(store, { tableName: 'items', key: { pk: { S: 'ghost' } } });
+    expect((await getItem(store, { tableName: 'items', key })).item).toBeDefined();
   });
 
-  it('returns ALL_OLD', () => {
-    const out = deleteItem(store, { tableName: 'items', key, returnValues: 'ALL_OLD' });
+  it('returns ALL_OLD', async () => {
+    const out = await deleteItem(store, { tableName: 'items', key, returnValues: 'ALL_OLD' });
     expect(out.attributes?.['status']).toEqual({ S: 'active' });
   });
 
-  it('condition passes → deletes', () => {
-    deleteItem(store, { tableName: 'items', key, conditionExpression: 'status = :s', expressionAttributeValues: { ':s': { S: 'active' } } });
-    expect(getItem(store, { tableName: 'items', key }).item).toBeUndefined();
+  it('condition passes → deletes', async () => {
+    await deleteItem(store, { tableName: 'items', key, conditionExpression: 'status = :s', expressionAttributeValues: { ':s': { S: 'active' } } });
+    expect((await getItem(store, { tableName: 'items', key })).item).toBeUndefined();
   });
 
-  it('condition fails → throws, item intact', () => {
-    expect(() => deleteItem(store, {
+  it('condition fails → throws, item intact', async () => {
+    await expect(async () => await deleteItem(store, {
       tableName: 'items', key,
       conditionExpression: 'status = :s',
       expressionAttributeValues: { ':s': { S: 'deleted' } },
-    })).toThrow(ConditionalCheckFailedException);
-    expect(getItem(store, { tableName: 'items', key }).item).toBeDefined();
+    })).rejects.toThrow(ConditionalCheckFailedException);
+    expect((await getItem(store, { tableName: 'items', key })).item).toBeDefined();
   });
 });

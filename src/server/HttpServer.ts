@@ -151,7 +151,7 @@ export class HttpServer {
     return this.admission.stop();
   }
 
-  private dispatchRequest(req: AdmissionRequest, res: AdmissionResponse): void {
+  private async dispatchRequest(req: AdmissionRequest, res: AdmissionResponse): Promise<void> {
     // ─── Dashboard routes (GET only) ─────────────────────────────────────────
     if (req.method === 'GET') {
       if (req.url === '/dashboard' || req.url === '/dashboard/') {
@@ -220,7 +220,7 @@ export class HttpServer {
     const t0 = Date.now();
     let dispatched: { status: number; body: object };
     try {
-      dispatched = dispatch(this.store, target, body);
+      dispatched = await dispatch(this.store, target, body);
     } finally {
       releaseMirror();
     }
@@ -233,17 +233,17 @@ export class HttpServer {
 
       // Refresh per-table stats after write operations
       if (['PutItem', 'UpdateItem', 'DeleteItem', 'BatchWriteItem', 'TransactWriteItems', 'CreateTable', 'DeleteTable'].includes(op)) {
-        this.refreshTableStats();
+        await this.refreshTableStats();
       }
     }
 
     res.json(dispatched.status, dispatched.body, { 'Content-Type': DDB_CT });
   }
 
-  private refreshTableStats(): void {
-    const tableNames = this.store.listTables();
+  private async refreshTableStats(): Promise<void> {
+    const tableNames = await this.store.listTables();
     for (const name of tableNames) {
-      const items = this.store.scan(name);
+      const items = await this.store.scan(name);
       const bytes = JSON.stringify(items).length;
       this.metrics.setTableStats(name, items.length, bytes);
     }

@@ -5,7 +5,7 @@ import { putItem } from './put-item';
 import { deleteItem } from './delete-item';
 import { ValidationException } from '../errors';
 
-// ── BatchGetItem ──────────────────────────────────────────────────────────────
+// -- BatchGetItem --
 
 export interface BatchGetRequestTable {
   keys: Key[];
@@ -54,7 +54,7 @@ export function batchGetItem(store: ItemStore, input: BatchGetItemInput): BatchG
   return { responses, unprocessedKeys: {} };
 }
 
-// ── BatchWriteItem ────────────────────────────────────────────────────────────
+// -- BatchWriteItem --
 
 export interface PutRequest { item: Item }
 export interface DeleteRequest { key: Key }

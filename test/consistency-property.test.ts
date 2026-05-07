@@ -47,7 +47,7 @@ function generateSchedule(prng: () => number, n: number): Op[] {
   });
 }
 
-function runOp(store: ItemStore, op: Op): OpResult {
+async function runOp(store: ItemStore, op: Op): OpResult {
   try {
     switch (op.type) {
       case 'increment': {
@@ -61,7 +61,7 @@ function runOp(store: ItemStore, op: Op): OpResult {
         if (op.conditional) {
           input.conditionExpression = 'attribute_exists(pk)';
         }
-        updateItem(store, input);
+        await updateItem(store, input);
         return { op, ok: true };
       }
       case 'put': {
@@ -69,7 +69,7 @@ function runOp(store: ItemStore, op: Op): OpResult {
           tableName: 'counters',
           item: { pk: { S: op.key }, count: { N: String(op.value ?? 0) }, status: { S: 'active' } },
         };
-        putItem(store, input);
+        await putItem(store, input);
         return { op, ok: true };
       }
       case 'get': {
@@ -77,7 +77,7 @@ function runOp(store: ItemStore, op: Op): OpResult {
           tableName: 'counters',
           key: { pk: { S: op.key } },
         };
-        const r = getItem(store, input);
+        const r = await getItem(store, input);
         const v = r.item?.count ? parseInt((r.item.count as { N: string }).N) : undefined;
         return { op, ok: true, value: v };
       }
@@ -89,7 +89,7 @@ function runOp(store: ItemStore, op: Op): OpResult {
           expressionAttributeNames: { '#s': 'status' },
           expressionAttributeValues: { ':s': { S: 'active' } },
         };
-        const r = query(store, input);
+        const r = await query(store, input);
         return { op, ok: true, value: r.items.length };
       }
     }
@@ -98,23 +98,23 @@ function runOp(store: ItemStore, op: Op): OpResult {
   }
 }
 
-function makeStore(): ItemStore {
+async function makeStore(): Promise<ItemStore> {
   const s = new ItemStore();
-  createTable(s, {
+  await createTable(s, {
     tableName: 'counters',
     hashKey: { name: 'pk', type: 'S' },
     gsis: [{ indexName: 'by-status', hashKey: { name: 'status', type: 'S' }, projection: 'ALL' }],
   });
   for (const k of KEYS) {
-    putItem(s, { tableName: 'counters', item: { pk: { S: k }, count: { N: '0' }, status: { S: 'active' } } });
+    await putItem(s, { tableName: 'counters', item: { pk: { S: k }, count: { N: '0' }, status: { S: 'active' } } });
   }
   return s;
 }
 
 // Verify that after executing a schedule, all counters remain >= 0.
-function assertStoreValid(store: ItemStore): string | null {
+async function assertStoreValid(store: ItemStore): string | null {
   for (const k of KEYS) {
-    const r = getItem(store, { tableName: 'counters', key: { pk: { S: k } } });
+    const r = await getItem(store, { tableName: 'counters', key: { pk: { S: k } } });
     if (!r.item) continue;
     const n = parseInt((r.item.count as { N: string }).N);
     if (n < 0) return `${k}.count = ${n} (negative)`;
@@ -123,7 +123,7 @@ function assertStoreValid(store: ItemStore): string | null {
 }
 
 // Shrink a failing schedule to its minimal reproducer.
-function shrinkSchedule(ops: Op[], check: (ops: Op[]) => boolean): Op[] {
+async function shrinkSchedule(ops: Op[], check: (ops: Op[]) => Promise<boolean>): Promise<Op[]> {
   let minimal = ops;
   let changed = true;
   while (changed && minimal.length > 1) {
@@ -131,7 +131,7 @@ function shrinkSchedule(ops: Op[], check: (ops: Op[]) => boolean): Op[] {
     for (let i = 0; i < minimal.length; i++) {
       const candidate = [...minimal.slice(0, i), ...minimal.slice(i + 1)];
       if (candidate.length === 0) continue;
-      if (check(candidate)) {
+      if (await check(candidate)) {
         minimal = candidate;
         changed = true;
         break;
@@ -141,10 +141,13 @@ function shrinkSchedule(ops: Op[], check: (ops: Op[]) => boolean): Op[] {
   return minimal;
 }
 
-function runSchedule(ops: Op[]): { results: OpResult[]; violation: string | null } {
-  const store = makeStore();
-  const results = ops.map(op => runOp(store, op));
-  const violation = assertStoreValid(store);
+async function runSchedule(ops: Op[]): Promise<{ results: OpResult[]; violation: string | null }> {
+  const store = await makeStore();
+  const results: OpResult[] = [];
+  for (const op of ops) {
+    results.push(await runOp(store, op));
+  }
+  const violation = await assertStoreValid(store);
   return { results, violation };
 }
 
@@ -153,8 +156,8 @@ function runSchedule(ops: Op[]): { results: OpResult[]; violation: string | null
 describe('Property-based consistency tests', () => {
   let store: ItemStore;
 
-  beforeEach(() => {
-    store = makeStore();
+  beforeEach(async () => {
+    store = await makeStore();
   });
 
   // ─── Linearizability ─────────────────────────────────────────────────────
@@ -163,14 +166,14 @@ describe('Property-based consistency tests', () => {
     const N = 50;
     const ops = Array.from({ length: N }, () =>
       new Promise<OpResult>(resolve =>
-        setTimeout(() => resolve(runOp(store, { type: 'increment', key: 'k1', conditional: true })), Math.floor(Math.random() * 5))
+        setTimeout(async () => resolve(await runOp(store, { type: 'increment', key: 'k1', conditional: true })), Math.floor(Math.random() * 5))
       )
     );
 
     const results = await Promise.all(ops);
     const successes = results.filter(r => r.ok).length;
 
-    const final = getItem(store, { tableName: 'counters', key: { pk: { S: 'k1' } } });
+    const final = await getItem(store, { tableName: 'counters', key: { pk: { S: 'k1' } } });
     expect(parseInt((final.item!.count as { N: string }).N)).toBe(successes);
   });
 
@@ -179,9 +182,9 @@ describe('Property-based consistency tests', () => {
     const results = await Promise.all(
       Array.from({ length: 10 }, (_, i) =>
         new Promise<boolean>(resolve =>
-          setTimeout(() => {
+          setTimeout(async () => {
             try {
-              putItem(store, {
+              await putItem(store, {
                 tableName: 'counters',
                 item: { pk: { S: 'k1' }, count: { N: String(100 + i) }, status: { S: 'active' } },
                 conditionExpression: 'attribute_not_exists(pk)',
@@ -199,7 +202,7 @@ describe('Property-based consistency tests', () => {
     expect(results.filter(ok => ok).length).toBe(0);
 
     // Original value unchanged
-    const item = getItem(store, { tableName: 'counters', key: { pk: { S: 'k1' } } });
+    const item = await getItem(store, { tableName: 'counters', key: { pk: { S: 'k1' } } });
     expect((item.item!.count as { N: string }).N).toBe('0');
   });
 
@@ -208,8 +211,8 @@ describe('Property-based consistency tests', () => {
     await Promise.all(
       Array.from({ length: N }, (_, i) =>
         new Promise<void>(resolve =>
-          setTimeout(() => {
-            putItem(store, {
+          setTimeout(async () => {
+            await putItem(store, {
               tableName: 'counters',
               item: { pk: { S: `new-${i}` }, count: { N: String(i) }, status: { S: 'active' } },
             });
@@ -219,7 +222,7 @@ describe('Property-based consistency tests', () => {
       )
     );
 
-    const r = query(store, {
+    const r = await query(store, {
       tableName: 'counters',
       indexName: 'by-status',
       keyConditionExpression: '#s = :s',
@@ -229,9 +232,9 @@ describe('Property-based consistency tests', () => {
     expect(r.items.length).toBe(KEYS.length + N);
   });
 
-  it('read-your-writes: get immediately after put returns written value', () => {
-    putItem(store, { tableName: 'counters', item: { pk: { S: 'ryw-key' }, count: { N: '99' }, status: { S: 'active' } } });
-    const r = getItem(store, { tableName: 'counters', key: { pk: { S: 'ryw-key' } } });
+  it('read-your-writes: get immediately after put returns written value', async () => {
+    await putItem(store, { tableName: 'counters', item: { pk: { S: 'ryw-key' }, count: { N: '99' }, status: { S: 'active' } } });
+    const r = await getItem(store, { tableName: 'counters', key: { pk: { S: 'ryw-key' } } });
     expect((r.item!.count as { N: string }).N).toBe('99');
   });
 
@@ -239,9 +242,9 @@ describe('Property-based consistency tests', () => {
     const observed: number[] = [];
     for (let i = 0; i < 10; i++) {
       await new Promise<void>(resolve =>
-        setTimeout(() => {
-          runOp(store, { type: 'increment', key: 'k1', conditional: true });
-          const r = getItem(store, { tableName: 'counters', key: { pk: { S: 'k1' } } });
+        setTimeout(async () => {
+          await runOp(store, { type: 'increment', key: 'k1', conditional: true });
+          const r = await getItem(store, { tableName: 'counters', key: { pk: { S: 'k1' } } });
           observed.push(parseInt((r.item!.count as { N: string }).N));
           resolve();
         }, 0)
@@ -254,18 +257,18 @@ describe('Property-based consistency tests', () => {
 
   // ─── 1000-schedule property check ────────────────────────────────────────
 
-  it('1000 random schedules: store invariants never violated', () => {
+  it('1000 random schedules: store invariants never violated', async () => {
     const failures: Array<{ seed: number; minimal: Op[]; violation: string }> = [];
 
     for (let seed = 0; seed < 1000; seed++) {
       const prng = makePrng(seed);
       const schedule = generateSchedule(prng, 15);
 
-      const { violation } = runSchedule(schedule);
+      const { violation } = await runSchedule(schedule);
 
       if (violation) {
-        const minOps = shrinkSchedule(schedule, ops => {
-          const { violation: v } = runSchedule(ops);
+        const minOps = await shrinkSchedule(schedule, async ops => {
+          const { violation: v } = await runSchedule(ops);
           return v !== null;
         });
         failures.push({ seed, minimal: minOps, violation });
@@ -291,8 +294,8 @@ describe('Property-based consistency tests', () => {
     for (let i = 0; i < N_WRITERS; i++) {
       writes.push(
         new Promise<void>(resolve =>
-          setTimeout(() => {
-            runOp(store, { type: 'increment', key: 'k1', conditional: true });
+          setTimeout(async () => {
+            await runOp(store, { type: 'increment', key: 'k1', conditional: true });
             resolve();
           }, Math.floor(Math.random() * 5))
         )
@@ -302,8 +305,8 @@ describe('Property-based consistency tests', () => {
     for (let i = 0; i < M_READERS; i++) {
       reads.push(
         new Promise<number | undefined>(resolve =>
-          setTimeout(() => {
-            const r = runOp(store, { type: 'get', key: 'k1' });
+          setTimeout(async () => {
+            const r = await runOp(store, { type: 'get', key: 'k1' });
             resolve(r.value);
           }, Math.floor(Math.random() * 10))
         )
@@ -312,7 +315,7 @@ describe('Property-based consistency tests', () => {
 
     await Promise.all([...writes, ...reads]);
 
-    const final = getItem(store, { tableName: 'counters', key: { pk: { S: 'k1' } } });
+    const final = await getItem(store, { tableName: 'counters', key: { pk: { S: 'k1' } } });
     const finalCount = parseInt((final.item!.count as { N: string }).N);
     // All N writer increments should be reflected (Node.js event loop serializes them)
     expect(finalCount).toBe(N_WRITERS);
@@ -321,8 +324,8 @@ describe('Property-based consistency tests', () => {
   it('GSI consistency under concurrent writers and readers', async () => {
     const writes = Array.from({ length: 30 }, (_, i) =>
       new Promise<void>(resolve =>
-        setTimeout(() => {
-          putItem(store, {
+        setTimeout(async () => {
+          await putItem(store, {
             tableName: 'counters',
             item: { pk: { S: `concurrent-${i}` }, count: { N: String(i) }, status: { S: 'active' } },
           });
@@ -334,7 +337,7 @@ describe('Property-based consistency tests', () => {
     await Promise.all(writes);
 
     // After all writes complete, GSI must reflect all of them
-    const r = query(store, {
+    const r = await query(store, {
       tableName: 'counters',
       indexName: 'by-status',
       keyConditionExpression: '#s = :s',
@@ -351,15 +354,15 @@ describe('Property-based consistency tests', () => {
     await Promise.all(
       ops.map(op =>
         new Promise<void>(resolve =>
-          setTimeout(() => {
-            runOp(store, op);
+          setTimeout(async () => {
+            await runOp(store, op);
             resolve();
           }, Math.floor(Math.random() * 3))
         )
       )
     );
 
-    const violation = assertStoreValid(store);
+    const violation = await assertStoreValid(store);
     expect(violation).toBeNull();
   });
 });

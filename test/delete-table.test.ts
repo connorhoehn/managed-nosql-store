@@ -12,70 +12,70 @@ beforeEach(() => {
 });
 
 describe('DeleteTable operation', () => {
-  it('removes the table and its items', () => {
-    createTable(store, {
+  it('removes the table and its items', async () => {
+    await createTable(store, {
       tableName: 'foo',
       hashKey: { name: 'id', type: 'S' },
     });
-    putItem(store, { tableName: 'foo', item: { id: { S: '1' }, v: { S: 'a' } } });
+    await putItem(store, { tableName: 'foo', item: { id: { S: '1' }, v: { S: 'a' } } });
 
-    const out = deleteTable(store, { tableName: 'foo' });
+    const out = await deleteTable(store, { tableName: 'foo' });
     expect(out.tableDescription.tableStatus).toBe('DELETING');
     expect(out.tableDescription.tableName).toBe('foo');
     expect(store.listTables()).not.toContain('foo');
   });
 
-  it('throws ResourceNotFoundException on missing table', () => {
-    expect(() => deleteTable(store, { tableName: 'nope' })).toThrow(ResourceNotFoundException);
+  it('throws ResourceNotFoundException on missing table', async () => {
+    await expect(async () => await deleteTable(store, { tableName: 'nope' })).rejects.toThrow(ResourceNotFoundException);
   });
 
-  it('drops GSI stores', () => {
-    createTable(store, {
+  it('drops GSI stores', async () => {
+    await createTable(store, {
       tableName: 'foo',
       hashKey: { name: 'id', type: 'S' },
       gsis: [{ indexName: 'gsi1', hashKey: { name: 'gk', type: 'S' } }],
     });
-    putItem(store, { tableName: 'foo', item: { id: { S: '1' }, gk: { S: 'a' } } });
+    await putItem(store, { tableName: 'foo', item: { id: { S: '1' }, gk: { S: 'a' } } });
 
-    deleteTable(store, { tableName: 'foo' });
+    await deleteTable(store, { tableName: 'foo' });
     expect(() => store.queryGSI('foo', 'gsi1', { S: 'a' })).toThrow(ResourceNotFoundException);
   });
 
-  it('drops stream state for the table', () => {
-    createTable(store, {
+  it('drops stream state for the table', async () => {
+    await createTable(store, {
       tableName: 'foo',
       hashKey: { name: 'id', type: 'S' },
       streamEnabled: true,
     });
     expect(store.streams.getStreamArn('foo')).toBeDefined();
 
-    deleteTable(store, { tableName: 'foo' });
+    await deleteTable(store, { tableName: 'foo' });
     expect(store.streams.getStreamArn('foo')).toBeUndefined();
     expect(store.streams.listStreams()).toHaveLength(0);
   });
 
-  it('drops TTL state when table is deleted and recreated', () => {
-    createTable(store, {
+  it('drops TTL state when table is deleted and recreated', async () => {
+    await createTable(store, {
       tableName: 'foo',
       hashKey: { name: 'id', type: 'S' },
       ttlAttribute: 'expiresAt',
     });
-    deleteTable(store, { tableName: 'foo' });
+    await deleteTable(store, { tableName: 'foo' });
 
-    createTable(store, {
+    await createTable(store, {
       tableName: 'foo',
       hashKey: { name: 'id', type: 'S' },
     });
     expect(store.getTtlAttribute('foo')).toBeUndefined();
   });
 
-  it('allows the table to be recreated after deletion', () => {
-    createTable(store, {
+  it('allows the table to be recreated after deletion', async () => {
+    await createTable(store, {
       tableName: 'foo',
       hashKey: { name: 'id', type: 'S' },
     });
-    deleteTable(store, { tableName: 'foo' });
-    createTable(store, {
+    await deleteTable(store, { tableName: 'foo' });
+    await createTable(store, {
       tableName: 'foo',
       hashKey: { name: 'id', type: 'S' },
     });

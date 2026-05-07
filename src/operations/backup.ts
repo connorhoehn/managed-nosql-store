@@ -1,29 +1,5 @@
 /**
  * DDB Backup + Restore HTTP operations.
- *
- * Wires `CreateBackup`, `DescribeBackup`, `DeleteBackup`, `ListBackups`,
- * `RestoreTableFromBackup`, and `RestoreTableToPointInTime` over the
- * existing `SnapshotManager` (full snapshots) + `WalManager` (write-ahead
- * log) backup infrastructure described in `docs/backup-pitr-design.md`.
- *
- * Design notes:
- *   - Each `ItemStore` instance gets a lazily-constructed `BackupRegistry`
- *     keyed via WeakMap. The registry owns one `SnapshotManager` and one
- *     `WalManager` rooted at `MNS_BACKUP_DIR` (env) or
- *     `<os.tmpdir()>/mns-backups-<pid>`. We do not auto-attach a
- *     `WriteObserver` here — PITR coverage requires the operator to opt
- *     in by mutating through the WAL surface. (Auto-attach would couple
- *     write latency to disk fsync on every Put/Delete; that's left for
- *     a follow-up once a config knob lands.)
- *   - `BackupArn` synthesis: `arn:aws:dynamodb:local:000000000000:table/{T}/backup/{snapshotId}`.
- *     The snapshotId is the on-disk filename produced by `SnapshotManager`
- *     so it round-trips cleanly through Describe/Delete/RestoreFromBackup.
- *   - `BackupType` is always `USER` — we don't differentiate `SYSTEM`
- *     (PITR-internal) or `AWS_BACKUP` (we're local; not applicable).
- *   - Restore creates a brand-new table on the target store. If the target
- *     name is already in use, we throw `ResourceInUseException` to mirror
- *     DDB's `TableAlreadyExistsException` behavior (the `__type` is the
- *     same wire string as the existing CreateTable conflict path).
  */
 import os from 'os';
 import path from 'path';
@@ -48,7 +24,6 @@ interface ParsedArn {
 }
 
 function parseArn(arn: string): ParsedArn {
-  // arn:aws:dynamodb:<region>:<acct>:table/<TableName>/backup/<snapshotId>
   const m = /^arn:aws:dynamodb:[^:]*:[^:]*:table\/([^/]+)\/backup\/(.+)$/.exec(arn);
   if (!m) throw new ValidationException(`Invalid BackupArn: ${arn}`);
   return { tableName: m[1], snapshotId: m[2] };
@@ -57,20 +32,12 @@ function parseArn(arn: string): ParsedArn {
 export interface BackupRegistry {
   snapshots: SnapshotManager;
   wal: WalManager;
-  /** Map from snapshotId → original source-table name (so DescribeBackup
-   * can recover the source-table for arbitrary single-table snapshots). */
   sourceTable: Map<string, string>;
-  /** Map from snapshotId → user-supplied BackupName. */
   backupName: Map<string, string>;
 }
 
 const REGISTRIES = new WeakMap<ItemStore, BackupRegistry>();
 
-/**
- * Public test/admin hook to inject a BackupRegistry for a given store.
- * Production callers should prefer the lazy default (`getRegistry`) — this
- * is exposed so tests can route backups to a temp dir.
- */
 export function setBackupRegistry(store: ItemStore, registry: BackupRegistry): void {
   REGISTRIES.set(store, registry);
 }
@@ -91,7 +58,7 @@ export function getRegistry(store: ItemStore): BackupRegistry {
   return r;
 }
 
-// ─── CreateBackup ───────────────────────────────────────────────────────────
+// --- CreateBackup ---
 
 export interface CreateBackupInput {
   TableName: string;
@@ -111,24 +78,13 @@ export interface CreateBackupOutput {
   BackupDetails: BackupDetails;
 }
 
-/**
- * CreateBackup. Behavior:
- *   - Verifies the source table exists (else `ResourceNotFoundException`).
- *   - Snapshots ALL tables in the store (SnapshotManager exports the full
- *     state machine; per-table snapshots aren't separately materialized).
- *     The snapshot is tagged with the requested source table so DescribeBackup
- *     and ListBackups can filter by table name.
- *   - Returns `BackupStatus: AVAILABLE` immediately — snapshot creation is
- *     synchronous in our impl, unlike real DDB where backups are async.
- */
-export function createBackup(store: ItemStore, input: CreateBackupInput): CreateBackupOutput {
+export async function createBackup(store: ItemStore, input: CreateBackupInput): Promise<CreateBackupOutput> {
   if (typeof input.BackupName !== 'string' || input.BackupName.length === 0) {
     throw new ValidationException('BackupName must be a non-empty string');
   }
-  // ResourceNotFoundException if the source table is missing.
   store.describeTable(input.TableName);
   const reg = getRegistry(store);
-  const meta = reg.snapshots.createSnapshot(store);
+  const meta = await reg.snapshots.createSnapshot(store);
   reg.sourceTable.set(meta.snapshotId, input.TableName);
   reg.backupName.set(meta.snapshotId, input.BackupName);
   return {
@@ -143,7 +99,7 @@ export function createBackup(store: ItemStore, input: CreateBackupInput): Create
   };
 }
 
-// ─── DescribeBackup ─────────────────────────────────────────────────────────
+// --- DescribeBackup ---
 
 export interface DescribeBackupInput {
   BackupArn: string;
@@ -180,10 +136,6 @@ export interface DescribeBackupOutput {
 function findSnapshotMeta(reg: BackupRegistry, snapshotId: string): SnapshotMetadata {
   const snap = reg.snapshots.listSnapshots().find(s => s.snapshotId === snapshotId);
   if (!snap) {
-    // DDB error code is `BackupNotFoundException` for unknown ARNs; we map it
-    // to ResourceNotFoundException with a BackupNotFound-flavored message so
-    // SDK consumers get the appropriate __type while still seeing the
-    // backup-flavored error text.
     throw new ResourceNotFoundException(`backup ${snapshotId} (BackupNotFoundException)`);
   }
   return snap;
@@ -272,7 +224,7 @@ export function describeBackup(store: ItemStore, input: DescribeBackupInput): De
   };
 }
 
-// ─── DeleteBackup ───────────────────────────────────────────────────────────
+// --- DeleteBackup ---
 
 export interface DeleteBackupInput {
   BackupArn: string;
@@ -286,19 +238,17 @@ export function deleteBackup(store: ItemStore, input: DeleteBackupInput): Delete
   if (typeof input.BackupArn !== 'string') {
     throw new ValidationException('BackupArn must be a string');
   }
-  // Capture the description first so we can return it after the file is gone.
   const desc = describeBackup(store, { BackupArn: input.BackupArn });
   const { snapshotId } = parseArn(input.BackupArn);
   const reg = getRegistry(store);
   reg.snapshots.deleteSnapshot(snapshotId);
   reg.sourceTable.delete(snapshotId);
   reg.backupName.delete(snapshotId);
-  // Per-DDB the response advertises the now-deleted state.
   desc.BackupDescription.BackupDetails.BackupStatus = 'DELETED';
   return { BackupDescription: desc.BackupDescription };
 }
 
-// ─── ListBackups ────────────────────────────────────────────────────────────
+// --- ListBackups ---
 
 export interface ListBackupsInput {
   TableName?: string;
@@ -325,7 +275,6 @@ export interface ListBackupsOutput {
 
 export function listBackups(store: ItemStore, input: ListBackupsInput): ListBackupsOutput {
   const reg = getRegistry(store);
-  // Listed in DDB convention: most-recent first (matches `SnapshotManager.listSnapshots`).
   let snaps = reg.snapshots.listSnapshots();
   if (input.TableName !== undefined) {
     snaps = snaps.filter(s =>
@@ -334,13 +283,8 @@ export function listBackups(store: ItemStore, input: ListBackupsInput): ListBack
     );
   }
   if (input.BackupType !== undefined && input.BackupType !== 'ALL' && input.BackupType !== 'USER') {
-    // We only produce USER-type backups; SYSTEM/AWS_BACKUP filters return
-    // empty (parity with DDB when no SYSTEM PITR backups exist).
     snaps = [];
   }
-  // Pagination: the request uses an opaque ARN cursor. Resume right after the
-  // last-seen snapshotId; the ordering is stable (timestamp-desc) so this
-  // can't return duplicates across pages.
   if (input.ExclusiveStartBackupArn) {
     const { snapshotId: startId } = parseArn(input.ExclusiveStartBackupArn);
     const idx = snaps.findIndex(s => s.snapshotId === startId);
@@ -373,7 +317,7 @@ export function listBackups(store: ItemStore, input: ListBackupsInput): ListBack
   };
 }
 
-// ─── RestoreTableFromBackup ─────────────────────────────────────────────────
+// --- RestoreTableFromBackup ---
 
 export interface RestoreTableFromBackupInput {
   TargetTableName: string;
@@ -395,10 +339,10 @@ export interface RestoreTableFromBackupOutput {
 }
 
 function restoreTableEntry(store: ItemStore, srcSchema: TableSchema, items: Record<string, unknown>[], targetName: string): { itemCount: number } {
-  if (store.listTables().includes(targetName)) {
+  const tables = store.listTables();
+  if (tables.includes(targetName)) {
     throw new ResourceInUseException(targetName);
   }
-  // Reuse SnapshotManager.rebuildStore-style logic for one table.
   createTable(store, {
     tableName: targetName,
     hashKey: srcSchema.hashKey,
@@ -439,7 +383,6 @@ export function restoreTableFromBackup(store: ItemStore, input: RestoreTableFrom
   }
   const reg = getRegistry(store);
   const { tableName: srcTable, snapshotId } = parseArn(input.BackupArn);
-  // Validate the snapshot exists before unpacking it.
   findSnapshotMeta(reg, snapshotId);
 
   const data = reg.snapshots.restoreSnapshot(snapshotId);
@@ -468,12 +411,11 @@ export function restoreTableFromBackup(store: ItemStore, input: RestoreTableFrom
   };
 }
 
-// ─── RestoreTableToPointInTime ──────────────────────────────────────────────
+// --- RestoreTableToPointInTime ---
 
 export interface RestoreTableToPointInTimeInput {
   TargetTableName: string;
   SourceTableName: string;
-  /** Either RestoreDateTime (epoch seconds) or UseLatestRestorableTime. */
   RestoreDateTime?: number;
   UseLatestRestorableTime?: boolean;
 }
@@ -503,10 +445,6 @@ export function restoreTableToPointInTime(store: ItemStore, input: RestoreTableT
     throw new ValidationException('Either RestoreDateTime or UseLatestRestorableTime must be supplied');
   }
   const reg = getRegistry(store);
-  // For `UseLatestRestorableTime`, anchor on millisecond-precise `Date.now()`
-  // — flooring to whole seconds would discard the snapshot/WAL timestamps
-  // that landed in the same second as the request and surface as
-  // "no snapshot found at or before T" errors.
   const targetMs = input.UseLatestRestorableTime
     ? Date.now()
     : (input.RestoreDateTime ?? 0) * 1000;
@@ -515,12 +453,9 @@ export function restoreTableToPointInTime(store: ItemStore, input: RestoreTableT
     throw new ValidationException('RestoreDateTime must be a finite number (epoch seconds)');
   }
 
-  // Build the restored snapshot+WAL state in an isolated temp ItemStore, then
-  // copy out the source table into the live store under TargetTableName.
-  // (We can't replay into `store` directly — `restoreToTimeSync` recreates
-  // tables fresh and would collide with anything already there.)
   const tempStore = reg.wal.restoreToTimeSync(targetMs, reg.snapshots);
-  if (!tempStore.listTables().includes(input.SourceTableName)) {
+  const tempTables = tempStore.listTables();
+  if (!tempTables.includes(input.SourceTableName)) {
     throw new ResourceNotFoundException(`source table ${input.SourceTableName} not present at the requested point in time`);
   }
   const srcSchema = tempStore.describeTable(input.SourceTableName);

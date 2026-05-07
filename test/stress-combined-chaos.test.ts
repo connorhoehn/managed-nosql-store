@@ -57,10 +57,10 @@ interface AcceptedWrite {
 let store: ItemStore;
 let sweeper: TTLSweeper | null;
 
-beforeEach(() => {
+beforeEach(async () => {
   store = new ItemStore();
   sweeper = null;
-  createTable(store, {
+  await createTable(store, {
     tableName: TABLE,
     hashKey: { name: 'pk', type: 'S' },
     sortKey: { name: 'sk', type: 'S' },
@@ -83,7 +83,7 @@ beforeEach(() => {
   });
 });
 
-afterEach(() => {
+afterEach(async () => {
   if (sweeper) sweeper.stop();
 });
 
@@ -202,7 +202,7 @@ describe('Combined chaos: GSI + TTL + Streams + Backpressure under heavy concurr
           // completion semantics mean acquire/put/release happen atomically
           // and the ceiling is never exceeded.
           await Promise.resolve();
-          putItem(store, { tableName: TABLE, item });
+          await putItem(store, { tableName: TABLE, item });
           accepted.push({ pk, sk, status, bucket, isTtl });
         } catch (e) {
           writeFailures++;
@@ -270,7 +270,7 @@ describe('Combined chaos: GSI + TTL + Streams + Backpressure under heavy concurr
       const survivorKeys = new Set(survivors.map(a => `${a.pk}::${a.sk}`));
       let basePresent = 0;
       for (const a of survivors) {
-        const got = getItem(store, {
+        const got = await getItem(store, {
           tableName: TABLE,
           key: { pk: { S: a.pk }, sk: { S: a.sk } },
         });
@@ -282,7 +282,7 @@ describe('Combined chaos: GSI + TTL + Streams + Backpressure under heavy concurr
       const ttlAccepted = accepted.filter(a => a.isTtl);
       let ttlSurvived = 0;
       for (const a of ttlAccepted) {
-        const got = getItem(store, {
+        const got = await getItem(store, {
           tableName: TABLE,
           key: { pk: { S: a.pk }, sk: { S: a.sk } },
         });
@@ -295,21 +295,21 @@ describe('Combined chaos: GSI + TTL + Streams + Backpressure under heavy concurr
 
       // GSI cleanup: scan each GSI and confirm no key in the GSI corresponds
       // to a TTL item that should have expired.
+      const ttlRemovedItems: typeof ttlAccepted = [];
+      for (const a of ttlAccepted) {
+        const got = await getItem(store, {
+          tableName: TABLE,
+          key: { pk: { S: a.pk }, sk: { S: a.sk } },
+        });
+        if (!got.item) ttlRemovedItems.push(a);
+      }
       const ttlKeySet = new Set(
-        ttlAccepted
-          .filter(a => {
-            const got = getItem(store, {
-              tableName: TABLE,
-              key: { pk: { S: a.pk }, sk: { S: a.sk } },
-            });
-            return !got.item; // really removed
-          })
-          .map(a => `${a.pk}::${a.sk}`),
+        ttlRemovedItems.map(a => `${a.pk}::${a.sk}`),
       );
       // Sample a few status buckets to spot-check GSI consistency.
       const sampleStatuses = Array.from(new Set(accepted.map(a => a.status))).slice(0, 4);
       for (const st of sampleStatuses) {
-        const res = query(store, {
+        const res = await query(store, {
           tableName: TABLE,
           indexName: 'by-status',
           keyConditionExpression: 'status = :s',

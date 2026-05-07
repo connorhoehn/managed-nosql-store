@@ -247,13 +247,13 @@ export class MultiNodeCluster {
 
   // ─── Table DDL (replicated to all live nodes) ───────────────────────────
 
-  createTable(input: CreateTableInput): ClusterWriteResult {
+  async createTable(input: CreateTableInput): Promise<ClusterWriteResult> {
     this.requireLeaderAlive();
     const written: string[] = [];
     const skipped: string[] = [];
     for (const r of this.replicas) {
       if (!r.alive) { skipped.push(r.id); continue; }
-      createTable(r.store, input);
+      await createTable(r.store, input);
       written.push(r.id);
     }
     return { writtenTo: written, skipped };
@@ -261,20 +261,20 @@ export class MultiNodeCluster {
 
   // ─── Writes (replicated to all live nodes) ──────────────────────────────
 
-  put(tableName: string, item: Item, conditionExpression?: string): ClusterWriteResult {
+  async put(tableName: string, item: Item, conditionExpression?: string): Promise<ClusterWriteResult> {
     this.requireLeaderAlive();
     // Evaluate condition on leader first (atomic check)
     if (conditionExpression) {
-      putItem(this.leaderNode.store, { tableName, item, conditionExpression });
+      await putItem(this.leaderNode.store, { tableName, item, conditionExpression });
     } else {
-      putItem(this.leaderNode.store, { tableName, item });
+      await putItem(this.leaderNode.store, { tableName, item });
     }
     const written = [this.leaderNode.id];
 
     // Synchronous replication to followers
     for (const r of this.replicas) {
       if (!r.alive || r === this.leaderNode) continue;
-      putItem(r.store, { tableName, item });
+      await putItem(r.store, { tableName, item });
       written.push(r.id);
     }
     return { writtenTo: written, skipped: [] };
@@ -282,16 +282,16 @@ export class MultiNodeCluster {
 
   // ─── Reads ──────────────────────────────────────────────────────────────
 
-  get(tableName: string, key: Key, consistentRead = false): Item | undefined {
+  async get(tableName: string, key: Key, consistentRead = false): Promise<Item | undefined> {
     if (consistentRead) {
       this.requireLeaderAlive();
-      return getItem(this.leaderNode.store, { tableName, key }).item;
+      return (await getItem(this.leaderNode.store, { tableName, key })).item;
     }
     // Eventual read: pick any live node (round-robin)
     const live = this.getLiveNodes();
     if (live.length === 0) throw new Error('No live replicas');
     const idx = Math.floor(Math.random() * live.length);
-    return getItem(live[idx].store, { tableName, key }).item;
+    return (await getItem(live[idx].store, { tableName, key })).item;
   }
 
   // ─── Leader failover ────────────────────────────────────────────────────
@@ -306,16 +306,16 @@ export class MultiNodeCluster {
     }
   }
 
-  reviveNode(nodeId: string): void {
+  async reviveNode(nodeId: string): Promise<void> {
     const node = this.replicas.find(r => r.id === nodeId);
     if (!node) throw new Error(`Unknown node: ${nodeId}`);
     // Catch up: copy leader's store state (full sync simulation)
     const leader = this.leaderNode;
-    for (const tName of leader.store.listTables()) {
-      const schema = leader.store.getSchema(tName);
-      try { createTable(node.store, { tableName: schema.tableName, hashKey: schema.hashKey, sortKey: schema.sortKey, gsis: [], lsis: [] }); } catch { /* already exists */ }
-      for (const item of leader.store.scan(tName)) {
-        putItem(node.store, { tableName: tName, item });
+    for (const tName of await leader.store.listTables()) {
+      const schema = await leader.store.getSchema(tName);
+      try { await createTable(node.store, { tableName: schema.tableName, hashKey: schema.hashKey, sortKey: schema.sortKey, gsis: [], lsis: [] }); } catch { /* already exists */ }
+      for (const item of await leader.store.scan(tName)) {
+        await putItem(node.store, { tableName: tName, item });
       }
     }
     node.alive = true;

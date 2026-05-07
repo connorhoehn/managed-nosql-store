@@ -82,10 +82,10 @@ afterAll(async () => { await server.stop(); });
 // ─── H-1 — Arithmetic operator scan is linear (no ReDoS) ────────────────────
 
 describe('H-1 — UpdateExpression arithmetic operator scan is linear', () => {
-  it('attack: 4 KB of `+` characters parses in well under 100 ms', () => {
+  it('attack: 4 KB of `+` characters parses in well under 100 ms', async () => {
     const store = new ItemStore();
-    createTable(store, { tableName: 't', hashKey: { name: 'pk', type: 'S' } });
-    putItem(store, { tableName: 't', item: { pk: { S: 'a' }, n: { N: '0' } } });
+    await createTable(store, { tableName: 't', hashKey: { name: 'pk', type: 'S' } });
+    await putItem(store, { tableName: 't', item: { pk: { S: 'a' }, n: { N: '0' } } });
 
     // Construct a worst-case payload: many top-level `+` operators against
     // attacker-controlled token shapes. A vulnerable regex with lazy + greedy
@@ -108,9 +108,9 @@ describe('H-1 — UpdateExpression arithmetic operator scan is linear', () => {
     expect(elapsed).toBeLessThan(250);
   });
 
-  it('happy: ordinary arithmetic still works', () => {
+  it('happy: ordinary arithmetic still works', async () => {
     const store = new ItemStore();
-    createTable(store, { tableName: 't', hashKey: { name: 'pk', type: 'S' } });
+    await createTable(store, { tableName: 't', hashKey: { name: 'pk', type: 'S' } });
     const after = applyUpdateExpression(
       'SET n = n + :one',
       { pk: { S: 'a' }, n: { N: '5' } },
@@ -219,7 +219,7 @@ describe('H-2 — UpdateExpression nesting depth is bounded', () => {
 // ─── H-4 — JSON depth/key cap (pre-parse) ────────────────────────────────────
 
 describe('H-4 — JSON depth/key pre-validation', () => {
-  it('unit: rejects 1000-deep `{`-nested string', () => {
+  it('unit: rejects 1000-deep `{`-nested string', async () => {
     const raw = '{"a":'.repeat(1000) + '1' + '}'.repeat(1000);
     expect(() => assertJsonDepthAndKeys(raw, { maxDepth: 256 }))
       .toThrow(/JSON nesting exceeds maximum depth/);
@@ -232,7 +232,7 @@ describe('H-4 — JSON depth/key pre-validation', () => {
       .toThrow(/too many keys/);
   });
 
-  it('unit: ignores braces inside JSON strings', () => {
+  it('unit: ignores braces inside JSON strings', async () => {
     // 1000 `{` characters live inside a string literal — must NOT count.
     const raw = `{"k":"${'{'.repeat(1000)}"}`;
     expect(() => assertJsonDepthAndKeys(raw, { maxDepth: 5 })).not.toThrow();

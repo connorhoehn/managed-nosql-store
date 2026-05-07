@@ -12,7 +12,7 @@ import {
   ConsumedCapacity,
   validateSelect,
   validateConsistentReadOnIndex,
-  synthReadCapacity,
+  buildReadCapacity,
 } from './capacity';
 
 export interface QueryInput {
@@ -109,13 +109,7 @@ export function query(store: ItemStore, input: QueryInput): QueryOutput {
   }
 
   // DynamoDB semantics: Limit applies to the number of items examined
-  // (scannedCount), BEFORE FilterExpression is applied. LastEvaluatedKey is
-  // set whenever the Limit was HIT — i.e., the slice equals the limit — even
-  // if we don't yet know whether more items exist. amazon/dynamodb-local
-  // emits LEK whenever the page filled to Limit, regardless of whether
-  // additional candidates remain. The caller must paginate via LEK; the next
-  // page may return zero items if the end of the dataset was reached
-  // exactly. ScannedCount is bounded by Limit. Ref: API_Query.html.
+  // (scannedCount), BEFORE FilterExpression is applied.
   const totalCandidates = candidates.length;
   let limited = false;
   if (limit !== undefined && totalCandidates > limit) {
@@ -125,10 +119,6 @@ export function query(store: ItemStore, input: QueryInput): QueryOutput {
   const scannedCount = candidates.length;
 
   let lastEvaluatedKey: Key | undefined;
-  // Emit LEK whenever the slice equals the limit — matches DDB-local. This
-  // includes the boundary case where Count == Limit exactly (totalCandidates
-  // == limit, no truncation), since DDB cannot distinguish "ran out of items"
-  // from "hit the limit" without scanning one more item.
   const hitLimit = limit !== undefined && limit > 0 && scannedCount === limit;
   if (limited || hitLimit) {
     const last = candidates[candidates.length - 1];
@@ -140,22 +130,6 @@ export function query(store: ItemStore, input: QueryInput): QueryOutput {
   }
 
   // Apply index projection if querying an index.
-  //
-  // DynamoDB semantics: a GSI/LSI query can ONLY return attributes that are
-  // physically projected onto the index. Querying an index never reaches the
-  // base item, so non-projected attributes are not retrievable through the
-  // index even if they exist on the base record.
-  //
-  // - GSI: projection is enforced primarily at WRITE time in
-  //   `ItemStore.put` via `projectForGSI` — only the projected subset is
-  //   stored in the GSI's KVStore, which mirrors what real DynamoDB does
-  //   internally and saves storage. We still re-apply the projection here as
-  //   a defense-in-depth filter so that any code path which inserts a
-  //   non-projected attribute into the GSI store (e.g. backfill bugs, future
-  //   adapters) cannot leak attributes onto the wire.
-  // - LSI: there is no separate LSI store (LSIs share the base table's
-  //   physical layout in DDB and in our store), so the projection MUST be
-  //   enforced at read time here.
   if (input.indexName) {
     if (isLSI) {
       const lsi = schema.lsis?.find(l => l.indexName === input.indexName);
@@ -191,10 +165,10 @@ export function query(store: ItemStore, input: QueryInput): QueryOutput {
   validateSelect(input.select, input.projectionExpression, !!input.indexName);
 
   const items = input.select === 'COUNT' ? [] : candidates;
-  const consumedCapacity = synthReadCapacity(
+  const consumedCapacity = buildReadCapacity(
     input.returnConsumedCapacity,
     tableName,
-    scannedCount,
+    candidates,
     !!input.consistentRead,
     input.indexName,
     isGSI,
@@ -213,14 +187,6 @@ function extractSortValue(key: Key, sortKeyName: string): AttributeValue | undef
   return key[sortKeyName];
 }
 
-/**
- * Build a LastEvaluatedKey for a Query response.
- *
- * For base-table / LSI queries, LEK is the base table primary key (HK [+ SK]).
- * For GSI queries, real DynamoDB returns LEK that contains BOTH the base table
- * primary key AND the GSI key, so a subsequent Query with that LEK as
- * ExclusiveStartKey resumes correctly on the index.
- */
 function buildLastEvaluatedKey(
   store: ItemStore,
   tableName: string,

@@ -14,9 +14,9 @@ import { transactGetItems } from '../src/operations/transact';
 
 let store: ItemStore;
 
-beforeEach(() => {
+beforeEach(async () => {
   store = new ItemStore();
-  createTable(store, {
+  await createTable(store, {
     tableName: 'proj-test',
     hashKey: { name: 'userId', type: 'S' },
     sortKey: { name: 'postId', type: 'S' },
@@ -24,8 +24,8 @@ beforeEach(() => {
 });
 
 describe('GetItem ProjectionExpression', () => {
-  it('returns only requested attributes', () => {
-    putItem(store, {
+  it('returns only requested attributes', async () => {
+    await putItem(store, {
       tableName: 'proj-test',
       item: {
         userId: { S: 'user1' },
@@ -37,7 +37,7 @@ describe('GetItem ProjectionExpression', () => {
       },
     });
 
-    const res = getItem(store, {
+    const res = await getItem(store, {
       tableName: 'proj-test',
       key: { userId: { S: 'user1' }, postId: { S: 'post1' } },
       projectionExpression: 'title, score',
@@ -49,8 +49,8 @@ describe('GetItem ProjectionExpression', () => {
     });
   });
 
-  it('returns full item when no projection', () => {
-    putItem(store, {
+  it('returns full item when no projection', async () => {
+    await putItem(store, {
       tableName: 'proj-test',
       item: {
         userId: { S: 'user2' },
@@ -60,7 +60,7 @@ describe('GetItem ProjectionExpression', () => {
       },
     });
 
-    const res = getItem(store, {
+    const res = await getItem(store, {
       tableName: 'proj-test',
       key: { userId: { S: 'user2' }, postId: { S: 'post2' } },
     });
@@ -71,8 +71,8 @@ describe('GetItem ProjectionExpression', () => {
     expect(res.item).toHaveProperty('postId');
   });
 
-  it('handles ExpressionAttributeNames', () => {
-    putItem(store, {
+  it('handles ExpressionAttributeNames', async () => {
+    await putItem(store, {
       tableName: 'proj-test',
       item: {
         userId: { S: 'user3' },
@@ -82,7 +82,7 @@ describe('GetItem ProjectionExpression', () => {
       },
     });
 
-    const res = getItem(store, {
+    const res = await getItem(store, {
       tableName: 'proj-test',
       key: { userId: { S: 'user3' }, postId: { S: 'post3' } },
       projectionExpression: '#n, #s',
@@ -95,8 +95,8 @@ describe('GetItem ProjectionExpression', () => {
     });
   });
 
-  it('ignores non-existent attributes', () => {
-    putItem(store, {
+  it('ignores non-existent attributes', async () => {
+    await putItem(store, {
       tableName: 'proj-test',
       item: {
         userId: { S: 'user4' },
@@ -105,7 +105,7 @@ describe('GetItem ProjectionExpression', () => {
       },
     });
 
-    const res = getItem(store, {
+    const res = await getItem(store, {
       tableName: 'proj-test',
       key: { userId: { S: 'user4' }, postId: { S: 'post4' } },
       projectionExpression: 'title, nonexistent, alsoMissing',
@@ -116,8 +116,8 @@ describe('GetItem ProjectionExpression', () => {
     });
   });
 
-  it('handles single attribute', () => {
-    putItem(store, {
+  it('handles single attribute', async () => {
+    await putItem(store, {
       tableName: 'proj-test',
       item: {
         userId: { S: 'user5' },
@@ -127,7 +127,7 @@ describe('GetItem ProjectionExpression', () => {
       },
     });
 
-    const res = getItem(store, {
+    const res = await getItem(store, {
       tableName: 'proj-test',
       key: { userId: { S: 'user5' }, postId: { S: 'post5' } },
       projectionExpression: 'title',
@@ -140,9 +140,9 @@ describe('GetItem ProjectionExpression', () => {
 });
 
 describe('Query ProjectionExpression', () => {
-  beforeEach(() => {
+  beforeEach(async () => {
     for (let i = 0; i < 5; i++) {
-      putItem(store, {
+      await putItem(store, {
         tableName: 'proj-test',
         item: {
           userId: { S: 'userQ' },
@@ -155,8 +155,8 @@ describe('Query ProjectionExpression', () => {
     }
   });
 
-  it('projects all items in result set', () => {
-    const res = query(store, {
+  it('projects all items in result set', async () => {
+    const res = await query(store, {
       tableName: 'proj-test',
       keyConditionExpression: 'userId = :user',
       expressionAttributeValues: { ':user': { S: 'userQ' } },
@@ -173,8 +173,8 @@ describe('Query ProjectionExpression', () => {
     });
   });
 
-  it('projection after FilterExpression', () => {
-    const res = query(store, {
+  it('projection after FilterExpression', async () => {
+    const res = await query(store, {
       tableName: 'proj-test',
       keyConditionExpression: 'userId = :user',
       filterExpression: 'score >= :min',
@@ -191,14 +191,14 @@ describe('Query ProjectionExpression', () => {
 });
 
 describe('Scan ProjectionExpression', () => {
-  beforeEach(() => {
-    createTable(store, {
+  beforeEach(async () => {
+    await createTable(store, {
       tableName: 'scan-proj',
       hashKey: { name: 'id', type: 'S' },
     });
 
     for (let i = 0; i < 10; i++) {
-      putItem(store, {
+      await putItem(store, {
         tableName: 'scan-proj',
         item: {
           id: { S: `id${i}` },
@@ -210,8 +210,8 @@ describe('Scan ProjectionExpression', () => {
     }
   });
 
-  it('projects all scanned items', () => {
-    const res = scan(store, {
+  it('projects all scanned items', async () => {
+    const res = await scan(store, {
       tableName: 'scan-proj',
       projectionExpression: 'name, value',
     });
@@ -225,12 +225,12 @@ describe('Scan ProjectionExpression', () => {
     });
   });
 
-  it('projection with pagination', () => {
+  it('projection with pagination', async () => {
     const allItems: any[] = [];
     let exclusiveStartKey = undefined;
 
     do {
-      const res = scan(store, {
+      const res = await scan(store, {
         tableName: 'scan-proj',
         limit: 3,
         projectionExpression: 'name',
@@ -250,14 +250,14 @@ describe('Scan ProjectionExpression', () => {
 });
 
 describe('BatchGetItem ProjectionExpression', () => {
-  beforeEach(() => {
-    createTable(store, {
+  beforeEach(async () => {
+    await createTable(store, {
       tableName: 'batch-proj',
       hashKey: { name: 'id', type: 'S' },
     });
 
     for (let i = 0; i < 5; i++) {
-      putItem(store, {
+      await putItem(store, {
         tableName: 'batch-proj',
         item: {
           id: { S: `id${i}` },
@@ -269,8 +269,8 @@ describe('BatchGetItem ProjectionExpression', () => {
     }
   });
 
-  it('projects all batch results', () => {
-    const res = batchGetItem(store, {
+  it('projects all batch results', async () => {
+    const res = await batchGetItem(store, {
       requestItems: {
         'batch-proj': {
           keys: [
@@ -294,14 +294,14 @@ describe('BatchGetItem ProjectionExpression', () => {
 });
 
 describe('TransactGetItems ProjectionExpression', () => {
-  beforeEach(() => {
-    createTable(store, {
+  beforeEach(async () => {
+    await createTable(store, {
       tableName: 'txn-proj',
       hashKey: { name: 'id', type: 'S' },
     });
 
     for (let i = 0; i < 3; i++) {
-      putItem(store, {
+      await putItem(store, {
         tableName: 'txn-proj',
         item: {
           id: { S: `id${i}` },
@@ -313,8 +313,8 @@ describe('TransactGetItems ProjectionExpression', () => {
     }
   });
 
-  it('projects all transaction results', () => {
-    const res = transactGetItems(store, {
+  it('projects all transaction results', async () => {
+    const res = await transactGetItems(store, {
       transactItems: [
         {
           tableName: 'txn-proj',
@@ -349,13 +349,13 @@ describe('TransactGetItems ProjectionExpression', () => {
 });
 
 describe('Performance: bytes-on-the-wire', () => {
-  it('projection reduces response size', () => {
-    createTable(store, {
+  it('projection reduces response size', async () => {
+    await createTable(store, {
       tableName: 'perf-proj',
       hashKey: { name: 'id', type: 'S' },
     });
 
-    putItem(store, {
+    await putItem(store, {
       tableName: 'perf-proj',
       item: {
         id: { S: 'perf1' },
@@ -366,12 +366,12 @@ describe('Performance: bytes-on-the-wire', () => {
       },
     });
 
-    const fullItem = getItem(store, {
+    const fullItem = await getItem(store, {
       tableName: 'perf-proj',
       key: { id: { S: 'perf1' } },
     });
 
-    const projected = getItem(store, {
+    const projected = await getItem(store, {
       tableName: 'perf-proj',
       key: { id: { S: 'perf1' } },
       projectionExpression: 'name, email',

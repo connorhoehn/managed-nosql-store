@@ -30,3 +30,12 @@ export class TransactionCanceledException extends DynamoDBError {
     super('TransactionCanceledException', 'Transaction cancelled, please refer cancellationReasons for specific reasons');
   }
 }
+
+export class ProvisionedThroughputExceededException extends DynamoDBError {
+  constructor(message?: string) {
+    super(
+      'ProvisionedThroughputExceededException',
+      message ?? 'The level of configured provisioned throughput for the table was exceeded. Consider increasing your provisioning level with the UpdateTable API.',
+    );
+  }
+}

@@ -53,13 +53,13 @@ export class ItemStoreKVAdapter implements KVStore<string, Item> {
     private readonly tableName: string,
   ) {}
 
-  private get schema(): TableSchema {
+  private getSchema(): TableSchema {
     return this.store.describeTable(this.tableName);
   }
 
   async get(key: string): Promise<Item | undefined> {
-    const decoded = this.decodeKey(key);
-    return this.store.get(this.tableName, decoded);
+    const decoded = await this.decodeKey(key);
+    return await this.store.get(this.tableName, decoded);
   }
 
   async put(key: string, value: Item): Promise<void> {
@@ -68,16 +68,16 @@ export class ItemStoreKVAdapter implements KVStore<string, Item> {
     // We trust the value's key and ignore the encoded key — the syncer
     // always passes keys it just produced from the same encoding.
     void key;
-    this.store.put(this.tableName, value);
+    await this.store.put(this.tableName, value);
   }
 
   async delete(key: string): Promise<void> {
-    const decoded = this.decodeKey(key);
-    this.store.delete(this.tableName, decoded);
+    const decoded = await this.decodeKey(key);
+    await this.store.delete(this.tableName, decoded);
   }
 
   async size(): Promise<number> {
-    return this.store.scan(this.tableName).length;
+    return (await this.store.scan(this.tableName)).length;
   }
 
   scan(opts: ScanOptions<string>): AsyncIterable<KVEntry<string, Item>> {
@@ -89,7 +89,7 @@ export class ItemStoreKVAdapter implements KVStore<string, Item> {
   }
 
   async snapshot(): Promise<KVSnapshot<string, Item>> {
-    const entries = this.materializeSorted();
+    const entries = await this.materializeSorted();
     // Cheap, deterministic checksum: SHA-256 over JSON. The MerkleSyncer
     // doesn't actually call this — it builds its own tree — but the
     // KVStore contract requires it.
@@ -101,21 +101,21 @@ export class ItemStoreKVAdapter implements KVStore<string, Item> {
   async restore(snap: KVSnapshot<string, Item>): Promise<void> {
     // Wipe + reload. Used only by tests / out-of-band recovery; the
     // anti-entropy syncer never calls this.
-    const existing = this.store.scan(this.tableName);
-    const schema = this.schema;
+    const existing = await this.store.scan(this.tableName);
+    const schema = await this.getSchema();
     for (const item of existing) {
-      this.store.delete(this.tableName, extractKeyFromItem(schema, item));
+      await this.store.delete(this.tableName, extractKeyFromItem(schema, item));
     }
     for (const entry of snap.entries) {
-      this.store.put(this.tableName, entry.value);
+      await this.store.put(this.tableName, entry.value);
     }
   }
 
   // ---- internals ------------------------------------------------------
 
-  private decodeKey(key: string): Key {
+  private async decodeKey(key: string): Promise<Key> {
     const parts = JSON.parse(key) as AttributeValue[];
-    const schema = this.schema;
+    const schema = await this.getSchema();
     const out: Key = { [schema.hashKey.name]: parts[0] };
     if (schema.sortKey && parts.length > 1) {
       out[schema.sortKey.name] = parts[1];
@@ -123,9 +123,9 @@ export class ItemStoreKVAdapter implements KVStore<string, Item> {
     return out;
   }
 
-  private materializeSorted(): KVEntry<string, Item>[] {
-    const schema = this.schema;
-    const items = this.store.scan(this.tableName);
+  private async materializeSorted(): Promise<KVEntry<string, Item>[]> {
+    const schema = await this.getSchema();
+    const items = await this.store.scan(this.tableName);
     const entries: KVEntry<string, Item>[] = items.map((item) => ({
       key: itemKeyString(schema, extractKeyFromItem(schema, item)),
       value: item,
@@ -138,7 +138,7 @@ export class ItemStoreKVAdapter implements KVStore<string, Item> {
     opts: ScanOptions<string>,
     reverse: boolean,
   ): AsyncIterable<KVEntry<string, Item>> {
-    const entries = this.materializeSorted();
+    const entries = await this.materializeSorted();
     const ordered = reverse ? entries.slice().reverse() : entries;
     const lo = opts.lo ?? null;
     const hi = opts.hi ?? null;

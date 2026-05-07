@@ -16,18 +16,18 @@ import { Item } from '../src/types';
 
 let store: ItemStore;
 
-beforeEach(() => {
+beforeEach(async () => {
   store = new ItemStore();
-  createTable(store, {
+  await createTable(store, {
     tableName: 'sec',
     hashKey: { name: 'pk', type: 'S' },
     sortKey: { name: 'sk', type: 'S' },
   });
   // Seed an item we can target for update/get attacks.
-  putItem(store, { tableName: 'sec', item: { pk: { S: 'a' }, sk: { S: '1' }, val: { S: 'ok' } } });
+  await putItem(store, { tableName: 'sec', item: { pk: { S: 'a' }, sk: { S: '1' }, val: { S: 'ok' } } });
 });
 
-afterEach(() => {
+afterEach(async () => {
   // Belt-and-suspenders cleanup: even if a test mutated Object.prototype,
   // strip any test-injected properties before the next test runs so the
   // *next* test's "is prototype clean?" assertion is a true post-test check.
@@ -56,47 +56,39 @@ function expectProtoClean(): void {
 
 describe('H-3: prototype pollution defense', () => {
   describe('PutItem rejects reserved attribute names', () => {
-    it('rejects __proto__', () => {
-      expect(() =>
-        putItem(store, {
+    it('rejects __proto__', async () => {
+      await expect(async () => await putItem(store, {
           tableName: 'sec',
           item: { pk: { S: 'a' }, sk: { S: '2' }, ['__proto__']: { S: 'evil' } } as unknown as Item,
-        }),
-      ).toThrow(ValidationException);
+        }),).rejects.toThrow(ValidationException);
       expectProtoClean();
     });
 
-    it('rejects constructor', () => {
-      expect(() =>
-        putItem(store, {
+    it('rejects constructor', async () => {
+      await expect(async () => await putItem(store, {
           tableName: 'sec',
           item: { pk: { S: 'a' }, sk: { S: '2' }, constructor: { S: 'evil' } } as unknown as Item,
-        }),
-      ).toThrow(ValidationException);
+        }),).rejects.toThrow(ValidationException);
       expectProtoClean();
     });
 
-    it('rejects prototype', () => {
-      expect(() =>
-        putItem(store, {
+    it('rejects prototype', async () => {
+      await expect(async () => await putItem(store, {
           tableName: 'sec',
           item: { pk: { S: 'a' }, sk: { S: '2' }, prototype: { S: 'evil' } } as unknown as Item,
-        }),
-      ).toThrow(ValidationException);
+        }),).rejects.toThrow(ValidationException);
       expectProtoClean();
     });
 
-    it('rejects any name starting with __', () => {
-      expect(() =>
-        putItem(store, {
+    it('rejects any name starting with __', async () => {
+      await expect(async () => await putItem(store, {
           tableName: 'sec',
           item: { pk: { S: 'a' }, sk: { S: '2' }, __weird: { S: 'evil' } } as unknown as Item,
-        }),
-      ).toThrow(ValidationException);
+        }),).rejects.toThrow(ValidationException);
       expectProtoClean();
     });
 
-    it('rejects __proto__ injected via Object.defineProperty (own enumerable)', () => {
+    it('rejects __proto__ injected via Object.defineProperty (own enumerable)', async () => {
       const item = { pk: { S: 'a' }, sk: { S: '2' } } as Item;
       Object.defineProperty(item, '__proto__', {
         value: { S: 'evil' },
@@ -104,145 +96,124 @@ describe('H-3: prototype pollution defense', () => {
         configurable: true,
         writable: true,
       });
-      expect(() => putItem(store, { tableName: 'sec', item })).toThrow(ValidationException);
+      await expect(async () => await putItem(store, { tableName: 'sec', item })).rejects.toThrow(ValidationException);
       expectProtoClean();
     });
   });
 
   describe('UpdateItem rejects reserved names via ExpressionAttributeNames', () => {
-    it('rejects EAN value of __proto__', () => {
-      expect(() =>
-        updateItem(store, {
+    it('rejects EAN value of __proto__', async () => {
+      await expect(async () => await updateItem(store, {
           tableName: 'sec',
           key: { pk: { S: 'a' }, sk: { S: '1' } },
           updateExpression: 'SET #p = :v',
           expressionAttributeNames: { '#p': '__proto__' },
           expressionAttributeValues: { ':v': { S: 'pwned' } },
-        }),
-      ).toThrow(ValidationException);
+        }),).rejects.toThrow(ValidationException);
       expectProtoClean();
     });
 
-    it('rejects EAN value of constructor', () => {
-      expect(() =>
-        updateItem(store, {
+    it('rejects EAN value of constructor', async () => {
+      await expect(async () => await updateItem(store, {
           tableName: 'sec',
           key: { pk: { S: 'a' }, sk: { S: '1' } },
           updateExpression: 'SET #c = :v',
           expressionAttributeNames: { '#c': 'constructor' },
           expressionAttributeValues: { ':v': { S: 'pwned' } },
-        }),
-      ).toThrow(ValidationException);
+        }),).rejects.toThrow(ValidationException);
       expectProtoClean();
     });
 
-    it('rejects EAN value of prototype', () => {
-      expect(() =>
-        updateItem(store, {
+    it('rejects EAN value of prototype', async () => {
+      await expect(async () => await updateItem(store, {
           tableName: 'sec',
           key: { pk: { S: 'a' }, sk: { S: '1' } },
           updateExpression: 'SET #x = :v',
           expressionAttributeNames: { '#x': 'prototype' },
           expressionAttributeValues: { ':v': { S: 'pwned' } },
-        }),
-      ).toThrow(ValidationException);
+        }),).rejects.toThrow(ValidationException);
       expectProtoClean();
     });
 
-    it('rejects EAN value with leading __', () => {
-      expect(() =>
-        updateItem(store, {
+    it('rejects EAN value with leading __', async () => {
+      await expect(async () => await updateItem(store, {
           tableName: 'sec',
           key: { pk: { S: 'a' }, sk: { S: '1' } },
           updateExpression: 'SET #x = :v',
           expressionAttributeNames: { '#x': '__hidden' },
           expressionAttributeValues: { ':v': { S: 'pwned' } },
-        }),
-      ).toThrow(ValidationException);
+        }),).rejects.toThrow(ValidationException);
       expectProtoClean();
     });
 
-    it('rejects EAN value even when the placeholder is unused in the expression', () => {
+    it('rejects EAN value even when the placeholder is unused in the expression', async () => {
       // Defense in depth: a malicious EAN map should fail validation even if
       // the corresponding placeholder is never referenced by the expression.
-      expect(() =>
-        updateItem(store, {
+      await expect(async () => await updateItem(store, {
           tableName: 'sec',
           key: { pk: { S: 'a' }, sk: { S: '1' } },
           updateExpression: 'SET val = :v',
           expressionAttributeNames: { '#unused': '__proto__' },
           expressionAttributeValues: { ':v': { S: 'safe' } },
-        }),
-      ).toThrow(ValidationException);
+        }),).rejects.toThrow(ValidationException);
       expectProtoClean();
     });
 
-    it('rejects raw __proto__ in UpdateExpression text (no EAN)', () => {
-      expect(() =>
-        updateItem(store, {
+    it('rejects raw __proto__ in UpdateExpression text (no EAN)', async () => {
+      await expect(async () => await updateItem(store, {
           tableName: 'sec',
           key: { pk: { S: 'a' }, sk: { S: '1' } },
           updateExpression: 'SET __proto__ = :v',
           expressionAttributeValues: { ':v': { S: 'pwned' } },
-        }),
-      ).toThrow(ValidationException);
+        }),).rejects.toThrow(ValidationException);
       expectProtoClean();
     });
   });
 
   describe('Other operations also reject reserved names', () => {
-    it('Query rejects EAN value of __proto__', () => {
-      expect(() =>
-        query(store, {
+    it('Query rejects EAN value of __proto__', async () => {
+      await expect(async () => await query(store, {
           tableName: 'sec',
           keyConditionExpression: '#p = :v',
           expressionAttributeNames: { '#p': '__proto__' },
           expressionAttributeValues: { ':v': { S: 'a' } },
-        }),
-      ).toThrow(ValidationException);
+        }),).rejects.toThrow(ValidationException);
       expectProtoClean();
     });
 
-    it('Scan rejects EAN value of __proto__', () => {
-      expect(() =>
-        scan(store, {
+    it('Scan rejects EAN value of __proto__', async () => {
+      await expect(async () => await scan(store, {
           tableName: 'sec',
           filterExpression: '#p = :v',
           expressionAttributeNames: { '#p': '__proto__' },
           expressionAttributeValues: { ':v': { S: 'x' } },
-        }),
-      ).toThrow(ValidationException);
+        }),).rejects.toThrow(ValidationException);
       expectProtoClean();
     });
 
-    it('GetItem rejects EAN value of __proto__ in projectionExpression', () => {
-      expect(() =>
-        getItem(store, {
+    it('GetItem rejects EAN value of __proto__ in projectionExpression', async () => {
+      await expect(async () => await getItem(store, {
           tableName: 'sec',
           key: { pk: { S: 'a' }, sk: { S: '1' } },
           projectionExpression: '#p',
           expressionAttributeNames: { '#p': '__proto__' },
-        }),
-      ).toThrow(ValidationException);
+        }),).rejects.toThrow(ValidationException);
       expectProtoClean();
     });
 
-    it('DeleteItem rejects EAN value of constructor', () => {
-      expect(() =>
-        deleteItem(store, {
+    it('DeleteItem rejects EAN value of constructor', async () => {
+      await expect(async () => await deleteItem(store, {
           tableName: 'sec',
           key: { pk: { S: 'a' }, sk: { S: '1' } },
           conditionExpression: '#c = :v',
           expressionAttributeNames: { '#c': 'constructor' },
           expressionAttributeValues: { ':v': { S: 'x' } },
-        }),
-      ).toThrow(ValidationException);
+        }),).rejects.toThrow(ValidationException);
       expectProtoClean();
     });
 
-    it('BatchWriteItem rejects __proto__ on a Put request', () => {
-      expect(() =>
-        batchWriteItem(store, {
+    it('BatchWriteItem rejects __proto__ on a Put request', async () => {
+      await expect(async () => await batchWriteItem(store, {
           requestItems: {
             sec: [
               {
@@ -252,14 +223,12 @@ describe('H-3: prototype pollution defense', () => {
               },
             ],
           },
-        }),
-      ).toThrow(ValidationException);
+        }),).rejects.toThrow(ValidationException);
       expectProtoClean();
     });
 
-    it('BatchGetItem rejects EAN __proto__ in projection', () => {
-      expect(() =>
-        batchGetItem(store, {
+    it('BatchGetItem rejects EAN __proto__ in projection', async () => {
+      await expect(async () => await batchGetItem(store, {
           requestItems: {
             sec: {
               keys: [{ pk: { S: 'a' }, sk: { S: '1' } }],
@@ -267,16 +236,14 @@ describe('H-3: prototype pollution defense', () => {
               expressionAttributeNames: { '#p': '__proto__' },
             },
           },
-        }),
-      ).toThrow(ValidationException);
+        }),).rejects.toThrow(ValidationException);
       expectProtoClean();
     });
 
-    it('TransactWriteItems rejects __proto__ on a Put request', () => {
+    it('TransactWriteItems rejects __proto__ on a Put request', async () => {
       // Note: transact's own validation throws synchronously up the stack,
       // not as a per-item cancellation.
-      expect(() =>
-        transactWriteItems(store, {
+      await expect(async () => await transactWriteItems(store, {
           transactItems: [
             {
               Put: {
@@ -285,14 +252,12 @@ describe('H-3: prototype pollution defense', () => {
               },
             },
           ],
-        }),
-      ).toThrow(ValidationException);
+        }),).rejects.toThrow(ValidationException);
       expectProtoClean();
     });
 
-    it('TransactWriteItems rejects EAN __proto__ on a ConditionCheck', () => {
-      expect(() =>
-        transactWriteItems(store, {
+    it('TransactWriteItems rejects EAN __proto__ on a ConditionCheck', async () => {
+      await expect(async () => await transactWriteItems(store, {
           transactItems: [
             {
               ConditionCheck: {
@@ -304,14 +269,12 @@ describe('H-3: prototype pollution defense', () => {
               },
             },
           ],
-        }),
-      ).toThrow(); // Either ValidationException or TransactionCanceledException is acceptable
+        }),).rejects.toThrow(); // Either ValidationException or TransactionCanceledException is acceptable
       expectProtoClean();
     });
 
-    it('TransactGetItems rejects EAN __proto__ in projection', () => {
-      expect(() =>
-        transactGetItems(store, {
+    it('TransactGetItems rejects EAN __proto__ in projection', async () => {
+      await expect(async () => await transactGetItems(store, {
           transactItems: [
             {
               tableName: 'sec',
@@ -320,14 +283,13 @@ describe('H-3: prototype pollution defense', () => {
               expressionAttributeNames: { '#p': '__proto__' },
             },
           ],
-        }),
-      ).toThrow(ValidationException);
+        }),).rejects.toThrow(ValidationException);
       expectProtoClean();
     });
   });
 
   describe('Direct expression evaluator entry points are also defended', () => {
-    it('evaluateCondition rejects EAN __proto__', () => {
+    it('evaluateCondition rejects EAN __proto__', async () => {
       expect(() =>
         evaluateCondition('#p = :v', {} as Item, {
           expressionAttributeNames: { '#p': '__proto__' },
@@ -337,7 +299,7 @@ describe('H-3: prototype pollution defense', () => {
       expectProtoClean();
     });
 
-    it('applyUpdateExpression rejects EAN __proto__', () => {
+    it('applyUpdateExpression rejects EAN __proto__', async () => {
       expect(() =>
         applyUpdateExpression('SET #p = :v', {} as Item, {
           expressionAttributeNames: { '#p': '__proto__' },
@@ -349,9 +311,9 @@ describe('H-3: prototype pollution defense', () => {
   });
 
   describe('Sanity: legitimate attribute names still work', () => {
-    it('legitimate names (alphanumeric, underscore, dot, hyphen) succeed', () => {
+    it('legitimate names (alphanumeric, underscore, dot, hyphen) succeed', async () => {
       // Single-underscore prefix is fine; only double-underscore is denied.
-      putItem(store, {
+      await putItem(store, {
         tableName: 'sec',
         item: {
           pk: { S: 'b' },
@@ -362,27 +324,27 @@ describe('H-3: prototype pollution defense', () => {
           name123: { S: 'ok' },
         } as unknown as Item,
       });
-      const got = getItem(store, { tableName: 'sec', key: { pk: { S: 'b' }, sk: { S: '1' } } });
+      const got = await getItem(store, { tableName: 'sec', key: { pk: { S: 'b' }, sk: { S: '1' } } });
       expect(got.item?.['_legit']).toEqual({ S: 'ok' });
       expect(got.item?.['name123']).toEqual({ S: 'ok' });
     });
 
-    it('legitimate EAN substitutions still work', () => {
-      putItem(store, { tableName: 'sec', item: { pk: { S: 'c' }, sk: { S: '1' }, status: { S: 'open' } } });
-      updateItem(store, {
+    it('legitimate EAN substitutions still work', async () => {
+      await putItem(store, { tableName: 'sec', item: { pk: { S: 'c' }, sk: { S: '1' }, status: { S: 'open' } } });
+      await updateItem(store, {
         tableName: 'sec',
         key: { pk: { S: 'c' }, sk: { S: '1' } },
         updateExpression: 'SET #s = :v',
         expressionAttributeNames: { '#s': 'status' },
         expressionAttributeValues: { ':v': { S: 'closed' } },
       });
-      const got = getItem(store, { tableName: 'sec', key: { pk: { S: 'c' }, sk: { S: '1' } } });
+      const got = await getItem(store, { tableName: 'sec', key: { pk: { S: 'c' }, sk: { S: '1' } } });
       expect(got.item?.['status']).toEqual({ S: 'closed' });
     });
   });
 
   describe('Final sanity: Object.prototype is still clean', () => {
-    it('after running all attack attempts, ({}).polluted is undefined', () => {
+    it('after running all attack attempts, ({}).polluted is undefined', async () => {
       // Attempt every attack one more time, ignore the (expected) errors,
       // then assert prototype cleanliness.
       const attempts: Array<() => unknown> = [

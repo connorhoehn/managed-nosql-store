@@ -4,9 +4,9 @@ import { query } from '../src/operations/query';
 
 const NODES = ['node-0', 'node-1', 'node-2'];
 
-function makeCluster(): MultiNodeCluster {
+async function makeCluster(): Promise<MultiNodeCluster> {
   const c = new MultiNodeCluster({ nodes: NODES });
-  c.createTable({
+  await c.createTable({
     tableName: 'stress',
     hashKey: { name: 'pk', type: 'S' },
     sortKey: { name: 'sk', type: 'S' },
@@ -14,12 +14,12 @@ function makeCluster(): MultiNodeCluster {
   return c;
 }
 
-function makeClusterWithMultipleTablesAndGSIs(): MultiNodeCluster {
+async function makeClusterWithMultipleTablesAndGSIs(): Promise<MultiNodeCluster> {
   const c = new MultiNodeCluster({ nodes: NODES });
 
   // Create 5 tables, each with GSIs
   for (let t = 0; t < 5; t++) {
-    c.createTable({
+    await c.createTable({
       tableName: `table-${t}`,
       hashKey: { name: 'pk', type: 'S' },
       sortKey: { name: 'sk', type: 'S' },
@@ -48,17 +48,17 @@ describe('MultiNodeCluster - Stress Tests', () => {
   describe('concurrent writes from multiple simulated clients', () => {
     let cluster: MultiNodeCluster;
 
-    beforeEach(() => {
-      cluster = makeCluster();
+    beforeEach(async () => {
+      cluster = await makeCluster();
     });
 
-    it('10 simulated clients each writing 100 items', () => {
+    it('10 simulated clients each writing 100 items', async () => {
       const clientCount = 10;
       const itemsPerClient = 100;
 
       for (let client = 0; client < clientCount; client++) {
         for (let i = 0; i < itemsPerClient; i++) {
-          cluster.put('stress', {
+          await cluster.put('stress', {
             pk: { S: `client-${client}` },
             sk: { S: `item-${String(i).padStart(4, '0')}` },
             clientId: { N: String(client) },
@@ -88,11 +88,11 @@ describe('MultiNodeCluster - Stress Tests', () => {
       }
     });
 
-    it('50 clients writing to same partition key (hot partition)', () => {
+    it('50 clients writing to same partition key (hot partition)', async () => {
       const clientCount = 50;
 
       for (let client = 0; client < clientCount; client++) {
-        cluster.put('stress', {
+        await cluster.put('stress', {
           pk: { S: 'hot-partition' },
           sk: { S: `client-${String(client).padStart(3, '0')}` },
           data: { S: `client-${client}-payload` },
@@ -106,14 +106,14 @@ describe('MultiNodeCluster - Stress Tests', () => {
       }
     });
 
-    it('interleaved writes from clients to different keys', () => {
+    it('interleaved writes from clients to different keys', async () => {
       // Simulate interleaved access pattern
       const operations = 2000;
 
       for (let op = 0; op < operations; op++) {
         const client = op % 8;
         const key = Math.floor(op / 8);
-        cluster.put('stress', {
+        await cluster.put('stress', {
           pk: { S: `interleave-${key}` },
           sk: { S: `client-${client}` },
           op: { N: String(op) },
@@ -134,20 +134,20 @@ describe('MultiNodeCluster - Stress Tests', () => {
   describe('reads and writes during replication', () => {
     let cluster: MultiNodeCluster;
 
-    beforeEach(() => {
-      cluster = makeCluster();
+    beforeEach(async () => {
+      cluster = await makeCluster();
     });
 
-    it('reads return data immediately after write (synchronous replication)', () => {
+    it('reads return data immediately after write (synchronous replication)', async () => {
       for (let i = 0; i < 500; i++) {
-        cluster.put('stress', {
+        await cluster.put('stress', {
           pk: { S: `read-after-write-${i}` },
           sk: { S: 'v' },
           val: { N: String(i) },
         });
 
         // Immediately read (should be available on all nodes)
-        const result = cluster.get(
+        const result = await cluster.get(
           'stress',
           { pk: { S: `read-after-write-${i}` }, sk: { S: 'v' } },
           true,
@@ -157,10 +157,10 @@ describe('MultiNodeCluster - Stress Tests', () => {
       }
     });
 
-    it('eventual reads after writes always find the data', () => {
+    it('eventual reads after writes always find the data', async () => {
       // Write 1000 items
       for (let i = 0; i < 1000; i++) {
-        cluster.put('stress', {
+        await cluster.put('stress', {
           pk: { S: `eventual-${i}` },
           sk: { S: 'v' },
           val: { N: String(i) },
@@ -169,7 +169,7 @@ describe('MultiNodeCluster - Stress Tests', () => {
 
       // Read all 1000 with eventual consistency (random node)
       for (let i = 0; i < 1000; i++) {
-        const result = cluster.get(
+        const result = await cluster.get(
           'stress',
           { pk: { S: `eventual-${i}` }, sk: { S: 'v' } },
           false,
@@ -179,27 +179,27 @@ describe('MultiNodeCluster - Stress Tests', () => {
       }
     });
 
-    it('overwrite + immediate read returns latest value', () => {
+    it('overwrite + immediate read returns latest value', async () => {
       // Write initial
-      cluster.put('stress', { pk: { S: 'ow' }, sk: { S: 'v' }, version: { N: '1' } });
+      await cluster.put('stress', { pk: { S: 'ow' }, sk: { S: 'v' }, version: { N: '1' } });
 
       for (let version = 2; version <= 100; version++) {
-        cluster.put('stress', { pk: { S: 'ow' }, sk: { S: 'v' }, version: { N: String(version) } });
+        await cluster.put('stress', { pk: { S: 'ow' }, sk: { S: 'v' }, version: { N: String(version) } });
 
-        const item = cluster.get('stress', { pk: { S: 'ow' }, sk: { S: 'v' } }, true);
+        const item = await cluster.get('stress', { pk: { S: 'ow' }, sk: { S: 'v' } }, true);
         expect(item!.version).toEqual({ N: String(version) });
       }
     });
 
-    it('read-write pattern with failover mid-stream', () => {
+    it('read-write pattern with failover mid-stream', async () => {
       // Write phase 1
       for (let i = 0; i < 200; i++) {
-        cluster.put('stress', { pk: { S: `rw-${i}` }, sk: { S: 'v' }, v: { N: String(i) } });
+        await cluster.put('stress', { pk: { S: `rw-${i}` }, sk: { S: 'v' }, v: { N: String(i) } });
       }
 
       // Read all, then kill leader
       for (let i = 0; i < 200; i++) {
-        const item = cluster.get('stress', { pk: { S: `rw-${i}` }, sk: { S: 'v' } }, true);
+        const item = await cluster.get('stress', { pk: { S: `rw-${i}` }, sk: { S: 'v' } }, true);
         expect(item).toBeDefined();
       }
 
@@ -207,12 +207,12 @@ describe('MultiNodeCluster - Stress Tests', () => {
 
       // Write phase 2
       for (let i = 200; i < 400; i++) {
-        cluster.put('stress', { pk: { S: `rw-${i}` }, sk: { S: 'v' }, v: { N: String(i) } });
+        await cluster.put('stress', { pk: { S: `rw-${i}` }, sk: { S: 'v' }, v: { N: String(i) } });
       }
 
       // Read all from new leader
       for (let i = 0; i < 400; i++) {
-        const item = cluster.get('stress', { pk: { S: `rw-${i}` }, sk: { S: 'v' } }, true);
+        const item = await cluster.get('stress', { pk: { S: `rw-${i}` }, sk: { S: 'v' } }, true);
         expect(item).toBeDefined();
         expect(item!.v).toEqual({ N: String(i) });
       }
@@ -224,15 +224,15 @@ describe('MultiNodeCluster - Stress Tests', () => {
   describe('large items replicating', () => {
     let cluster: MultiNodeCluster;
 
-    beforeEach(() => {
-      cluster = makeCluster();
+    beforeEach(async () => {
+      cluster = await makeCluster();
     });
 
-    it('item close to 400KB replicates to all nodes', () => {
+    it('item close to 400KB replicates to all nodes', async () => {
       // Generate a ~350KB string payload
       const largePayload = 'x'.repeat(350 * 1024);
 
-      cluster.put('stress', {
+      await cluster.put('stress', {
         pk: { S: 'large-item' },
         sk: { S: 'v' },
         payload: { S: largePayload },
@@ -245,11 +245,11 @@ describe('MultiNodeCluster - Stress Tests', () => {
       }
     });
 
-    it('multiple large items replicate without corruption', () => {
+    it('multiple large items replicate without corruption', async () => {
       const count = 10;
       for (let i = 0; i < count; i++) {
         const payload = `item-${i}-${'y'.repeat(50 * 1024)}`; // ~50KB each
-        cluster.put('stress', {
+        await cluster.put('stress', {
           pk: { S: `large-${i}` },
           sk: { S: 'v' },
           data: { S: payload },
@@ -266,7 +266,7 @@ describe('MultiNodeCluster - Stress Tests', () => {
       }
     });
 
-    it('large item with complex nested structure replicates', () => {
+    it('large item with complex nested structure replicates', async () => {
       // Build a deeply nested structure close to size limit
       const nestedList: any[] = [];
       for (let i = 0; i < 100; i++) {
@@ -279,7 +279,7 @@ describe('MultiNodeCluster - Stress Tests', () => {
         });
       }
 
-      cluster.put('stress', {
+      await cluster.put('stress', {
         pk: { S: 'complex-large' },
         sk: { S: 'v' },
         entries: { L: nestedList },
@@ -294,9 +294,9 @@ describe('MultiNodeCluster - Stress Tests', () => {
       }
     });
 
-    it('large items survive failover', () => {
+    it('large items survive failover', async () => {
       const payload = 'A'.repeat(300 * 1024); // 300KB
-      cluster.put('stress', {
+      await cluster.put('stress', {
         pk: { S: 'large-failover' },
         sk: { S: 'v' },
         data: { S: payload },
@@ -304,7 +304,7 @@ describe('MultiNodeCluster - Stress Tests', () => {
 
       cluster.killNode('node-0');
 
-      const item = cluster.get('stress', { pk: { S: 'large-failover' }, sk: { S: 'v' } }, true);
+      const item = await cluster.get('stress', { pk: { S: 'large-failover' }, sk: { S: 'v' } }, true);
       expect(item).toBeDefined();
       expect((item!.data as { S: string }).S.length).toBe(300 * 1024);
     });
@@ -313,13 +313,13 @@ describe('MultiNodeCluster - Stress Tests', () => {
   // ─── Many Tables with GSIs Replicating Simultaneously ─────────────────────
 
   describe('many tables with GSIs replicating simultaneously', () => {
-    it('5 tables x 2 GSIs: writes to all tables replicate', () => {
-      const cluster = makeClusterWithMultipleTablesAndGSIs();
+    it('5 tables x 2 GSIs: writes to all tables replicate', async () => {
+      const cluster = await makeClusterWithMultipleTablesAndGSIs();
 
       // Write 100 items per table
       for (let t = 0; t < 5; t++) {
         for (let i = 0; i < 100; i++) {
-          cluster.put(`table-${t}`, {
+          await cluster.put(`table-${t}`, {
             pk: { S: `pk-${i}` },
             sk: { S: `sk-${i}` },
             category: { S: `cat-${i % 5}` },
@@ -339,13 +339,13 @@ describe('MultiNodeCluster - Stress Tests', () => {
       }
     });
 
-    it('GSI queries return consistent results across all nodes', () => {
-      const cluster = makeClusterWithMultipleTablesAndGSIs();
+    it('GSI queries return consistent results across all nodes', async () => {
+      const cluster = await makeClusterWithMultipleTablesAndGSIs();
 
       // Write items with category distribution
       for (let t = 0; t < 5; t++) {
         for (let i = 0; i < 50; i++) {
-          cluster.put(`table-${t}`, {
+          await cluster.put(`table-${t}`, {
             pk: { S: `pk-${i}` },
             sk: { S: `sk-${i}` },
             category: { S: `cat-A` },
@@ -358,7 +358,7 @@ describe('MultiNodeCluster - Stress Tests', () => {
       // Query GSI on each node for each table
       for (const node of cluster.getLiveNodes()) {
         for (let t = 0; t < 5; t++) {
-          const results = query(node.store, {
+          const results = await query(node.store, {
             tableName: `table-${t}`,
             indexName: `gsi-category-${t}`,
             keyConditionExpression: 'category = :cat',
@@ -369,13 +369,13 @@ describe('MultiNodeCluster - Stress Tests', () => {
       }
     });
 
-    it('GSI updates across multiple tables after replication', () => {
-      const cluster = makeClusterWithMultipleTablesAndGSIs();
+    it('GSI updates across multiple tables after replication', async () => {
+      const cluster = await makeClusterWithMultipleTablesAndGSIs();
 
       // Write initial items
       for (let t = 0; t < 5; t++) {
         for (let i = 0; i < 20; i++) {
-          cluster.put(`table-${t}`, {
+          await cluster.put(`table-${t}`, {
             pk: { S: `pk-${i}` },
             sk: { S: `sk-${i}` },
             category: { S: 'original' },
@@ -388,7 +388,7 @@ describe('MultiNodeCluster - Stress Tests', () => {
       // Update status on all items (triggers GSI update)
       for (let t = 0; t < 5; t++) {
         for (let i = 0; i < 20; i++) {
-          cluster.put(`table-${t}`, {
+          await cluster.put(`table-${t}`, {
             pk: { S: `pk-${i}` },
             sk: { S: `sk-${i}` },
             category: { S: 'original' },
@@ -401,7 +401,7 @@ describe('MultiNodeCluster - Stress Tests', () => {
       // Verify status GSI on all nodes
       for (const node of cluster.getLiveNodes()) {
         for (let t = 0; t < 5; t++) {
-          const pending = query(node.store, {
+          const pending = await query(node.store, {
             tableName: `table-${t}`,
             indexName: `gsi-status-${t}`,
             keyConditionExpression: '#s = :st',
@@ -410,7 +410,7 @@ describe('MultiNodeCluster - Stress Tests', () => {
           });
           expect(pending.items).toHaveLength(0);
 
-          const completed = query(node.store, {
+          const completed = await query(node.store, {
             tableName: `table-${t}`,
             indexName: `gsi-status-${t}`,
             keyConditionExpression: '#s = :st',
@@ -422,13 +422,13 @@ describe('MultiNodeCluster - Stress Tests', () => {
       }
     });
 
-    it('mixed writes to many tables during failover', () => {
-      const cluster = makeClusterWithMultipleTablesAndGSIs();
+    it('mixed writes to many tables during failover', async () => {
+      const cluster = await makeClusterWithMultipleTablesAndGSIs();
 
       // Write some data
       for (let t = 0; t < 5; t++) {
         for (let i = 0; i < 30; i++) {
-          cluster.put(`table-${t}`, {
+          await cluster.put(`table-${t}`, {
             pk: { S: `pk-${i}` },
             sk: { S: `sk-${i}` },
             category: { S: `cat-${t}` },
@@ -445,7 +445,7 @@ describe('MultiNodeCluster - Stress Tests', () => {
       // Write more after failover
       for (let t = 0; t < 5; t++) {
         for (let i = 30; i < 60; i++) {
-          cluster.put(`table-${t}`, {
+          await cluster.put(`table-${t}`, {
             pk: { S: `pk-${i}` },
             sk: { S: `sk-${i}` },
             category: { S: `cat-${t}` },
@@ -469,9 +469,9 @@ describe('MultiNodeCluster - Stress Tests', () => {
   // ─── Stress: High Volume with Churn ────────────────────────────────────────
 
   describe('high volume with node churn', () => {
-    it('5000 writes with periodic node kills and revives', () => {
+    it('5000 writes with periodic node kills and revives', async () => {
       const cluster = new MultiNodeCluster({ nodes: ['n0', 'n1', 'n2', 'n3', 'n4'] });
-      cluster.createTable({
+      await cluster.createTable({
         tableName: 'churn',
         hashKey: { name: 'pk', type: 'S' },
         sortKey: { name: 'sk', type: 'S' },
@@ -482,16 +482,16 @@ describe('MultiNodeCluster - Stress Tests', () => {
       for (let i = 0; i < 5000; i++) {
         const pk = `pk-${i % 100}`;
         const sk = `sk-${i}`;
-        cluster.put('churn', { pk: { S: pk }, sk: { S: sk }, i: { N: String(i) } });
+        await cluster.put('churn', { pk: { S: pk }, sk: { S: sk }, i: { N: String(i) } });
         writtenKeys.push({ pk, sk });
 
         // Churn: kill/revive follower nodes periodically
         if (i === 1000) cluster.killNode('n4');
-        if (i === 2000) cluster.reviveNode('n4');
+        if (i === 2000) await cluster.reviveNode('n4');
         if (i === 2500) cluster.killNode('n3');
-        if (i === 3500) cluster.reviveNode('n3');
+        if (i === 3500) await cluster.reviveNode('n3');
         if (i === 4000) cluster.killNode('n2');
-        if (i === 4500) cluster.reviveNode('n2');
+        if (i === 4500) await cluster.reviveNode('n2');
       }
 
       // All nodes should have the latest state after final revive
@@ -507,9 +507,9 @@ describe('MultiNodeCluster - Stress Tests', () => {
       }
     });
 
-    it('2000 unique keys with random overwrites under churn', () => {
+    it('2000 unique keys with random overwrites under churn', async () => {
       const cluster = new MultiNodeCluster({ nodes: ['n0', 'n1', 'n2'] });
-      cluster.createTable({
+      await cluster.createTable({
         tableName: 'ow-stress',
         hashKey: { name: 'pk', type: 'S' },
       });
@@ -522,14 +522,14 @@ describe('MultiNodeCluster - Stress Tests', () => {
         const version = (latestVersions[pk] ?? 0) + 1;
         latestVersions[pk] = version;
 
-        cluster.put('ow-stress', {
+        await cluster.put('ow-stress', {
           pk: { S: pk },
           version: { N: String(version) },
         });
 
         // Kill/revive
         if (op === 1500) cluster.killNode('n2');
-        if (op === 3000) cluster.reviveNode('n2');
+        if (op === 3000) await cluster.reviveNode('n2');
       }
 
       // Verify final versions on leader

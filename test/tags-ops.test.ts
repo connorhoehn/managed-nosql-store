@@ -29,9 +29,9 @@ import { ValidationException, ResourceNotFoundException } from '../src/errors';
 let store: ItemStore;
 const ARN = 'arn:aws:dynamodb:local:000000000000:table/orders';
 
-beforeEach(() => {
+beforeEach(async () => {
   store = new ItemStore();
-  createTable(store, { tableName: 'orders', hashKey: { name: 'id', type: 'S' } });
+  await createTable(store, { tableName: 'orders', hashKey: { name: 'id', type: 'S' } });
 });
 
 describe('parseTableArn', () => {
@@ -60,8 +60,8 @@ describe('parseTableArn', () => {
 });
 
 describe('TagResource', () => {
-  it('adds tags to a table (happy path)', () => {
-    const out = tagResource(store, {
+  it('adds tags to a table (happy path)', async () => {
+    const out = await tagResource(store, {
       ResourceArn: ARN,
       Tags: [
         { Key: 'env', Value: 'prod' },
@@ -75,100 +75,94 @@ describe('TagResource', () => {
     ]);
   });
 
-  it('overwrites a tag value when the same key is set twice', () => {
-    tagResource(store, { ResourceArn: ARN, Tags: [{ Key: 'env', Value: 'dev' }] });
-    tagResource(store, { ResourceArn: ARN, Tags: [{ Key: 'env', Value: 'prod' }] });
+  it('overwrites a tag value when the same key is set twice', async () => {
+    await tagResource(store, { ResourceArn: ARN, Tags: [{ Key: 'env', Value: 'dev' }] });
+    await tagResource(store, { ResourceArn: ARN, Tags: [{ Key: 'env', Value: 'prod' }] });
     expect(store.listTags('orders')).toEqual([['env', 'prod']]);
   });
 
-  it('accepts an empty Tags array as a no-op', () => {
-    expect(tagResource(store, { ResourceArn: ARN, Tags: [] })).toEqual({});
+  it('accepts an empty Tags array as a no-op', async () => {
+    expect(await tagResource(store, { ResourceArn: ARN, Tags: [] })).toEqual({});
     expect(store.listTags('orders')).toEqual([]);
   });
 
-  it('throws ResourceNotFoundException when the table is missing', () => {
-    expect(() =>
-      tagResource(store, {
+  it('throws ResourceNotFoundException when the table is missing', async () => {
+    await expect(async () =>
+      await tagResource(store, {
         ResourceArn: 'arn:aws:dynamodb:local:000000000000:table/missing',
         Tags: [{ Key: 'k', Value: 'v' }],
       }),
-    ).toThrow(ResourceNotFoundException);
+    ).rejects.toThrow(ResourceNotFoundException);
   });
 
-  it('rejects when Tags is not an array', () => {
-    expect(() => tagResource(store, { ResourceArn: ARN, Tags: 'nope' })).toThrow(
+  it('rejects when Tags is not an array', async () => {
+    await expect(async () => await tagResource(store, { ResourceArn: ARN, Tags: 'nope' })).rejects.toThrow(
       /Tags must be an array/,
     );
   });
 
   // ---- Validation rule 1: empty key ---------------------------------------
-  it('rejects an empty tag key', () => {
-    expect(() =>
-      tagResource(store, { ResourceArn: ARN, Tags: [{ Key: '', Value: 'v' }] }),
-    ).toThrow(/Key cannot be empty/);
+  it('rejects an empty tag key', async () => {
+    await expect(async () =>
+      await tagResource(store, { ResourceArn: ARN, Tags: [{ Key: '', Value: 'v' }] }),
+    ).rejects.toThrow(/Key cannot be empty/);
   });
 
   // ---- Validation rule 2: key max length ----------------------------------
-  it('rejects a tag key longer than 128 chars', () => {
+  it('rejects a tag key longer than 128 chars', async () => {
     const tooLong = 'k'.repeat(TAG_LIMITS.TAG_KEY_MAX_LEN + 1);
-    expect(() =>
-      tagResource(store, { ResourceArn: ARN, Tags: [{ Key: tooLong, Value: 'v' }] }),
-    ).toThrow(/Key length/);
+    await expect(async () =>
+      await tagResource(store, { ResourceArn: ARN, Tags: [{ Key: tooLong, Value: 'v' }] }),
+    ).rejects.toThrow(/Key length/);
   });
 
-  it('accepts a tag key at the 128-char limit', () => {
+  it('accepts a tag key at the 128-char limit', async () => {
     const exactly = 'k'.repeat(TAG_LIMITS.TAG_KEY_MAX_LEN);
-    expect(() =>
-      tagResource(store, { ResourceArn: ARN, Tags: [{ Key: exactly, Value: 'v' }] }),
-    ).not.toThrow();
+    await tagResource(store, { ResourceArn: ARN, Tags: [{ Key: exactly, Value: 'v' }] });
   });
 
   // ---- Validation rule 3: value max length --------------------------------
-  it('rejects a tag value longer than 256 chars', () => {
+  it('rejects a tag value longer than 256 chars', async () => {
     const tooLong = 'v'.repeat(TAG_LIMITS.TAG_VALUE_MAX_LEN + 1);
-    expect(() =>
-      tagResource(store, { ResourceArn: ARN, Tags: [{ Key: 'k', Value: tooLong }] }),
-    ).toThrow(/Value length/);
+    await expect(async () =>
+      await tagResource(store, { ResourceArn: ARN, Tags: [{ Key: 'k', Value: tooLong }] }),
+    ).rejects.toThrow(/Value length/);
   });
 
-  it('accepts a tag value at the 256-char limit', () => {
+  it('accepts a tag value at the 256-char limit', async () => {
     const exactly = 'v'.repeat(TAG_LIMITS.TAG_VALUE_MAX_LEN);
-    expect(() =>
-      tagResource(store, { ResourceArn: ARN, Tags: [{ Key: 'k', Value: exactly }] }),
-    ).not.toThrow();
+    await tagResource(store, { ResourceArn: ARN, Tags: [{ Key: 'k', Value: exactly }] });
   });
 
   // ---- Validation rule 4: 50-tag cap --------------------------------------
-  it('rejects when the table would exceed 50 tags', () => {
+  it('rejects when the table would exceed 50 tags', async () => {
     const fifty = Array.from({ length: TAG_LIMITS.MAX_TAGS_PER_TABLE }, (_, i) => ({
       Key: `k${i}`,
       Value: `v${i}`,
     }));
-    tagResource(store, { ResourceArn: ARN, Tags: fifty });
+    await tagResource(store, { ResourceArn: ARN, Tags: fifty });
     expect(store.listTags('orders').length).toBe(TAG_LIMITS.MAX_TAGS_PER_TABLE);
-    expect(() =>
-      tagResource(store, { ResourceArn: ARN, Tags: [{ Key: 'one-too-many', Value: 'v' }] }),
-    ).toThrow(/exceeds the maximum/);
+    await expect(async () =>
+      await tagResource(store, { ResourceArn: ARN, Tags: [{ Key: 'one-too-many', Value: 'v' }] }),
+    ).rejects.toThrow(/exceeds the maximum/);
   });
 
-  it('overwriting an existing key does NOT count toward the 50-tag cap', () => {
+  it('overwriting an existing key does NOT count toward the 50-tag cap', async () => {
     const fifty = Array.from({ length: TAG_LIMITS.MAX_TAGS_PER_TABLE }, (_, i) => ({
       Key: `k${i}`,
       Value: `v${i}`,
     }));
-    tagResource(store, { ResourceArn: ARN, Tags: fifty });
+    await tagResource(store, { ResourceArn: ARN, Tags: fifty });
     // Overwrite an existing key — should succeed.
-    expect(() =>
-      tagResource(store, { ResourceArn: ARN, Tags: [{ Key: 'k0', Value: 'updated' }] }),
-    ).not.toThrow();
+    await tagResource(store, { ResourceArn: ARN, Tags: [{ Key: 'k0', Value: 'updated' }] });
     const tags = store.listTags('orders');
     expect(tags.length).toBe(TAG_LIMITS.MAX_TAGS_PER_TABLE);
     expect(tags.find(([k]) => k === 'k0')?.[1]).toBe('updated');
   });
 
-  it('is all-or-nothing: a bad entry leaves earlier entries unapplied', () => {
-    expect(() =>
-      tagResource(store, {
+  it('is all-or-nothing: a bad entry leaves earlier entries unapplied', async () => {
+    await expect(async () =>
+      await tagResource(store, {
         ResourceArn: ARN,
         Tags: [
           { Key: 'good1', Value: 'v' },
@@ -176,26 +170,26 @@ describe('TagResource', () => {
           { Key: '', Value: 'v' }, // bad
         ],
       }),
-    ).toThrow(ValidationException);
+    ).rejects.toThrow(ValidationException);
     expect(store.listTags('orders')).toEqual([]);
   });
 
-  it('rejects a non-string key', () => {
-    expect(() =>
-      tagResource(store, { ResourceArn: ARN, Tags: [{ Key: 42, Value: 'v' } as any] }),
-    ).toThrow(/Key must be a string/);
+  it('rejects a non-string key', async () => {
+    await expect(async () =>
+      await tagResource(store, { ResourceArn: ARN, Tags: [{ Key: 42, Value: 'v' } as any] }),
+    ).rejects.toThrow(/Key must be a string/);
   });
 
-  it('rejects a non-string value', () => {
-    expect(() =>
-      tagResource(store, { ResourceArn: ARN, Tags: [{ Key: 'k', Value: 42 } as any] }),
-    ).toThrow(/Value must be a string/);
+  it('rejects a non-string value', async () => {
+    await expect(async () =>
+      await tagResource(store, { ResourceArn: ARN, Tags: [{ Key: 'k', Value: 42 } as any] }),
+    ).rejects.toThrow(/Value must be a string/);
   });
 });
 
 describe('UntagResource', () => {
-  beforeEach(() => {
-    tagResource(store, {
+  beforeEach(async () => {
+    await tagResource(store, {
       ResourceArn: ARN,
       Tags: [
         { Key: 'env', Value: 'prod' },
@@ -205,80 +199,80 @@ describe('UntagResource', () => {
     });
   });
 
-  it('removes the listed keys (happy path)', () => {
-    const out = untagResource(store, { ResourceArn: ARN, TagKeys: ['env', 'cost'] });
+  it('removes the listed keys (happy path)', async () => {
+    const out = await untagResource(store, { ResourceArn: ARN, TagKeys: ['env', 'cost'] });
     expect(out).toEqual({});
     expect(store.listTags('orders')).toEqual([['team', 'platform']]);
   });
 
-  it('silently ignores unknown keys', () => {
-    untagResource(store, { ResourceArn: ARN, TagKeys: ['no-such-tag'] });
+  it('silently ignores unknown keys', async () => {
+    await untagResource(store, { ResourceArn: ARN, TagKeys: ['no-such-tag'] });
     expect(store.listTags('orders').length).toBe(3);
   });
 
-  it('accepts an empty TagKeys array', () => {
-    expect(untagResource(store, { ResourceArn: ARN, TagKeys: [] })).toEqual({});
+  it('accepts an empty TagKeys array', async () => {
+    expect(await untagResource(store, { ResourceArn: ARN, TagKeys: [] })).toEqual({});
     expect(store.listTags('orders').length).toBe(3);
   });
 
-  it('throws when TagKeys is not an array', () => {
-    expect(() => untagResource(store, { ResourceArn: ARN, TagKeys: 'env' })).toThrow(
+  it('throws when TagKeys is not an array', async () => {
+    await expect(async () => await untagResource(store, { ResourceArn: ARN, TagKeys: 'env' })).rejects.toThrow(
       /TagKeys must be an array/,
     );
   });
 
-  it('rejects an empty key inside TagKeys', () => {
-    expect(() => untagResource(store, { ResourceArn: ARN, TagKeys: [''] })).toThrow(
+  it('rejects an empty key inside TagKeys', async () => {
+    await expect(async () => await untagResource(store, { ResourceArn: ARN, TagKeys: [''] })).rejects.toThrow(
       /cannot be empty/,
     );
   });
 
-  it('rejects a non-string key inside TagKeys', () => {
-    expect(() => untagResource(store, { ResourceArn: ARN, TagKeys: [42] as any })).toThrow(
+  it('rejects a non-string key inside TagKeys', async () => {
+    await expect(async () => await untagResource(store, { ResourceArn: ARN, TagKeys: [42] as any })).rejects.toThrow(
       /must be a string/,
     );
   });
 
-  it('throws ResourceNotFoundException for an unknown table', () => {
-    expect(() =>
-      untagResource(store, {
+  it('throws ResourceNotFoundException for an unknown table', async () => {
+    await expect(async () =>
+      await untagResource(store, {
         ResourceArn: 'arn:aws:dynamodb:local:000000000000:table/missing',
         TagKeys: ['env'],
       }),
-    ).toThrow(ResourceNotFoundException);
+    ).rejects.toThrow(ResourceNotFoundException);
   });
 });
 
 describe('ListTagsOfResource', () => {
-  it('returns an empty Tags list when no tags are set', () => {
-    const out = listTagsOfResource(store, { ResourceArn: ARN }) as any;
+  it('returns an empty Tags list when no tags are set', async () => {
+    const out = await listTagsOfResource(store, { ResourceArn: ARN }) as any;
     expect(out.Tags).toEqual([]);
     expect(out.NextToken).toBeUndefined();
   });
 
-  it('returns all tags in one page when count <= 10', () => {
+  it('returns all tags in one page when count <= 10', async () => {
     const five = Array.from({ length: 5 }, (_, i) => ({ Key: `k${i}`, Value: `v${i}` }));
-    tagResource(store, { ResourceArn: ARN, Tags: five });
-    const out = listTagsOfResource(store, { ResourceArn: ARN }) as any;
+    await tagResource(store, { ResourceArn: ARN, Tags: five });
+    const out = await listTagsOfResource(store, { ResourceArn: ARN }) as any;
     expect(out.Tags.length).toBe(5);
     expect(out.NextToken).toBeUndefined();
   });
 
-  it('paginates at 10 tags per page (>10 tags)', () => {
+  it('paginates at 10 tags per page (>10 tags)', async () => {
     // Insert 23 tags — should yield pages of 10, 10, 3.
     const tags = Array.from({ length: 23 }, (_, i) => ({
       Key: `k${String(i).padStart(2, '0')}`,
       Value: `v${i}`,
     }));
-    tagResource(store, { ResourceArn: ARN, Tags: tags });
+    await tagResource(store, { ResourceArn: ARN, Tags: tags });
 
-    const page1 = listTagsOfResource(store, { ResourceArn: ARN }) as any;
+    const page1 = await listTagsOfResource(store, { ResourceArn: ARN }) as any;
     expect(page1.Tags.length).toBe(TAG_LIMITS.LIST_TAGS_PAGE_SIZE);
     expect(page1.NextToken).toBeDefined();
     expect(page1.Tags[0].Key).toBe('k00');
     expect(page1.Tags[9].Key).toBe('k09');
 
-    const page2 = listTagsOfResource(store, {
+    const page2 = await listTagsOfResource(store, {
       ResourceArn: ARN,
       NextToken: page1.NextToken,
     }) as any;
@@ -287,7 +281,7 @@ describe('ListTagsOfResource', () => {
     expect(page2.Tags[0].Key).toBe('k10');
     expect(page2.Tags[9].Key).toBe('k19');
 
-    const page3 = listTagsOfResource(store, {
+    const page3 = await listTagsOfResource(store, {
       ResourceArn: ARN,
       NextToken: page2.NextToken,
     }) as any;
@@ -296,58 +290,58 @@ describe('ListTagsOfResource', () => {
     expect(page3.Tags.map((t: any) => t.Key)).toEqual(['k20', 'k21', 'k22']);
   });
 
-  it('paginates exactly at the 10-tag boundary without an extra empty page', () => {
+  it('paginates exactly at the 10-tag boundary without an extra empty page', async () => {
     const ten = Array.from({ length: 10 }, (_, i) => ({ Key: `k${i}`, Value: `v${i}` }));
-    tagResource(store, { ResourceArn: ARN, Tags: ten });
-    const out = listTagsOfResource(store, { ResourceArn: ARN }) as any;
+    await tagResource(store, { ResourceArn: ARN, Tags: ten });
+    const out = await listTagsOfResource(store, { ResourceArn: ARN }) as any;
     expect(out.Tags.length).toBe(10);
     // Exactly-at-boundary: no NextToken, since there's nothing more to read.
     expect(out.NextToken).toBeUndefined();
   });
 
-  it('rejects a malformed NextToken', () => {
-    tagResource(store, { ResourceArn: ARN, Tags: [{ Key: 'k', Value: 'v' }] });
-    expect(() =>
-      listTagsOfResource(store, { ResourceArn: ARN, NextToken: 'abc' }),
-    ).toThrow(ValidationException);
-    expect(() =>
-      listTagsOfResource(store, { ResourceArn: ARN, NextToken: '-1' }),
-    ).toThrow(ValidationException);
-    expect(() =>
-      listTagsOfResource(store, { ResourceArn: ARN, NextToken: '99' }),
-    ).toThrow(ValidationException);
-    expect(() =>
-      listTagsOfResource(store, { ResourceArn: ARN, NextToken: 42 as any }),
-    ).toThrow(/NextToken must be a string/);
+  it('rejects a malformed NextToken', async () => {
+    await tagResource(store, { ResourceArn: ARN, Tags: [{ Key: 'k', Value: 'v' }] });
+    await expect(async () =>
+      await listTagsOfResource(store, { ResourceArn: ARN, NextToken: 'abc' }),
+    ).rejects.toThrow(ValidationException);
+    await expect(async () =>
+      await listTagsOfResource(store, { ResourceArn: ARN, NextToken: '-1' }),
+    ).rejects.toThrow(ValidationException);
+    await expect(async () =>
+      await listTagsOfResource(store, { ResourceArn: ARN, NextToken: '99' }),
+    ).rejects.toThrow(ValidationException);
+    await expect(async () =>
+      await listTagsOfResource(store, { ResourceArn: ARN, NextToken: 42 as any }),
+    ).rejects.toThrow(/NextToken must be a string/);
   });
 
-  it('throws ResourceNotFoundException for an unknown table', () => {
-    expect(() =>
-      listTagsOfResource(store, {
+  it('throws ResourceNotFoundException for an unknown table', async () => {
+    await expect(async () =>
+      await listTagsOfResource(store, {
         ResourceArn: 'arn:aws:dynamodb:local:000000000000:table/missing',
       }),
-    ).toThrow(ResourceNotFoundException);
+    ).rejects.toThrow(ResourceNotFoundException);
   });
 });
 
 describe('DeleteTable interaction', () => {
-  it('drops all tags when the table is deleted', () => {
-    tagResource(store, {
+  it('drops all tags when the table is deleted', async () => {
+    await tagResource(store, {
       ResourceArn: ARN,
       Tags: [
         { Key: 'env', Value: 'prod' },
         { Key: 'team', Value: 'platform' },
       ],
     });
-    deleteTable(store, { tableName: 'orders' });
+    await deleteTable(store, { tableName: 'orders' });
     // Re-create the table — tags must NOT survive.
-    createTable(store, { tableName: 'orders', hashKey: { name: 'id', type: 'S' } });
+    await createTable(store, { tableName: 'orders', hashKey: { name: 'id', type: 'S' } });
     expect(store.listTags('orders')).toEqual([]);
   });
 
-  it('listTags throws ResourceNotFoundException after delete (before recreate)', () => {
-    tagResource(store, { ResourceArn: ARN, Tags: [{ Key: 'env', Value: 'prod' }] });
-    deleteTable(store, { tableName: 'orders' });
+  it('listTags throws ResourceNotFoundException after delete (before recreate)', async () => {
+    await tagResource(store, { ResourceArn: ARN, Tags: [{ Key: 'env', Value: 'prod' }] });
+    await deleteTable(store, { tableName: 'orders' });
     expect(() => store.listTags('orders')).toThrow(ResourceNotFoundException);
   });
 });

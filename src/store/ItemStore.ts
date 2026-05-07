@@ -1,5 +1,5 @@
 import { MemoryKVStore } from 'distributed-core';
-import { AttributeValue, Item, Key, TableSchema, GSISchema } from '../types';
+import { AttributeValue, Item, Key, TableSchema, GSISchema, BillingMode, ProvisionedThroughput } from '../types';
 import { ResourceNotFoundException, ResourceInUseException, ValidationException } from '../errors';
 import { StreamManager } from '../streams/StreamManager';
 
@@ -361,6 +361,23 @@ export class ItemStore {
     }
     td.gsiStores.delete(indexName);
     td.schema = { ...td.schema, gsis: existing.filter(g => g.indexName !== indexName) };
+  }
+
+  /**
+   * Update billing mode and/or provisioned throughput for a table.
+   * Throws `ResourceNotFoundException` if table doesn't exist.
+   */
+  updateBillingMode(
+    tableName: string,
+    billingMode?: BillingMode,
+    provisionedThroughput?: ProvisionedThroughput,
+  ): void {
+    const td = this.getTable(tableName);
+    td.schema = {
+      ...td.schema,
+      ...(billingMode !== undefined ? { billingMode } : {}),
+      ...(provisionedThroughput !== undefined ? { provisionedThroughput } : {}),
+    };
   }
 
   private getTable(name: string): TableData {

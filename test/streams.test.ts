@@ -8,9 +8,9 @@ import { StreamViewType } from '../src/streams/StreamManager';
 
 let store: ItemStore;
 
-beforeEach(() => {
+beforeEach(async () => {
   store = new ItemStore();
-  createTable(store, {
+  await createTable(store, {
     tableName: 'posts',
     hashKey: { name: 'roomId', type: 'S' },
     sortKey: { name: 'postId', type: 'S' },
@@ -18,7 +18,7 @@ beforeEach(() => {
   });
 
   // A non-streamed table to verify no cross-contamination
-  createTable(store, {
+  await createTable(store, {
     tableName: 'other',
     hashKey: { name: 'id', type: 'S' },
     streamEnabled: false,
@@ -54,8 +54,8 @@ describe('Stream enable', () => {
 // ─── Change record emission ───────────────────────────────────────────────────
 
 describe('Change record emission', () => {
-  it('PUT emits INSERT event (no prior item)', () => {
-    putItem(store, { tableName: 'posts', item: { roomId: { S: 'r1' }, postId: { S: 'p1' }, body: { S: 'hello' } } });
+  it('PUT emits INSERT event (no prior item)', async () => {
+    await putItem(store, { tableName: 'posts', item: { roomId: { S: 'r1' }, postId: { S: 'p1' }, body: { S: 'hello' } } });
     const iter = store.streams.getShardIterator(getStreamArn(), `shardId-posts-0`, 'TRIM_HORIZON');
     const { records } = store.streams.getRecords(iter, 'NEW_AND_OLD_IMAGES');
     expect(records).toHaveLength(1);
@@ -64,9 +64,9 @@ describe('Change record emission', () => {
     expect(records[0].dynamodb.OldImage).toBeUndefined();
   });
 
-  it('second PUT emits MODIFY event with old and new images', () => {
-    putItem(store, { tableName: 'posts', item: { roomId: { S: 'r1' }, postId: { S: 'p1' }, body: { S: 'hello' } } });
-    putItem(store, { tableName: 'posts', item: { roomId: { S: 'r1' }, postId: { S: 'p1' }, body: { S: 'world' } } });
+  it('second PUT emits MODIFY event with old and new images', async () => {
+    await putItem(store, { tableName: 'posts', item: { roomId: { S: 'r1' }, postId: { S: 'p1' }, body: { S: 'hello' } } });
+    await putItem(store, { tableName: 'posts', item: { roomId: { S: 'r1' }, postId: { S: 'p1' }, body: { S: 'world' } } });
     const iter = store.streams.getShardIterator(getStreamArn(), `shardId-posts-0`, 'TRIM_HORIZON');
     const { records } = store.streams.getRecords(iter, 'NEW_AND_OLD_IMAGES');
     expect(records).toHaveLength(2);
@@ -76,9 +76,9 @@ describe('Change record emission', () => {
     expect(modify.dynamodb.OldImage?.['body']).toEqual({ S: 'hello' });
   });
 
-  it('DELETE emits REMOVE event with old image', () => {
-    putItem(store, { tableName: 'posts', item: { roomId: { S: 'r1' }, postId: { S: 'p1' }, body: { S: 'hi' } } });
-    deleteItem(store, { tableName: 'posts', key: { roomId: { S: 'r1' }, postId: { S: 'p1' } } });
+  it('DELETE emits REMOVE event with old image', async () => {
+    await putItem(store, { tableName: 'posts', item: { roomId: { S: 'r1' }, postId: { S: 'p1' }, body: { S: 'hi' } } });
+    await deleteItem(store, { tableName: 'posts', key: { roomId: { S: 'r1' }, postId: { S: 'p1' } } });
     const iter = store.streams.getShardIterator(getStreamArn(), `shardId-posts-0`, 'TRIM_HORIZON');
     const { records } = store.streams.getRecords(iter, 'NEW_AND_OLD_IMAGES');
     expect(records).toHaveLength(2);
@@ -88,17 +88,17 @@ describe('Change record emission', () => {
     expect(remove.dynamodb.NewImage).toBeUndefined();
   });
 
-  it('writes to non-streamed table produce no records', () => {
-    putItem(store, { tableName: 'other', item: { id: { S: 'x' }, val: { S: 'y' } } });
+  it('writes to non-streamed table produce no records', async () => {
+    await putItem(store, { tableName: 'other', item: { id: { S: 'x' }, val: { S: 'y' } } });
     // other has no stream, so no entries
     const streams = store.streams.listStreams();
     const other = streams.find(s => s.tableName === 'other');
     expect(other).toBeUndefined();
   });
 
-  it('sequence numbers are monotonically increasing', () => {
+  it('sequence numbers are monotonically increasing', async () => {
     for (let i = 0; i < 5; i++) {
-      putItem(store, { tableName: 'posts', item: { roomId: { S: 'r1' }, postId: { S: `p${i}` }, seq: { N: String(i) } } });
+      await putItem(store, { tableName: 'posts', item: { roomId: { S: 'r1' }, postId: { S: `p${i}` }, seq: { N: String(i) } } });
     }
     const iter = store.streams.getShardIterator(getStreamArn(), `shardId-posts-0`, 'TRIM_HORIZON');
     const { records } = store.streams.getRecords(iter, 'NEW_AND_OLD_IMAGES');
@@ -112,9 +112,9 @@ describe('Change record emission', () => {
 // ─── View type projections (task 1708) ────────────────────────────────────────
 
 describe('View type projections', () => {
-  beforeEach(() => {
-    putItem(store, { tableName: 'posts', item: { roomId: { S: 'r1' }, postId: { S: 'p1' }, body: { S: 'hello' } } });
-    putItem(store, { tableName: 'posts', item: { roomId: { S: 'r1' }, postId: { S: 'p1' }, body: { S: 'world' } } });
+  beforeEach(async () => {
+    await putItem(store, { tableName: 'posts', item: { roomId: { S: 'r1' }, postId: { S: 'p1' }, body: { S: 'hello' } } });
+    await putItem(store, { tableName: 'posts', item: { roomId: { S: 'r1' }, postId: { S: 'p1' }, body: { S: 'world' } } });
   });
 
   it('KEYS_ONLY: no newImage or oldImage', () => {
@@ -156,9 +156,9 @@ describe('View type projections', () => {
 // ─── Shard iterator types (task 1709) ─────────────────────────────────────────
 
 describe('Shard iterator types', () => {
-  beforeEach(() => {
+  beforeEach(async () => {
     for (let i = 1; i <= 5; i++) {
-      putItem(store, { tableName: 'posts', item: { roomId: { S: 'r1' }, postId: { S: `p${i}` } } });
+      await putItem(store, { tableName: 'posts', item: { roomId: { S: 'r1' }, postId: { S: `p${i}` } } });
     }
   });
 
@@ -174,9 +174,9 @@ describe('Shard iterator types', () => {
     expect(records).toHaveLength(0);
   });
 
-  it('LATEST captures writes after iterator creation', () => {
+  it('LATEST captures writes after iterator creation', async () => {
     const iter = store.streams.getShardIterator(getStreamArn(), 'shardId-posts-0', 'LATEST');
-    putItem(store, { tableName: 'posts', item: { roomId: { S: 'r1' }, postId: { S: 'p6' } } });
+    await putItem(store, { tableName: 'posts', item: { roomId: { S: 'r1' }, postId: { S: 'p6' } } });
     const { records } = store.streams.getRecords(iter, 'NEW_AND_OLD_IMAGES');
     expect(records).toHaveLength(1);
     expect(records[0].dynamodb.Keys['postId']).toEqual({ S: 'p6' });
@@ -220,9 +220,9 @@ describe('DescribeStream + GetRecords', () => {
     expect(() => store.streams.describeStream('arn:fake')).toThrow();
   });
 
-  it('getRecords with Limit paginates correctly', () => {
+  it('getRecords with Limit paginates correctly', async () => {
     for (let i = 1; i <= 6; i++) {
-      putItem(store, { tableName: 'posts', item: { roomId: { S: 'r1' }, postId: { S: `p${i}` } } });
+      await putItem(store, { tableName: 'posts', item: { roomId: { S: 'r1' }, postId: { S: `p${i}` } } });
     }
 
     const iter1 = store.streams.getShardIterator(getStreamArn(), 'shardId-posts-0', 'TRIM_HORIZON');

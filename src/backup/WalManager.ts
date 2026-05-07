@@ -8,6 +8,7 @@ import { putItem } from '../operations/put-item';
 import { deleteItem } from '../operations/delete-item';
 import { SnapshotManager, SnapshotMetadata } from './SnapshotManager';
 
+
 export type WalOpType = 'PUT' | 'DELETE';
 
 export interface WalEntry {
@@ -110,15 +111,15 @@ export class WalManager {
     const best: SnapshotMetadata = snapshots[0];
 
     const data = snapshotManager.restoreSnapshot(best.snapshotId);
-    const store = snapshotManager.rebuildStore(data);
+    const store = await snapshotManager.rebuildStore(data);
 
     const walEntries = await this.readEntries(best.timestamp, targetMs);
     for (const entry of walEntries) {
       if (entry.op === 'PUT' && entry.item) {
-        putItem(store, { tableName: entry.tableName, item: entry.item });
+        await putItem(store, { tableName: entry.tableName, item: entry.item });
       } else if (entry.op === 'DELETE' && entry.key) {
         try {
-          deleteItem(store, { tableName: entry.tableName, key: entry.key });
+          await deleteItem(store, { tableName: entry.tableName, key: entry.key });
         } catch {
           // Item may not exist if WAL entry precedes the snapshot item
         }
