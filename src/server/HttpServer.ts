@@ -119,6 +119,8 @@ export class HttpServer {
   readonly capacityManager: CapacityManager;
   /** Full dispatch context for extended operations. */
   private readonly dispatchCtx: DispatchContext;
+  /** When true, new requests are rejected with 503. */
+  private _draining = false;
 
   constructor(store?: ItemStore, private options: HttpServerOptions = {}) {
     this.store = store ?? new ItemStore();
@@ -178,7 +180,38 @@ export class HttpServer {
     return this.admission.stop();
   }
 
+  /** Whether the server is currently draining (rejecting new requests). */
+  get draining(): boolean { return this._draining; }
+
+  /**
+   * Initiate graceful drain: reject new requests with 503 and wait for
+   * in-flight requests to complete (or timeout). Then calls stop().
+   *
+   * @param timeoutMs Maximum time to wait for in-flight requests (default 10000ms).
+   */
+  async drain(timeoutMs = 10_000): Promise<void> {
+    this._draining = true;
+    const deadline = Date.now() + timeoutMs;
+    while (this.admission.inFlightCount() > 0 && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    if (this.admission.inFlightCount() > 0) {
+      process.stderr.write(
+        `Drain timeout: ${this.admission.inFlightCount()} requests still in-flight after ${timeoutMs}ms\n`
+      );
+    }
+    await this.stop();
+  }
+
   private async dispatchRequest(req: AdmissionRequest, res: AdmissionResponse): Promise<void> {
+    // ─── Drain guard: reject new requests during graceful shutdown ────────────
+    if (this._draining) {
+      res.json(503, { __type: 'ServiceUnavailable', message: 'Server is shutting down' }, {
+        'Content-Type': DDB_CT,
+      });
+      return;
+    }
+
     // ─── Dashboard routes (GET only) ─────────────────────────────────────────
     if (req.method === 'GET') {
       if (req.url === '/dashboard' || req.url === '/dashboard/') {

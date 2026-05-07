@@ -55,8 +55,12 @@ async function main() {
       `[node=${nodeId}, peers=${peers.join(',')}]\n`
     );
 
-    process.on('SIGTERM', () => server.stop().then(() => process.exit(0)));
-    process.on('SIGINT', () => server.stop().then(() => process.exit(0)));
+    const gracefulShutdown = () => {
+      process.stdout.write('Graceful shutdown initiated\n');
+      server.stop().then(() => process.exit(0));
+    };
+    process.on('SIGTERM', gracefulShutdown);
+    process.on('SIGINT', gracefulShutdown);
   } else {
     // ─── Standalone mode: single-node, no replication ─────────────────────
     const server = new HttpServer(undefined, { port, host });
@@ -64,8 +68,12 @@ async function main() {
     await server.start();
     process.stdout.write(`managed-nosql-store listening on ${host}:${port}\n`);
 
-    process.on('SIGTERM', () => server.stop().then(() => process.exit(0)));
-    process.on('SIGINT', () => server.stop().then(() => process.exit(0)));
+    const gracefulShutdown = () => {
+      process.stdout.write('Graceful shutdown initiated\n');
+      server.drain(10_000).then(() => process.exit(0));
+    };
+    process.on('SIGTERM', gracefulShutdown);
+    process.on('SIGINT', gracefulShutdown);
   }
 }
 
