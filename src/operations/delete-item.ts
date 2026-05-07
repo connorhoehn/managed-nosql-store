@@ -2,6 +2,7 @@ import { Item, Key, ExpressionContext } from '../types';
 import { ItemStore } from '../store/ItemStore';
 import { evaluateCondition } from '../expressions/condition';
 import { ConditionalCheckFailedException } from '../errors';
+import { validateExpressionAttributeNames } from '../expressions/attribute-name-validator';
 
 export interface DeleteItemInput {
   tableName: string;
@@ -18,6 +19,8 @@ export interface DeleteItemOutput {
 
 export function deleteItem(store: ItemStore, input: DeleteItemInput): DeleteItemOutput {
   const { tableName, key, conditionExpression, returnValues = 'NONE' } = input;
+  // H-3: fail fast on a malicious EAN map.
+  validateExpressionAttributeNames(input.expressionAttributeNames);
   const ctx: ExpressionContext = {
     expressionAttributeNames: input.expressionAttributeNames,
     expressionAttributeValues: input.expressionAttributeValues,

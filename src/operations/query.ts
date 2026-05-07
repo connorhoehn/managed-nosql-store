@@ -2,6 +2,10 @@ import { AttributeValue, Item, Key, ExpressionContext, TableSchema } from '../ty
 import { ItemStore } from '../store/ItemStore';
 import { evaluateCondition } from '../expressions/condition';
 import { parseKeyCondition, sortItems } from '../expressions/key-condition';
+import {
+  assertSafeExpressionName,
+  validateExpressionAttributeNames,
+} from '../expressions/attribute-name-validator';
 
 export interface QueryInput {
   tableName: string;
@@ -33,6 +37,8 @@ export function query(store: ItemStore, input: QueryInput): QueryOutput {
     exclusiveStartKey,
   } = input;
 
+  // H-3: fail fast on a malicious EAN map.
+  validateExpressionAttributeNames(input.expressionAttributeNames);
   const ctx: ExpressionContext = {
     expressionAttributeNames: input.expressionAttributeNames,
     expressionAttributeValues: input.expressionAttributeValues,
@@ -185,13 +191,24 @@ function buildLastEvaluatedKey(
 }
 
 function projectItem(item: Item, expr: string, ctx: ExpressionContext): Item {
-  const result: Item = {};
+  // H-3: see get-item.ts.projectItem comment.
+  const result: Item = Object.create(null);
   const paths = expr.split(',').map(p => p.trim());
   for (const path of paths) {
-    const resolved = path.startsWith('#')
-      ? ctx.expressionAttributeNames?.[path] ?? path.slice(1)
-      : path;
-    if (resolved in item) result[resolved] = item[resolved];
+    let resolved: string;
+    if (path.startsWith('#')) {
+      const ean = ctx.expressionAttributeNames;
+      resolved =
+        ean && Object.prototype.hasOwnProperty.call(ean, path)
+          ? (ean as Record<string, string>)[path]
+          : path.slice(1);
+    } else {
+      resolved = path;
+    }
+    assertSafeExpressionName(resolved);
+    if (Object.prototype.hasOwnProperty.call(item, resolved)) {
+      result[resolved] = item[resolved];
+    }
   }
   return result;
 }

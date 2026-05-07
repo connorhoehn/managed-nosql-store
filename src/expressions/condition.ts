@@ -1,5 +1,6 @@
 import { AttributeValue, Item, ExpressionContext } from '../types';
 import { ValidationException } from '../errors';
+import { assertSafeExpressionName } from './attribute-name-validator';
 
 type Token = { type: 'NAME' | 'PLACEHOLDER' | 'OP' | 'LPAREN' | 'RPAREN' | 'COMMA'; value: string };
 
@@ -41,8 +42,24 @@ function tokenize(expr: string): Token[] {
 }
 
 function resolveName(name: string, ctx: ExpressionContext): string {
-  if (name.startsWith('#')) return ctx.expressionAttributeNames?.[name] ?? name.slice(1);
-  return name;
+  // H-3: validate before doing anything that could turn into a bracket-lookup
+  // on an item. We check both the placeholder-resolved value AND raw names
+  // pulled directly from the expression text.
+  let resolved: string;
+  if (name.startsWith('#')) {
+    const ean = ctx.expressionAttributeNames;
+    // Use Object.prototype.hasOwnProperty so an own `__proto__` placeholder
+    // cannot fall through to the prototype chain.
+    const hit =
+      ean && Object.prototype.hasOwnProperty.call(ean, name)
+        ? (ean as Record<string, string>)[name]
+        : undefined;
+    resolved = hit ?? name.slice(1);
+  } else {
+    resolved = name;
+  }
+  assertSafeExpressionName(resolved);
+  return resolved;
 }
 
 function resolveValue(placeholder: string, ctx: ExpressionContext): AttributeValue {
