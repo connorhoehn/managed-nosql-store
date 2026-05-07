@@ -1,4 +1,5 @@
 import fs from 'fs';
+import path from 'path';
 import { WALWriterImpl, WALReaderImpl } from 'distributed-core';
 import type { EntityUpdate } from 'distributed-core';
 import { Item, Key } from '../types';
@@ -165,5 +166,101 @@ export class WalManager {
       await this.writer.close();
       this.initialized = false;
     }
+  }
+
+  /**
+   * Synchronous WAL replay — used by HTTP-handler-dispatched RestoreTableToPointInTime
+   * since `dispatch()` is sync (multiple sync callers in tests + RaftClusterServer).
+   *
+   * Reads all on-disk JSON-line segments produced by `WALWriterImpl`, parses each
+   * line as JSON, recovers our `WalEntry` from `data.metadata`, and filters by
+   * the provided timestamp window. Matches the logic of `WALSegmentManager.
+   * readAllEntries` + `WalManager.readEntries`, just sync.
+   *
+   * Caller is responsible for flushing pending writes (via `await close()` or
+   * by relying on the syncInterval) before invoking — entries still buffered
+   * in the writer's in-memory queue are not visible to a sync reader.
+   */
+  readEntriesSync(fromMs?: number, toMs?: number): WalEntry[] {
+    const dir = path.dirname(this.walPath);
+    const baseName = path.basename(this.walPath);
+    if (!fs.existsSync(dir)) return [];
+    const files = fs.readdirSync(dir);
+    // Active segment + rotated segments (`<base>.NNNN`) — sort rotations by
+    // numeric suffix, append the active file last.
+    const rotated: Array<{ num: number; file: string }> = [];
+    let activeExists = false;
+    for (const f of files) {
+      if (f === baseName) { activeExists = true; continue; }
+      if (!f.startsWith(`${baseName}.`)) continue;
+      const suffix = f.slice(baseName.length + 1);
+      const n = Number.parseInt(suffix, 10);
+      if (!Number.isFinite(n)) continue;
+      rotated.push({ num: n, file: f });
+    }
+    rotated.sort((a, b) => a.num - b.num);
+    const segPaths: string[] = rotated.map(r => path.join(dir, r.file));
+    if (activeExists) segPaths.push(this.walPath);
+    const out: WalEntry[] = [];
+    const cutoff = fromMs ?? Date.now() - this.retentionDays * 24 * 60 * 60 * 1000;
+    for (const p of segPaths) {
+      let content: string;
+      try {
+        content = fs.readFileSync(p, 'utf-8');
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue;
+        throw err;
+      }
+      for (const rawLine of content.split('\n')) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        let entry: { data?: { metadata?: WalEntry } };
+        try {
+          entry = JSON.parse(line);
+        } catch {
+          // Malformed line — skip. (Async path emits a 'corruption' event;
+          // sync path quietly drops since we have no event channel.)
+          continue;
+        }
+        const meta = entry?.data?.metadata;
+        if (!meta || typeof meta.timestamp !== 'number') continue;
+        if (meta.timestamp < cutoff) continue;
+        if (toMs != null && meta.timestamp > toMs) continue;
+        out.push(meta);
+      }
+    }
+    // Replay order = LSN order = insertion order across segments. Within a
+    // segment they're already in append order; rotated segments precede the
+    // active one (built via segPaths above), so the concatenation is correct.
+    return out;
+  }
+
+  /**
+   * Sync variant of `restoreToTime` for HTTP-handler dispatch. See
+   * `readEntriesSync` for the rationale.
+   */
+  restoreToTimeSync(targetMs: number, snapshotManager: SnapshotManager): ItemStore {
+    const snapshots = snapshotManager.listSnapshots().filter(s => s.timestamp <= targetMs);
+    if (snapshots.length === 0) {
+      throw new Error(`No snapshot found at or before ${new Date(targetMs).toISOString()}`);
+    }
+    const best: SnapshotMetadata = snapshots[0];
+
+    const data = snapshotManager.restoreSnapshot(best.snapshotId);
+    const store = snapshotManager.rebuildStore(data);
+
+    const walEntries = this.readEntriesSync(best.timestamp, targetMs);
+    for (const entry of walEntries) {
+      if (entry.op === 'PUT' && entry.item) {
+        putItem(store, { tableName: entry.tableName, item: entry.item });
+      } else if (entry.op === 'DELETE' && entry.key) {
+        try {
+          deleteItem(store, { tableName: entry.tableName, key: entry.key });
+        } catch {
+          // Item may not exist if WAL entry precedes the snapshot item
+        }
+      }
+    }
+    return store;
   }
 }

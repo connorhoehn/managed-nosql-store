@@ -327,6 +327,103 @@ Cross-table snapshot reads up to 100 items.
 
 ---
 
+## Backup & Restore
+
+The DDB Backup family is implemented over the existing `SnapshotManager` (full snapshots) + `WalManager` (write-ahead log) infrastructure described in `docs/backup-pitr-design.md`. Backups are stored on local disk under `MNS_BACKUP_DIR` (defaults to `<os.tmpdir()>/mns-backups-<pid>`).
+
+**Notes & limitations**
+
+- `BackupArn` shape: `arn:aws:dynamodb:local:000000000000:table/{TableName}/backup/{snapshotId}` — the snapshotId round-trips through `DescribeBackup` / `DeleteBackup` / `RestoreTableFromBackup`.
+- Only `BackupType: USER` is produced. `SYSTEM` (PITR-internal) and `AWS_BACKUP` are not applicable to local deployments — `ListBackups` with those filters returns an empty `BackupSummaries` list.
+- Backup creation is synchronous: the response advertises `BackupStatus: AVAILABLE` immediately. Restore is also synchronous; `RestoreInProgress: false` is set on response.
+- `RestoreTableToPointInTime` requires that PITR-shaped writes have flowed through `WalManager.recordPut` / `recordDelete`. Auto-attaching a `WriteObserver` to the store is left as an opt-in future enhancement (would couple every write to disk fsync).
+- S3 export (`ExportTableToPointInTime`, `DescribeExport`, `ListExports`) is **not** implemented — local-only deployment makes that family inapplicable.
+
+### CreateBackup
+
+```json
+POST /
+X-Amz-Target: DynamoDB_20120810.CreateBackup
+
+{ "TableName": "orders", "BackupName": "nightly-2026-05-06" }
+```
+
+Response:
+
+```json
+{
+  "BackupDetails": {
+    "BackupArn": "arn:aws:dynamodb:local:000000000000:table/orders/backup/snapshot-1746489600-abc123",
+    "BackupName": "nightly-2026-05-06",
+    "BackupSizeBytes": 4321,
+    "BackupStatus": "AVAILABLE",
+    "BackupType": "USER",
+    "BackupCreationDateTime": 1746489600
+  }
+}
+```
+
+### DescribeBackup
+
+```json
+{ "BackupArn": "arn:aws:dynamodb:local:000000000000:table/orders/backup/snapshot-1746489600-abc123" }
+```
+
+Returns `BackupDescription` with `BackupDetails`, `SourceTableDetails` (KeySchema, ItemCount, TableSizeBytes), and `SourceTableFeatureDetails` (GSIs, LSIs, TTL, Streams).
+
+### DeleteBackup
+
+```json
+{ "BackupArn": "..." }
+```
+
+Removes the on-disk snapshot file and returns the `BackupDescription` with `BackupStatus: DELETED`.
+
+### ListBackups
+
+```json
+{
+  "TableName": "orders",
+  "BackupType": "USER",
+  "Limit": 10,
+  "ExclusiveStartBackupArn": "arn:..."
+}
+```
+
+All fields are optional. Returns `BackupSummaries` (most-recent first) and an opaque `LastEvaluatedBackupArn` cursor when more pages exist. `TableName` filter restricts to backups whose source table matches.
+
+### RestoreTableFromBackup
+
+```json
+{ "TargetTableName": "orders-restored", "BackupArn": "arn:..." }
+```
+
+Recreates the source table under `TargetTableName` with all backed-up items. Returns `TableDescription` with `RestoreSummary.SourceBackupArn`. Throws `ResourceInUseException` if the target name already exists.
+
+### RestoreTableToPointInTime
+
+```json
+{
+  "TargetTableName": "orders-pit",
+  "SourceTableName": "orders",
+  "RestoreDateTime": 1746489600
+}
+```
+
+Or restore to the latest available time:
+
+```json
+{
+  "TargetTableName": "orders-now",
+  "SourceTableName": "orders",
+  "UseLatestRestorableTime": true
+}
+```
+
+`RestoreDateTime` is in epoch seconds. The handler walks the snapshot index to find the latest snapshot at or before `RestoreDateTime`, replays WAL entries between the snapshot timestamp and the requested point, then materializes the source table under `TargetTableName`. Throws `ResourceInUseException` if the target name already exists; surfaces an `InternalServerError` if no snapshot exists at or before the requested time.
+
+---
+
 ## TTL
 
 ### UpdateTimeToLive
