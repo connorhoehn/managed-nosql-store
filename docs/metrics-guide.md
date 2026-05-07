@@ -61,6 +61,19 @@ metrics.setGSILag(0); // Synchronous GSI writes
 | `ddb_table_size_bytes` | Gauge | `table` | Table size in bytes |
 | `ddb_gsi_lag_ms` | Gauge | - | GSI lag in milliseconds (0 for synchronous writes) |
 | `ddb_errors_total` | Counter | - | Total errors |
+| `ddb_requests_throttled_total` | Counter | - | Requests rejected by the admission gate (also bumps `ddb_errors_total`). |
+
+### Internal naming convention
+
+managed-nosql-store registers metrics in **dot-form** (e.g.
+`requests.throttled.total`, `operations.total`, `table.item_count`) to match
+distributed-core's house style. The Prometheus exporter
+(`PrometheusHttpExporter`) mangles dots to underscores at the wire boundary,
+so a registration of `requests.throttled.total` surfaces as the scrapable
+counter `ddb_requests_throttled_total` (with the `ddb_` namespace prefix
+applied by `MetricsRegistry`). Code that reads a `RegistrySnapshot` directly
+should use the dotted names; everything that hits `/metrics` sees the
+underscore form.
 
 ### LocalMetrics dashboard snapshot
 
