@@ -3,6 +3,7 @@ import { ItemStore } from '../store/ItemStore';
 import { evaluateCondition } from '../expressions/condition';
 import { applyUpdateExpression } from '../expressions/update';
 import { TransactionCanceledException, ConditionalCheckFailedException, ValidationException } from '../errors';
+import { IdempotencyCache, getDefaultIdempotencyCache } from './idempotency';
 
 // ── TransactWriteItems ────────────────────────────────────────────────────────
 
@@ -46,12 +47,59 @@ export type TransactWriteRequest =
   | { Delete: TransactDeleteRequest };
 
 export interface TransactWriteItemsInput {
-  /** Up to 100 items. ClientRequestToken ignored in local mode (no replay dedup). */
+  /**
+   * Up to 100 items.
+   *
+   * If `clientRequestToken` is provided and the same token has been seen within
+   * the idempotency window (default 10 minutes — matches DDB), the cached
+   * outcome of the first invocation is returned and the writes are NOT
+   * re-applied. See `./idempotency.ts`.
+   */
   transactItems: TransactWriteRequest[];
   clientRequestToken?: string;
+  /** Test/DI hook: override the idempotency cache. Defaults to a process-wide singleton. */
+  idempotencyCache?: IdempotencyCache;
 }
 
 export function transactWriteItems(store: ItemStore, input: TransactWriteItemsInput): void {
+  if (input.clientRequestToken) {
+    const cache = input.idempotencyCache ?? getDefaultIdempotencyCache();
+    cache.runSync(input.clientRequestToken, () => {
+      executeTransactWrite(store, input);
+      return undefined;
+    });
+    return;
+  }
+  executeTransactWrite(store, input);
+}
+
+/**
+ * Async variant of `transactWriteItems` that additionally coalesces concurrent
+ * retries presenting the same `clientRequestToken`. Returns a Promise so that
+ * overlapping invocations awaiting the same token observe a single underlying
+ * apply (the in-flight Promise is shared).
+ *
+ * Synchronous callers should keep using `transactWriteItems`; the sync path
+ * provides replay dedup but cannot coalesce truly-concurrent calls (impossible
+ * in single-threaded JS without yielding). HTTP handlers handling retries
+ * across the event loop should prefer this async form.
+ */
+export async function transactWriteItemsAsync(
+  store: ItemStore,
+  input: TransactWriteItemsInput
+): Promise<void> {
+  if (input.clientRequestToken) {
+    const cache = input.idempotencyCache ?? getDefaultIdempotencyCache();
+    await cache.run(input.clientRequestToken, async () => {
+      executeTransactWrite(store, input);
+      return undefined;
+    });
+    return;
+  }
+  executeTransactWrite(store, input);
+}
+
+function executeTransactWrite(store: ItemStore, input: TransactWriteItemsInput): void {
   const { transactItems } = input;
 
   // E3: TransactWriteItems max 100 items validation

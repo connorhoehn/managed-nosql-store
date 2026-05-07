@@ -9,7 +9,15 @@ export { deleteItem } from './operations/delete-item';
 export { query } from './operations/query';
 export { scan } from './operations/scan';
 export { batchGetItem, batchWriteItem } from './operations/batch';
-export { transactWriteItems, transactGetItems } from './operations/transact';
+export { transactWriteItems, transactWriteItemsAsync, transactGetItems } from './operations/transact';
+export {
+  IdempotencyCache,
+  getDefaultIdempotencyCache,
+  resetDefaultIdempotencyCache,
+  DEFAULT_IDEMPOTENCY_WINDOW_MS,
+  DEFAULT_IDEMPOTENCY_MAX_ENTRIES,
+} from './operations/idempotency';
+export type { IdempotencyCacheOptions } from './operations/idempotency';
 export { evaluateCondition } from './expressions/condition';
 export { applyUpdateExpression } from './expressions/update';
 export { parseKeyCondition } from './expressions/key-condition';
