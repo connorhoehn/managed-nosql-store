@@ -1,11 +1,23 @@
 /**
  * Body-size + read-timeout enforcement tests for HttpServer and
  * RaftClusterServer. Covers the C-1 hardening:
- *   - Oversized body via declared Content-Length → 413 + ValidationException
- *   - Oversized body via streaming overflow → 413 + ValidationException
+ *   - Oversized body via declared Content-Length → 413 + PayloadTooLarge
+ *   - Oversized body via streaming overflow → 413 + PayloadTooLarge
  *   - Slow-drip client → 408 RequestTimeout + socket close
  *   - Happy path within limit unchanged
  *   - Body-size enforcement runs BEFORE backpressure acquire (no slot burn)
+ *
+ * Migration note (handoff #373 / parallel/adopt-admission-http-server):
+ * the body-too-large / read-timeout error envelopes now come from the
+ * upstream `AdmissionHttpServer` primitive rather than our local
+ * `RequestBodyReader`. The HTTP semantics are unchanged (status codes,
+ * `Connection: close`, retry behavior) but the JSON body shape is
+ * `{ error: 'PayloadTooLarge', message }` / `{ error: 'RequestTimeout',
+ * message }` instead of the previous DDB-shaped `{ __type, message }`.
+ * The AWS SDK keys retry on HTTP status, not body __type, for these
+ * transport-level rejections — so this is a wire-shape change that does
+ * not affect SDK retry semantics. Handler-level errors (400 / 500) still
+ * use the DDB envelope via `ddbErrorEnvelope`.
  */
 
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
@@ -145,13 +157,14 @@ describe('HttpServer — body-size enforcement (C-1)', () => {
 
   afterAll(async () => { await server.stop(); });
 
-  it('rejects oversized body via declared Content-Length with 413 ValidationException', async () => {
+  it('rejects oversized body via declared Content-Length with 413 PayloadTooLarge', async () => {
     // Declare a body well over the 1024-byte cap; payload itself doesn't
     // matter because the server should reject pre-read.
     const oversized = 'x'.repeat(2048);
     const res = await postWithDeclaredLength(port, 2048, oversized);
     expect(res.status).toBe(413);
-    expect(res.body.__type).toBe('ValidationException');
+    // AdmissionHttpServer envelope (wire shape from distributed-core).
+    expect(res.body.error).toBe('PayloadTooLarge');
     expect(res.body.message).toMatch(/Request body too large/);
   });
 
@@ -176,9 +189,9 @@ describe('HttpServer — body-size enforcement (C-1)', () => {
     try {
       const res = await postWithDeclaredLength(port, 2000, big);
       // If declared length is over the cap, pre-check kicks in (413).
-      // We assert an error came back, with the expected DDB shape.
+      // We assert an error came back, with the upstream AdmissionHttpServer envelope.
       expect(res.status).toBe(413);
-      expect(res.body.__type).toBe('ValidationException');
+      expect(res.body.error).toBe('PayloadTooLarge');
     } catch {
       // Socket destroyed mid-write is also acceptable behavior.
     }
@@ -198,10 +211,9 @@ describe('HttpServer — body-size enforcement (C-1)', () => {
     const res = await slowDripRequest(port, 100);
     expect(res.closed).toBe(true);
     // Server should respond 408 (or simply destroy the socket — both are acceptable).
+    // AdmissionHttpServer envelope: { error: 'RequestTimeout', message: ... }.
     if (res.status !== null) {
       expect(res.status).toBe(408);
-      const parsed = res.body ? JSON.parse(res.body.replace(/^[a-f0-9]+\r\n/, '').split('\r\n')[0] || '{}') : {};
-      expect(parsed.__type === 'RequestTimeout' || res.status === 408).toBe(true);
     }
   }, 5000);
 });
@@ -232,11 +244,11 @@ describe('RaftClusterServer — body-size enforcement (C-1)', () => {
 
   afterAll(async () => { await server.stop(); });
 
-  it('rejects oversized body via Content-Length with 413 ValidationException', async () => {
+  it('rejects oversized body via Content-Length with 413 PayloadTooLarge', async () => {
     const oversized = 'x'.repeat(2048);
     const res = await postWithDeclaredLength(port, 2048, oversized);
     expect(res.status).toBe(413);
-    expect(res.body.__type).toBe('ValidationException');
+    expect(res.body.error).toBe('PayloadTooLarge');
     expect(res.body.message).toMatch(/Request body too large/);
   });
 
@@ -269,7 +281,7 @@ describe('RaftClusterServer — body-size enforcement (C-1)', () => {
 describe('loadBodyLimitsFromEnv', () => {
   it('returns 16 MB / 30s defaults when env vars unset', async () => {
     const { loadBodyLimitsFromEnv, DEFAULT_MAX_BODY_BYTES, DEFAULT_READ_TIMEOUT_MS } =
-      await import('../src/server/RequestBodyReader');
+      await import('../src/server/glue');
     const original = { ...process.env };
     delete process.env.MAX_REQUEST_BODY_BYTES;
     delete process.env.REQUEST_READ_TIMEOUT_MS;
@@ -285,7 +297,7 @@ describe('loadBodyLimitsFromEnv', () => {
   });
 
   it('honors MAX_REQUEST_BODY_BYTES override', async () => {
-    const { loadBodyLimitsFromEnv } = await import('../src/server/RequestBodyReader');
+    const { loadBodyLimitsFromEnv } = await import('../src/server/glue');
     const original = process.env.MAX_REQUEST_BODY_BYTES;
     process.env.MAX_REQUEST_BODY_BYTES = '5000';
     try {
@@ -297,7 +309,7 @@ describe('loadBodyLimitsFromEnv', () => {
   });
 
   it('honors REQUEST_READ_TIMEOUT_MS override', async () => {
-    const { loadBodyLimitsFromEnv } = await import('../src/server/RequestBodyReader');
+    const { loadBodyLimitsFromEnv } = await import('../src/server/glue');
     const original = process.env.REQUEST_READ_TIMEOUT_MS;
     process.env.REQUEST_READ_TIMEOUT_MS = '12345';
     try {
@@ -310,7 +322,7 @@ describe('loadBodyLimitsFromEnv', () => {
 
   it('falls back to defaults on garbage values', async () => {
     const { loadBodyLimitsFromEnv, DEFAULT_MAX_BODY_BYTES, DEFAULT_READ_TIMEOUT_MS } =
-      await import('../src/server/RequestBodyReader');
+      await import('../src/server/glue');
     const orig = { ...process.env };
     process.env.MAX_REQUEST_BODY_BYTES = 'not-a-number';
     process.env.REQUEST_READ_TIMEOUT_MS = '-1';
