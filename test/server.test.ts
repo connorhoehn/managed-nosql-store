@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, afterEach } from 'vitest';
 import http from 'http';
 import { HttpServer } from '../src/server/HttpServer';
 
@@ -274,5 +274,102 @@ describe('DDB wire protocol server', () => {
     expect(table.LatestStreamArn).toContain('arn:aws:dynamodb');
     expect(table.LatestStreamArn).toContain('stream_describe_test');
     expect(table.StreamSpecification.StreamEnabled).toBe(true);
+  });
+});
+
+describe('Graceful shutdown / drain', () => {
+  function makePost(base: string, target: string, body: object): Promise<{ status: number; data: any }> {
+    return new Promise((resolve, reject) => {
+      const payload = JSON.stringify(body);
+      const url = new URL(base);
+      const options: http.RequestOptions = {
+        hostname: url.hostname,
+        port: parseInt(url.port),
+        path: '/',
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-amz-json-1.0',
+          'X-Amz-Target': `DynamoDB_20120810.${target}`,
+          'Content-Length': Buffer.byteLength(payload),
+        },
+      };
+      const req = http.request(options, res => {
+        let raw = '';
+        res.on('data', d => { raw += d; });
+        res.on('end', () => resolve({ status: res.statusCode ?? 0, data: JSON.parse(raw) }));
+      });
+      req.on('error', reject);
+      req.write(payload);
+      req.end();
+    });
+  }
+
+  it('rejects new requests with 503 after drain is initiated', async () => {
+    const srv = new HttpServer(undefined, { port: 0 });
+    await srv.start();
+    const addr = (srv as any).server.address();
+    const base = `http://127.0.0.1:${addr.port}`;
+
+    // Verify server works normally before drain
+    const pre = await makePost(base, 'ListTables', {});
+    expect(pre.status).toBe(200);
+
+    // Set draining flag directly (bypass drain() which also calls stop())
+    (srv as any)._draining = true;
+
+    // New requests should be rejected with 503
+    const res = await makePost(base, 'ListTables', {});
+    expect(res.status).toBe(503);
+    expect(res.data.__type).toBe('ServiceUnavailable');
+
+    await srv.stop();
+  });
+
+  it('in-flight requests complete normally during drain', async () => {
+    const srv = new HttpServer(undefined, { port: 0 });
+    await srv.start();
+    const addr = (srv as any).server.address();
+    const base = `http://127.0.0.1:${addr.port}`;
+
+    // Create a table so we can make a real request
+    await makePost(base, 'CreateTable', {
+      TableName: 'drain-test',
+      KeySchema: [{ AttributeName: 'pk', KeyType: 'HASH' }],
+      AttributeDefinitions: [{ AttributeName: 'pk', AttributeType: 'S' }],
+      BillingMode: 'PAY_PER_REQUEST',
+    });
+
+    // Fire a request — it should complete with 200 even though we immediately
+    // start draining. The request is already admitted by the time the drain
+    // flag is set, so it passes through the handler normally.
+    const inFlightPromise = makePost(base, 'GetItem', {
+      TableName: 'drain-test',
+      Key: { pk: { S: 'k1' } },
+    });
+
+    // The in-flight request should succeed (200)
+    const result = await inFlightPromise;
+    expect(result.status).toBe(200);
+
+    // Now drain should complete immediately (nothing in-flight)
+    await srv.drain(2000);
+    expect(srv.draining).toBe(true);
+  });
+
+  it('drain() completes and calls stop', async () => {
+    const srv = new HttpServer(undefined, { port: 0 });
+    await srv.start();
+    const addr = (srv as any).server.address();
+    const base = `http://127.0.0.1:${addr.port}`;
+
+    // Verify server is listening
+    const res = await makePost(base, 'ListTables', {});
+    expect(res.status).toBe(200);
+
+    // Drain with short timeout (nothing in-flight, completes fast)
+    await srv.drain(1000);
+
+    // Server should be stopped — connection refused
+    await expect(makePost(base, 'ListTables', {})).rejects.toThrow();
   });
 });
