@@ -4,9 +4,11 @@ import { ItemStore } from '../src/store/ItemStore';
 import { createTable } from '../src/operations/create-table';
 import { putItem } from '../src/operations/put-item';
 import { getItem } from '../src/operations/get-item';
-import { batchGetItem, batchWriteItem } from '../src/operations/batch';
+import { batchGetItem, batchWriteItem, WriteCapacityChecker } from '../src/operations/batch';
 import { dispatch } from '../src/server/handlers';
 import { HttpServer } from '../src/server/HttpServer';
+import { CapacityManager } from '../src/capacity';
+import { ProvisionedThroughputExceededException } from '../src/errors';
 
 let store: ItemStore;
 
@@ -282,5 +284,206 @@ describe('Batch wire shape over HTTP (end-to-end)', () => {
     expect(res.data).toHaveProperty('Responses');
     expect(res.data).toHaveProperty('UnprocessedKeys');
     expect(res.data.UnprocessedKeys).toEqual({});
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Partial failure / throttling tests for BatchWriteItem
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('BatchWriteItem partial failure (capacity throttling)', () => {
+  let s: ItemStore;
+
+  beforeEach(async () => {
+    s = new ItemStore();
+    await createTable(s, { tableName: 'throttled', hashKey: { name: 'pk', type: 'S' } });
+  });
+
+  it('returns throttled items in unprocessedItems at the operation level', async () => {
+    // Capacity checker that throttles after 2 items
+    let callCount = 0;
+    const checker: WriteCapacityChecker = () => {
+      callCount++;
+      if (callCount > 2) {
+        throw new ProvisionedThroughputExceededException();
+      }
+    };
+
+    const out = batchWriteItem(s, {
+      requestItems: {
+        throttled: [
+          { PutRequest: { item: { pk: { S: 'a' } } } },
+          { PutRequest: { item: { pk: { S: 'b' } } } },
+          { PutRequest: { item: { pk: { S: 'c' } } } },
+          { PutRequest: { item: { pk: { S: 'd' } } } },
+        ],
+      },
+    }, checker);
+
+    // First 2 items succeed, items 3 and 4 are unprocessed
+    expect(out.unprocessedItems['throttled']).toHaveLength(2);
+    expect(out.unprocessedItems['throttled'][0]).toEqual({ PutRequest: { item: { pk: { S: 'c' } } } });
+    expect(out.unprocessedItems['throttled'][1]).toEqual({ PutRequest: { item: { pk: { S: 'd' } } } });
+
+    // Items a and b were written
+    expect((await getItem(s, { tableName: 'throttled', key: { pk: { S: 'a' } } })).item).toBeDefined();
+    expect((await getItem(s, { tableName: 'throttled', key: { pk: { S: 'b' } } })).item).toBeDefined();
+    // Items c and d were NOT written
+    expect((await getItem(s, { tableName: 'throttled', key: { pk: { S: 'c' } } })).item).toBeUndefined();
+    expect((await getItem(s, { tableName: 'throttled', key: { pk: { S: 'd' } } })).item).toBeUndefined();
+  });
+
+  it('items after first throttle all appear in UnprocessedItems', async () => {
+    // Throttle on the very first item
+    const checker: WriteCapacityChecker = () => {
+      throw new ProvisionedThroughputExceededException();
+    };
+
+    const out = batchWriteItem(s, {
+      requestItems: {
+        throttled: [
+          { PutRequest: { item: { pk: { S: 'x' } } } },
+          { PutRequest: { item: { pk: { S: 'y' } } } },
+          { DeleteRequest: { key: { pk: { S: 'z' } } } },
+        ],
+      },
+    }, checker);
+
+    // All 3 items unprocessed
+    expect(out.unprocessedItems['throttled']).toHaveLength(3);
+    // No items were written
+    expect((await getItem(s, { tableName: 'throttled', key: { pk: { S: 'x' } } })).item).toBeUndefined();
+    expect((await getItem(s, { tableName: 'throttled', key: { pk: { S: 'y' } } })).item).toBeUndefined();
+  });
+
+  it('under no throttling, unprocessedItems is empty {}', async () => {
+    const out = batchWriteItem(s, {
+      requestItems: {
+        throttled: [
+          { PutRequest: { item: { pk: { S: 'a' } } } },
+          { PutRequest: { item: { pk: { S: 'b' } } } },
+        ],
+      },
+    });
+
+    expect(out.unprocessedItems).toEqual({});
+    expect((await getItem(s, { tableName: 'throttled', key: { pk: { S: 'a' } } })).item).toBeDefined();
+    expect((await getItem(s, { tableName: 'throttled', key: { pk: { S: 'b' } } })).item).toBeDefined();
+  });
+});
+
+describe('BatchWriteItem partial failure via dispatch (handler-level)', () => {
+  let s: ItemStore;
+  let cm: CapacityManager;
+
+  beforeEach(async () => {
+    s = new ItemStore();
+    // Create table with very low provisioned capacity (1 WCU).
+    // All items share the same partition key 'shared' so they use one token bucket.
+    // With 1 WCU and burst of 300s, initial tokens = 300.
+    await createTable(s, {
+      tableName: 'limited',
+      hashKey: { name: 'pk', type: 'S' },
+      sortKey: { name: 'sk', type: 'S' },
+    });
+    cm = new CapacityManager();
+    cm.registerTable('limited', {
+      billingMode: 'PROVISIONED',
+      provisionedThroughput: { ReadCapacityUnits: 10, WriteCapacityUnits: 1 },
+    });
+  });
+
+  it('batch with items exceeding capacity returns partial results + UnprocessedItems', async () => {
+    // Drain the burst capacity for partition key '{"S":"shared"}'.
+    // extractPartitionKeyString uses JSON.stringify on the attribute value.
+    // Initial burst = 1 WCU * 300 seconds = 300 tokens.
+    // Drain them all (each consumes 1 WCU).
+    const pkString = JSON.stringify({ S: 'shared' });
+    for (let i = 0; i < 300; i++) {
+      try {
+        cm.consumeWrite('limited', pkString, 100);
+      } catch {
+        break;
+      }
+    }
+
+    // Now submit a batch of 5 items all in the 'shared' partition.
+    // Each costs 1 WCU. Capacity should be exhausted so at least some fail.
+    const items = Array.from({ length: 5 }, (_, i) => ({
+      PutRequest: { Item: { pk: { S: 'shared' }, sk: { S: `item${i}` } } },
+    }));
+
+    const result = await dispatch(s, 'DynamoDB_20120810.BatchWriteItem', {
+      RequestItems: { limited: items },
+    }, cm);
+
+    expect(result.status).toBe(200);
+    const body = result.body as any;
+    expect(body).toHaveProperty('UnprocessedItems');
+    // At least some items should be unprocessed since capacity is exhausted
+    expect(Object.keys(body.UnprocessedItems).length).toBeGreaterThan(0);
+    expect(body.UnprocessedItems['limited'].length).toBeGreaterThan(0);
+
+    // Verify wire format: each unprocessed item has PutRequest.Item (not .item)
+    for (const req of body.UnprocessedItems['limited']) {
+      expect(req).toHaveProperty('PutRequest');
+      expect(req.PutRequest).toHaveProperty('Item');
+      expect(req.PutRequest.Item).toHaveProperty('pk');
+    }
+  });
+
+  it('no throttling returns empty UnprocessedItems', async () => {
+    // With fresh burst capacity (300 WCU), 2 items should succeed easily
+    const result = await dispatch(s, 'DynamoDB_20120810.BatchWriteItem', {
+      RequestItems: {
+        limited: [
+          { PutRequest: { Item: { pk: { S: 'shared' }, sk: { S: 'ok1' } } } },
+          { PutRequest: { Item: { pk: { S: 'shared' }, sk: { S: 'ok2' } } } },
+        ],
+      },
+    }, cm);
+
+    expect(result.status).toBe(200);
+    const body = result.body as any;
+    expect(body.UnprocessedItems).toEqual({});
+  });
+
+  it('UnprocessedItems wire format matches DDB spec', async () => {
+    // Drain all capacity for 'shared' partition
+    const pkString = JSON.stringify({ S: 'shared' });
+    for (let i = 0; i < 300; i++) {
+      try {
+        cm.consumeWrite('limited', pkString, 100);
+      } catch {
+        break;
+      }
+    }
+
+    const result = await dispatch(s, 'DynamoDB_20120810.BatchWriteItem', {
+      RequestItems: {
+        limited: [
+          { PutRequest: { Item: { pk: { S: 'shared' }, sk: { S: 'p1' }, val: { N: '42' } } } },
+          { DeleteRequest: { Key: { pk: { S: 'shared' }, sk: { S: 'del1' } } } },
+        ],
+      },
+    }, cm);
+
+    expect(result.status).toBe(200);
+    const body = result.body as any;
+    const unprocessed = body.UnprocessedItems['limited'];
+    expect(unprocessed).toBeDefined();
+    expect(unprocessed.length).toBeGreaterThan(0);
+
+    // Each item should be in DDB wire format
+    for (const req of unprocessed) {
+      if (req.PutRequest) {
+        expect(req.PutRequest).toHaveProperty('Item');
+        expect(req.PutRequest).not.toHaveProperty('item');
+      }
+      if (req.DeleteRequest) {
+        expect(req.DeleteRequest).toHaveProperty('Key');
+        expect(req.DeleteRequest).not.toHaveProperty('key');
+      }
+    }
   });
 });
