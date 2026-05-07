@@ -17,10 +17,11 @@ import path from 'path';
 import { ItemStore } from '../src/store/ItemStore';
 import { createTable } from '../src/operations/create-table';
 import { putItem } from '../src/operations/put-item';
-import { dispatch } from '../src/server/handlers';
+import { dispatch, DispatchContext } from '../src/server/handlers';
 import { SnapshotManager } from '../src/backup/SnapshotManager';
 import { WalManager } from '../src/backup/WalManager';
 import { setBackupRegistry } from '../src/operations/backup';
+import { ContinuousBackupsManager } from 'distributed-core';
 
 function tempDir(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'mns-backup-ops-test-'));
@@ -401,5 +402,156 @@ describe('Backup ops — error cases', () => {
     const res = await call(store, 'RestoreTableToPointInTime', { TargetTableName: 'orders-pit', SourceTableName: 'orders' });
     expect(res.status).toBe(400);
     expect(res.body.__type).toBe('ValidationException');
+  });
+});
+
+describe('Backup — WAL flush before snapshot (concurrency)', () => {
+  let store: ItemStore;
+  let dir: string;
+  let wal: WalManager;
+
+  beforeEach(async () => {
+    store = await makeStoreWithTable();
+    dir = tempDir();
+    const r = attachRegistry(store, dir);
+    wal = r.wal;
+  });
+
+  afterEach(async () => {
+    await wal.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('concurrent writes mid-backup produce a consistent restore (no partial items)', async () => {
+    // Pre-populate some items and record them in WAL.
+    for (let i = 0; i < 10; i++) {
+      const item = { orderId: { S: `pre-${i}` }, ts: { N: '1' }, v: { N: String(i) } };
+      await putItem(store, { tableName: 'orders', item });
+      await wal.recordPut('orders', item);
+    }
+
+    // Start writing more items concurrently with backup creation.
+    const writePromise = (async () => {
+      for (let i = 10; i < 30; i++) {
+        const item = { orderId: { S: `conc-${i}` }, ts: { N: '1' }, v: { N: String(i) } };
+        await putItem(store, { tableName: 'orders', item });
+        await wal.recordPut('orders', item);
+      }
+    })();
+
+    // Fire backup mid-stream — the WAL flush inside createBackup ensures
+    // all entries appended before the snapshot are persisted.
+    const backupRes = await call(store, 'CreateBackup', { TableName: 'orders', BackupName: 'concurrent-test' });
+    await writePromise;
+
+    expect(backupRes.status).toBe(200);
+    const arn = backupRes.body.BackupDetails.BackupArn;
+
+    // Restore and verify: every item in the restored table must be complete
+    // (no partial attribute sets). The store guarantees atomic PutItem, so
+    // each item either has all attributes or doesn't exist at all.
+    const restoreRes = await call(store, 'RestoreTableFromBackup', {
+      TargetTableName: 'orders-conc-restore',
+      BackupArn: arn,
+    });
+    expect(restoreRes.status).toBe(200);
+    const restored = store.scan('orders-conc-restore');
+
+    // Every restored item must have all three attributes (orderId, ts, v).
+    for (const item of restored) {
+      const r = item as any;
+      expect(r.orderId).toBeDefined();
+      expect(r.ts).toBeDefined();
+      expect(r.v).toBeDefined();
+    }
+    // At minimum the 10 pre-populated items should be present.
+    expect(restored.length).toBeGreaterThanOrEqual(10);
+  });
+});
+
+describe('DescribeContinuousBackups + UpdateContinuousBackups — wire handlers', () => {
+  let store: ItemStore;
+  let dir: string;
+  let ctx: DispatchContext;
+
+  beforeEach(async () => {
+    store = await makeStoreWithTable();
+    dir = tempDir();
+    attachRegistry(store, dir);
+    ctx = { continuousBackupsManager: new ContinuousBackupsManager() };
+  });
+
+  afterEach(async () => {
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  function callWithCtx(op: string, body: object) {
+    return dispatch(store, `DynamoDB_20120810.${op}`, body as Record<string, unknown>, ctx);
+  }
+
+  it('DescribeContinuousBackups returns DISABLED by default', async () => {
+    const res = await callWithCtx('DescribeContinuousBackups', { TableName: 'orders' });
+    expect(res.status).toBe(200);
+    const desc = res.body as any;
+    expect(desc.ContinuousBackupsDescription.ContinuousBackupsStatus).toBe('DISABLED');
+    expect(desc.ContinuousBackupsDescription.PointInTimeRecoveryDescription.PointInTimeRecoveryStatus).toBe('DISABLED');
+  });
+
+  it('UpdateContinuousBackups enables PITR and DescribeContinuousBackups reflects it', async () => {
+    const updateRes = await callWithCtx('UpdateContinuousBackups', {
+      TableName: 'orders',
+      PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true },
+    });
+    expect(updateRes.status).toBe(200);
+    const updateBody = updateRes.body as any;
+    expect(updateBody.ContinuousBackupsDescription.ContinuousBackupsStatus).toBe('ENABLED');
+    expect(updateBody.ContinuousBackupsDescription.PointInTimeRecoveryDescription.PointInTimeRecoveryStatus).toBe('ENABLED');
+    expect(updateBody.ContinuousBackupsDescription.PointInTimeRecoveryDescription.EarliestRestorableDateTime).toBeDefined();
+    expect(updateBody.ContinuousBackupsDescription.PointInTimeRecoveryDescription.LatestRestorableDateTime).toBeDefined();
+
+    // Describe should now show enabled.
+    const descRes = await callWithCtx('DescribeContinuousBackups', { TableName: 'orders' });
+    expect(descRes.status).toBe(200);
+    const descBody = descRes.body as any;
+    expect(descBody.ContinuousBackupsDescription.ContinuousBackupsStatus).toBe('ENABLED');
+    expect(descBody.ContinuousBackupsDescription.PointInTimeRecoveryDescription.PointInTimeRecoveryStatus).toBe('ENABLED');
+  });
+
+  it('UpdateContinuousBackups can disable PITR after enabling', async () => {
+    await callWithCtx('UpdateContinuousBackups', {
+      TableName: 'orders',
+      PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true },
+    });
+    const disableRes = await callWithCtx('UpdateContinuousBackups', {
+      TableName: 'orders',
+      PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: false },
+    });
+    expect(disableRes.status).toBe(200);
+    const body = disableRes.body as any;
+    expect(body.ContinuousBackupsDescription.ContinuousBackupsStatus).toBe('DISABLED');
+    expect(body.ContinuousBackupsDescription.PointInTimeRecoveryDescription.PointInTimeRecoveryStatus).toBe('DISABLED');
+    // Earliest/Latest should not be present when disabled.
+    expect(body.ContinuousBackupsDescription.PointInTimeRecoveryDescription.EarliestRestorableDateTime).toBeUndefined();
+    expect(body.ContinuousBackupsDescription.PointInTimeRecoveryDescription.LatestRestorableDateTime).toBeUndefined();
+  });
+
+  it('UpdateContinuousBackups validates PointInTimeRecoverySpecification', async () => {
+    const res1 = await callWithCtx('UpdateContinuousBackups', { TableName: 'orders' });
+    expect(res1.status).toBe(400);
+    expect((res1.body as any).__type).toBe('ValidationException');
+
+    const res2 = await callWithCtx('UpdateContinuousBackups', {
+      TableName: 'orders',
+      PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: 'yes' },
+    });
+    expect(res2.status).toBe(400);
+    expect((res2.body as any).__type).toBe('ValidationException');
+  });
+
+  it('DescribeContinuousBackups without manager context throws ValidationException', async () => {
+    // Call without context — simulates a server without ContinuousBackupsManager configured.
+    const res = await dispatch(store, 'DynamoDB_20120810.DescribeContinuousBackups', { TableName: 'orders' } as Record<string, unknown>);
+    expect(res.status).toBe(400);
+    expect((res.body as any).__type).toBe('ValidationException');
   });
 });
