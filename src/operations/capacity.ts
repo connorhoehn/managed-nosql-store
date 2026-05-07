@@ -1,11 +1,12 @@
 import { ValidationException } from '../errors';
-import { Item } from '../types';
+import { Item, TableSchema } from '../types';
 import {
   CapacityManager,
   calculateItemSizeBytes,
   calculateReadRCU,
   calculateWriteWCU,
 } from '../capacity';
+import { projectForGSI } from '../store/ItemStore';
 
 export type Select = 'ALL_ATTRIBUTES' | 'ALL_PROJECTED_ATTRIBUTES' | 'SPECIFIC_ATTRIBUTES' | 'COUNT';
 export type ReturnConsumedCapacity = 'NONE' | 'TOTAL' | 'INDEXES';
@@ -127,6 +128,62 @@ export function buildWriteCapacity(
       const entry = { [indexName]: { CapacityUnits: totalUnits, WriteCapacityUnits: totalUnits } };
       if (isGSI) cc.GlobalSecondaryIndexes = entry;
       else cc.LocalSecondaryIndexes = entry;
+    }
+  }
+
+  return cc;
+}
+
+/**
+ * Build ConsumedCapacity for a write that also propagates to GSIs.
+ * When mode is 'INDEXES', includes per-GSI WCU breakdown and adjusts top-level total.
+ * For 'TOTAL' mode, the top-level CapacityUnits includes GSI costs but no breakdown.
+ */
+export function buildWriteCapacityWithGSIs(
+  mode: ReturnConsumedCapacity | undefined,
+  tableName: string,
+  item: Item,
+  schema: TableSchema,
+): ConsumedCapacity | undefined {
+  if (!mode || mode === 'NONE') return undefined;
+
+  const gsis = schema.gsis ?? [];
+
+  // If no GSIs, fall back to simple logic
+  if (gsis.length === 0) {
+    return buildWriteCapacity(mode, tableName, item);
+  }
+
+  const tableSizeBytes = calculateItemSizeBytes(item);
+  const tableWCU = calculateWriteWCU(tableSizeBytes);
+
+  // Calculate WCU for each GSI based on projected item size
+  let gsiTotalWCU = 0;
+  const gsiBreakdown: Record<string, { CapacityUnits: number; WriteCapacityUnits: number }> = {};
+
+  for (const gsi of gsis) {
+    // Only charge GSI WCU if the item has the GSI hash key (otherwise it won't be indexed)
+    if (!item[gsi.hashKey.name]) continue;
+
+    const projected = projectForGSI(schema, gsi, item);
+    const projectedSize = calculateItemSizeBytes(projected);
+    const gsiWCU = calculateWriteWCU(projectedSize);
+    gsiTotalWCU += gsiWCU;
+    gsiBreakdown[gsi.indexName] = { CapacityUnits: gsiWCU, WriteCapacityUnits: gsiWCU };
+  }
+
+  const totalUnits = tableWCU + gsiTotalWCU;
+
+  const cc: ConsumedCapacity = {
+    TableName: tableName,
+    CapacityUnits: totalUnits,
+    WriteCapacityUnits: totalUnits,
+  };
+
+  if (mode === 'INDEXES') {
+    cc.Table = { CapacityUnits: tableWCU, WriteCapacityUnits: tableWCU };
+    if (Object.keys(gsiBreakdown).length > 0) {
+      cc.GlobalSecondaryIndexes = gsiBreakdown;
     }
   }
 
