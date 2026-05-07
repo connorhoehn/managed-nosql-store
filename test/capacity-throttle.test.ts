@@ -452,6 +452,81 @@ describe('Capacity throttling integration', () => {
     });
   });
 
+  describe('UpdateItem throttling', () => {
+    it('throws ProvisionedThroughputExceededException when WCU exhausted', async () => {
+      // Use a single partition key so all writes go to the same bucket.
+      // Burst capacity for this partition: 300 * 5 = 1500 WCU.
+      // Seed the item to update first (costs 1 WCU from the bucket)
+      await dispatch(store, 'DynamoDB_20120810.PutItem', {
+        TableName: 'TestTable',
+        Item: { pk: { S: 'upd-throttle' }, sk: { S: 'sort' }, counter: { N: '0' } },
+      }, capacityManager);
+
+      // Exhaust the remaining 1499 WCU on the same partition key
+      for (let i = 0; i < 1499; i++) {
+        await dispatch(store, 'DynamoDB_20120810.PutItem', {
+          TableName: 'TestTable',
+          Item: { pk: { S: 'upd-throttle' }, sk: { S: `sk-${i}` } },
+        }, capacityManager);
+      }
+
+      // Next update on the same partition key should be throttled
+      const result = await dispatch(store, 'DynamoDB_20120810.UpdateItem', {
+        TableName: 'TestTable',
+        Key: { pk: { S: 'upd-throttle' }, sk: { S: 'sort' } },
+        UpdateExpression: 'SET counter = counter + :inc',
+        ExpressionAttributeValues: { ':inc': { N: '1' } },
+      }, capacityManager);
+      expect(result.status).toBe(400);
+      expect((result.body as any).__type).toBe('ProvisionedThroughputExceededException');
+    });
+  });
+
+  describe('Scan throttling', () => {
+    let scanStore: ItemStore;
+    let scanManager: CapacityManager;
+
+    beforeEach(async () => {
+      scanStore = new ItemStore();
+      scanStore.createTable({
+        tableName: 'ScanTable',
+        hashKey: { name: 'pk', type: 'S' },
+        sortKey: { name: 'sk', type: 'S' },
+      });
+
+      scanManager = new CapacityManager({ nowFn: () => clock });
+      scanManager.registerTable('ScanTable', {
+        billingMode: 'PROVISIONED',
+        provisionedThroughput: { ReadCapacityUnits: 5, WriteCapacityUnits: 100 },
+      });
+
+      // Seed items
+      for (let i = 0; i < 5; i++) {
+        await dispatch(scanStore, 'DynamoDB_20120810.PutItem', {
+          TableName: 'ScanTable',
+          Item: { pk: { S: `scan-${i}` }, sk: { S: 'sort' }, data: { S: `val-${i}` } },
+        }, scanManager);
+      }
+    });
+
+    it('Scan is throttled when RCU exhausted', async () => {
+      // Exhaust RCU burst: 300 * 5 = 1500 RCU
+      for (let i = 0; i < 1500; i++) {
+        await dispatch(scanStore, 'DynamoDB_20120810.GetItem', {
+          TableName: 'ScanTable',
+          Key: { pk: { S: 'scan-0' }, sk: { S: 'sort' } },
+        }, scanManager);
+      }
+
+      // Scan should be throttled
+      const result = await dispatch(scanStore, 'DynamoDB_20120810.Scan', {
+        TableName: 'ScanTable',
+      }, scanManager);
+      expect(result.status).toBe(400);
+      expect((result.body as any).__type).toBe('ProvisionedThroughputExceededException');
+    });
+  });
+
   describe('Query and Scan throttling', () => {
     let queryStore: ItemStore;
     let queryManager: CapacityManager;
@@ -513,6 +588,151 @@ describe('Capacity throttling integration', () => {
       expect(body.ConsumedCapacity).toBeDefined();
       expect(body.ConsumedCapacity.TableName).toBe('QueryTable');
       expect(body.ConsumedCapacity.ReadCapacityUnits).toBeGreaterThanOrEqual(1);
+    });
+  });
+
+  describe('PAY_PER_REQUEST tables never reject', () => {
+    let onDemandManager: CapacityManager;
+
+    beforeEach(() => {
+      onDemandManager = new CapacityManager({ nowFn: () => clock });
+      onDemandManager.registerTable('TestTable', { billingMode: 'PAY_PER_REQUEST' });
+    });
+
+    it('GetItem never throttles in PAY_PER_REQUEST mode', async () => {
+      // Put an item to read
+      await dispatch(store, 'DynamoDB_20120810.PutItem', {
+        TableName: 'TestTable',
+        Item: { pk: { S: 'ondemand-read' }, sk: { S: 'sort' }, data: { S: 'value' } },
+      }, onDemandManager);
+
+      // Read it many times - should never fail
+      for (let i = 0; i < 2000; i++) {
+        const result = await dispatch(store, 'DynamoDB_20120810.GetItem', {
+          TableName: 'TestTable',
+          Key: { pk: { S: 'ondemand-read' }, sk: { S: 'sort' } },
+        }, onDemandManager);
+        expect(result.status).toBe(200);
+      }
+    });
+
+    it('UpdateItem never throttles in PAY_PER_REQUEST mode', async () => {
+      await dispatch(store, 'DynamoDB_20120810.PutItem', {
+        TableName: 'TestTable',
+        Item: { pk: { S: 'ondemand-upd' }, sk: { S: 'sort' }, counter: { N: '0' } },
+      }, onDemandManager);
+
+      for (let i = 0; i < 2000; i++) {
+        const result = await dispatch(store, 'DynamoDB_20120810.UpdateItem', {
+          TableName: 'TestTable',
+          Key: { pk: { S: 'ondemand-upd' }, sk: { S: 'sort' } },
+          UpdateExpression: 'SET counter = counter + :inc',
+          ExpressionAttributeValues: { ':inc': { N: '1' } },
+        }, onDemandManager);
+        expect(result.status).toBe(200);
+      }
+    });
+
+    it('DeleteItem never throttles in PAY_PER_REQUEST mode', async () => {
+      for (let i = 0; i < 2000; i++) {
+        const result = await dispatch(store, 'DynamoDB_20120810.DeleteItem', {
+          TableName: 'TestTable',
+          Key: { pk: { S: `del-${i}` }, sk: { S: 'sort' } },
+        }, onDemandManager);
+        expect(result.status).toBe(200);
+      }
+    });
+
+    it('Query never throttles in PAY_PER_REQUEST mode', async () => {
+      // Seed some items
+      for (let i = 0; i < 10; i++) {
+        await dispatch(store, 'DynamoDB_20120810.PutItem', {
+          TableName: 'TestTable',
+          Item: { pk: { S: 'ondemand-query' }, sk: { S: `sk-${i}` } },
+        }, onDemandManager);
+      }
+
+      for (let i = 0; i < 500; i++) {
+        const result = await dispatch(store, 'DynamoDB_20120810.Query', {
+          TableName: 'TestTable',
+          KeyConditionExpression: 'pk = :pk',
+          ExpressionAttributeValues: { ':pk': { S: 'ondemand-query' } },
+        }, onDemandManager);
+        expect(result.status).toBe(200);
+      }
+    });
+
+    it('Scan never throttles in PAY_PER_REQUEST mode', async () => {
+      for (let i = 0; i < 500; i++) {
+        const result = await dispatch(store, 'DynamoDB_20120810.Scan', {
+          TableName: 'TestTable',
+        }, onDemandManager);
+        expect(result.status).toBe(200);
+      }
+    });
+  });
+
+  describe('Burst capacity (300s accumulation)', () => {
+    it('table starts with 300s of accumulated burst capacity per partition', async () => {
+      // A single partition gets 5 WCU with 300s burst = 1500 WCU available
+      // All writes use the same partition key to target one bucket
+      let successes = 0;
+      for (let i = 0; i < 1500; i++) {
+        const result = await dispatch(store, 'DynamoDB_20120810.PutItem', {
+          TableName: 'TestTable',
+          Item: { pk: { S: 'burst-pk' }, sk: { S: `sk-${i}` } },
+        }, capacityManager);
+        if (result.status === 200) successes++;
+        else break;
+      }
+      expect(successes).toBe(1500);
+
+      // 1501st write on the same partition should fail
+      const failResult = await dispatch(store, 'DynamoDB_20120810.PutItem', {
+        TableName: 'TestTable',
+        Item: { pk: { S: 'burst-pk' }, sk: { S: 'overflow' } },
+      }, capacityManager);
+      expect(failResult.status).toBe(400);
+      expect((failResult.body as any).__type).toBe('ProvisionedThroughputExceededException');
+    });
+
+    it('burst capacity accumulates over idle time', async () => {
+      // Exhaust all burst capacity on a single partition
+      for (let i = 0; i < 1500; i++) {
+        await dispatch(store, 'DynamoDB_20120810.PutItem', {
+          TableName: 'TestTable',
+          Item: { pk: { S: 'burst-pk' }, sk: { S: `sk-${i}` } },
+        }, capacityManager);
+      }
+
+      // Confirm throttled
+      let result = await dispatch(store, 'DynamoDB_20120810.PutItem', {
+        TableName: 'TestTable',
+        Item: { pk: { S: 'burst-pk' }, sk: { S: 'check-throttled' } },
+      }, capacityManager);
+      expect(result.status).toBe(400);
+
+      // Advance clock by 10 seconds (should accumulate 50 WCU = 10s * 5 WCU/s)
+      clock += 10000;
+
+      // Now we should be able to write 50 items (one WCU each) on same partition
+      let successCount = 0;
+      for (let i = 0; i < 50; i++) {
+        result = await dispatch(store, 'DynamoDB_20120810.PutItem', {
+          TableName: 'TestTable',
+          Item: { pk: { S: 'burst-pk' }, sk: { S: `refill-${i}` } },
+        }, capacityManager);
+        if (result.status === 200) successCount++;
+        else break;
+      }
+      expect(successCount).toBe(50);
+
+      // 51st should fail (bucket exhausted again)
+      result = await dispatch(store, 'DynamoDB_20120810.PutItem', {
+        TableName: 'TestTable',
+        Item: { pk: { S: 'burst-pk' }, sk: { S: 'refill-overflow' } },
+      }, capacityManager);
+      expect(result.status).toBe(400);
     });
   });
 });
