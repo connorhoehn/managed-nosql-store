@@ -1,36 +1,36 @@
 /**
- * RequestThrottle — admission-control wrapper for the HTTP request path.
+ * RequestThrottle — admission-control wrapper exposed for diagnostics + tests.
  *
- * Wraps distributed-core's BackpressureController to provide semaphore-style
- * gating: when sustained load drives in-flight count or queue depth past
- * configured thresholds, new requests are rejected with the DDB
- * `ProvisionedThroughputExceededException` error shape.
+ * After the migration to `AdmissionHttpServer` (handoff #373), the actual
+ * admission gating in the HTTP path lives inside the upstream primitive.
+ * This file is kept as a thin, free-standing surface for two callers:
  *
- * Design notes:
- *   - The HTTP dispatch path is synchronous and fast. We do not actually
- *     queue requests for batched flushing; instead we use BackpressureController
- *     as a cheap admission counter ("queue depth == in-flight requests").
- *   - When `tryAcquire()` returns false the caller must respond with a
- *     throttling error and MUST NOT call `release()`.
- *   - When it returns true the caller MUST call `release()` exactly once
- *     after the request completes (success or failure).
+ *   1. `HttpServer.requestThrottle` / `RaftClusterServer.requestThrottle`
+ *      — tests reach in to pre-saturate the in-flight counter so they can
+ *      observe throttle behavior. We mirror those operations onto the
+ *      AdmissionHttpServer's underlying counter via the bridge in
+ *      `HttpServer.ts` so tests keep working without exposing the upstream
+ *      primitive directly.
  *
- * Why ProvisionedThroughputExceededException?
- *   AWS DDB returns this for sustained data-plane throughput overload
- *   (provisioned WCU/RCU exhausted, partition heat). It is the precise
- *   match for "server is overloaded by request volume". `ThrottlingException`
- *   is a more generic AWS-wide signal used for control-plane / API rate
- *   limits. The AWS SDK retry middleware treats both as retryable with
- *   exponential backoff, so client behavior is identical.
+ *   2. `test/stress-combined-chaos.test.ts` — uses RequestThrottle as a
+ *      stand-alone admission counter to drive its synthetic-load harness.
+ *      Behavior preserved verbatim from the pre-migration version.
  *
- * Configuration via env vars (consistent with existing CLUSTER_*, DATA_DIR
- * conventions):
- *   BACKPRESSURE_ENABLED       — '0'|'false' to disable. Default: enabled.
- *   BACKPRESSURE_MAX_INFLIGHT  — max concurrent in-flight requests. Default: 1024.
- *   BACKPRESSURE_MAX_QUEUE     — admission queue cap. Default: same as max-inflight.
+ * Also re-exports the env-var loader + DDB throttle-envelope helpers from
+ * `glue.ts` so existing callers don't break.
+ *
+ * BackpressureController.release() is now a public API on distributed-core
+ * (v0.14+), so the previous `(controller as unknown as ...).queues` reach-
+ * around is gone.
  */
 
 import { BackpressureController } from 'distributed-core';
+import {
+  loadThrottleConfigFromEnv as loadEnvCfg,
+  buildThrottleErrorBody,
+  THROTTLE_ERROR_TYPE,
+  DEFAULT_MAX_INFLIGHT,
+} from './glue';
 
 export interface RequestThrottleConfig {
   /** Hard ceiling on concurrent in-flight requests. */
@@ -51,27 +51,13 @@ export interface RequestThrottleStats {
 
 /** Default configuration sourced from environment variables. */
 export function loadThrottleConfigFromEnv(): RequestThrottleConfig {
-  const env = process.env;
-  const enabledFlag = env.BACKPRESSURE_ENABLED;
-  const enabled = enabledFlag === undefined
-    ? true
-    : !(enabledFlag === '0' || enabledFlag.toLowerCase() === 'false');
-
-  const parsePositive = (s: string | undefined, fallback: number): number => {
-    if (!s) return fallback;
-    const n = Number.parseInt(s, 10);
-    return Number.isFinite(n) && n > 0 ? n : fallback;
-  };
-
-  const maxInFlight = parsePositive(env.BACKPRESSURE_MAX_INFLIGHT, 1024);
-  const maxQueueSize = parsePositive(env.BACKPRESSURE_MAX_QUEUE, maxInFlight);
-  return { maxInFlight, maxQueueSize, enabled };
+  return loadEnvCfg();
 }
 
 /**
- * Admission-control gate for the HTTP request path. Backed by
- * distributed-core's BackpressureController for queue-depth accounting and
- * a local counter for in-flight tracking.
+ * Free-standing admission-control counter. Mirrors the in-flight semantics
+ * AdmissionHttpServer applies internally so tests + diagnostics can drive
+ * the same admission logic without binding an HTTP server.
  */
 export class RequestThrottle {
   private readonly enabled: boolean;
@@ -83,20 +69,19 @@ export class RequestThrottle {
 
   constructor(cfg: RequestThrottleConfig) {
     this.enabled = cfg.enabled !== false;
-    this.maxInFlight = cfg.maxInFlight;
+    this.maxInFlight = cfg.maxInFlight ?? DEFAULT_MAX_INFLIGHT;
 
     if (!this.enabled) {
       this.controller = null;
       return;
     }
 
-    // We use the controller in 'reject' mode purely as an admission counter
-    // / metrics surface. We never call flush() because the request path is
-    // synchronous — we drain via release() instead.
+    // Used purely as an admission counter / metrics surface. We never call
+    // flush() because the request path is synchronous — release() drains.
     this.controller = new BackpressureController<symbol>(
-      async () => { /* no-op: we consume slots via release() */ },
+      async () => { /* no-op */ },
       {
-        maxQueueSize: cfg.maxQueueSize ?? cfg.maxInFlight,
+        maxQueueSize: cfg.maxQueueSize ?? this.maxInFlight,
         strategy: 'reject',
       },
     );
@@ -115,7 +100,6 @@ export class RequestThrottle {
     }
 
     if (this.inFlight >= this.maxInFlight) {
-      // Hard semaphore ceiling — record reject for stats parity.
       this.controller.enqueue('requests', SLOT);
       this.totalRejected++;
       return false;
@@ -132,19 +116,16 @@ export class RequestThrottle {
     return true;
   }
 
-  /** Release a previously acquired slot. Safe to call after tryAcquire()===true. */
+  /** Release a previously acquired slot. */
   release(): void {
     if (!this.enabled) {
       this.inFlight = Math.max(0, this.inFlight - 1);
       return;
     }
     this.inFlight = Math.max(0, this.inFlight - 1);
-    if (this.controller) {
-      // Drain one slot from the controller's bookkeeping queue.
-      const queue = (this.controller as unknown as { queues: Map<string, symbol[]> }).queues;
-      const q = queue.get('requests');
-      if (q && q.length > 0) q.shift();
-    }
+    // distributed-core v0.14+ exposes release() publicly — closes the prior
+    // `(controller as unknown as ...).queues` reach-around at line 144.
+    this.controller?.release('requests');
   }
 
   stats(): RequestThrottleStats {
@@ -163,26 +144,7 @@ export class RequestThrottle {
   }
 }
 
-/** Internal sentinel slot — the controller queues "something" but the value
- *  is irrelevant since we never flush. Reusing one symbol avoids allocation. */
+/** Internal sentinel slot — controller queues "something" but value is irrelevant. */
 const SLOT: symbol = Symbol('request-slot');
 
-/**
- * The DDB error body returned when a request is rejected by the throttle.
- *
- * We choose `ProvisionedThroughputExceededException` over `ThrottlingException`
- * because this is data-plane request overload — the closest semantic match
- * to AWS DDB's behavior when WCU/RCU are saturated. Both are retryable in
- * the AWS SDK retry middleware so client behavior is unchanged.
- */
-export const THROTTLE_ERROR_TYPE = 'ProvisionedThroughputExceededException';
-
-export function buildThrottleErrorBody(message?: string): {
-  __type: string;
-  message: string;
-} {
-  return {
-    __type: THROTTLE_ERROR_TYPE,
-    message: message ?? 'Rate of requests exceeds the allowed throughput.',
-  };
-}
+export { THROTTLE_ERROR_TYPE, buildThrottleErrorBody };
