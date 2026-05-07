@@ -343,7 +343,7 @@ export class RaftClusterServer {
           }),
           lsis: [],
         });
-        return { status: 200, body: { TableDescription: { TableName: b.TableName, TableStatus: 'ACTIVE' } } };
+        return { status: 200, body: { TableDescription: { TableName: b.TableName, TableStatus: 'CREATING' } } };
       }
 
       case 'DeleteTable': {

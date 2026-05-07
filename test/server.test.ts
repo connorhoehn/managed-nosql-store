@@ -41,7 +41,7 @@ beforeAll(async () => {
 afterAll(async () => { await server.stop(); });
 
 describe('DDB wire protocol server', () => {
-  it('CreateTable returns ACTIVE', async () => {
+  it('CreateTable returns CREATING', async () => {
     const res = await ddbPost('CreateTable', {
       TableName: 'users',
       KeySchema: [{ AttributeName: 'userId', KeyType: 'HASH' }],
@@ -49,7 +49,7 @@ describe('DDB wire protocol server', () => {
       BillingMode: 'PAY_PER_REQUEST',
     });
     expect(res.status).toBe(200);
-    expect(res.data.TableDescription.TableStatus).toBe('ACTIVE');
+    expect(res.data.TableDescription.TableStatus).toBe('CREATING');
   });
 
   it('ListTables returns created table', async () => {
@@ -150,5 +150,55 @@ describe('DDB wire protocol server', () => {
     expect(res.data.AccountMaxWriteCapacityUnits).toBe(80000);
     expect(res.data.TableMaxReadCapacityUnits).toBe(40000);
     expect(res.data.TableMaxWriteCapacityUnits).toBe(40000);
+  });
+
+  it('table lifecycle: CreateTable→CREATING, DescribeTable→ACTIVE', async () => {
+    const create = await ddbPost('CreateTable', {
+      TableName: 'lifecycle-test',
+      KeySchema: [{ AttributeName: 'pk', KeyType: 'HASH' }],
+      AttributeDefinitions: [{ AttributeName: 'pk', AttributeType: 'S' }],
+      BillingMode: 'PAY_PER_REQUEST',
+    });
+    expect(create.data.TableDescription.TableStatus).toBe('CREATING');
+
+    const describe = await ddbPost('DescribeTable', { TableName: 'lifecycle-test' });
+    expect(describe.data.Table.TableStatus).toBe('ACTIVE');
+  });
+
+  it('table lifecycle: UpdateTable returns UPDATING', async () => {
+    await ddbPost('CreateTable', {
+      TableName: 'lifecycle-update',
+      KeySchema: [{ AttributeName: 'pk', KeyType: 'HASH' }],
+      AttributeDefinitions: [{ AttributeName: 'pk', AttributeType: 'S' }, { AttributeName: 'gk', AttributeType: 'S' }],
+      BillingMode: 'PAY_PER_REQUEST',
+    });
+
+    const update = await ddbPost('UpdateTable', {
+      TableName: 'lifecycle-update',
+      GlobalSecondaryIndexUpdates: [{
+        Create: {
+          IndexName: 'gsi-lifecycle',
+          KeySchema: [{ AttributeName: 'gk', KeyType: 'HASH' }],
+          Projection: { ProjectionType: 'ALL' },
+        },
+      }],
+      AttributeDefinitions: [{ AttributeName: 'gk', AttributeType: 'S' }],
+    });
+    expect(update.data.TableDescription.TableStatus).toBe('UPDATING');
+
+    const describe = await ddbPost('DescribeTable', { TableName: 'lifecycle-update' });
+    expect(describe.data.Table.TableStatus).toBe('ACTIVE');
+  });
+
+  it('table lifecycle: DeleteTable returns DELETING', async () => {
+    await ddbPost('CreateTable', {
+      TableName: 'lifecycle-delete',
+      KeySchema: [{ AttributeName: 'pk', KeyType: 'HASH' }],
+      AttributeDefinitions: [{ AttributeName: 'pk', AttributeType: 'S' }],
+      BillingMode: 'PAY_PER_REQUEST',
+    });
+
+    const del = await ddbPost('DeleteTable', { TableName: 'lifecycle-delete' });
+    expect(del.data.TableDescription.TableStatus).toBe('DELETING');
   });
 });

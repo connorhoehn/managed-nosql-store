@@ -123,7 +123,7 @@ describe('CreateTable — response shape', () => {
     expect(res.status).toBe(200);
     expect(res.body).toHaveProperty('TableDescription');
     expect(res.body.TableDescription).toHaveProperty('TableName', 'parity-shape-test');
-    expect(res.body.TableDescription).toHaveProperty('TableStatus', 'ACTIVE');
+    expect(res.body.TableDescription).toHaveProperty('TableStatus', 'CREATING');
   });
 
   it('error on duplicate table has __type and message', async () => {
@@ -897,7 +897,7 @@ describe('UpdateTable — response shape', () => {
     expect(res.status).toBe(200);
     expect(res.body).toHaveProperty('TableDescription');
     expect(res.body.TableDescription).toHaveProperty('TableName', 'parity-main');
-    expect(res.body.TableDescription).toHaveProperty('TableStatus', 'ACTIVE');
+    expect(res.body.TableDescription).toHaveProperty('TableStatus', 'UPDATING');
     expect(res.body.TableDescription).toHaveProperty('KeySchema');
   });
 
