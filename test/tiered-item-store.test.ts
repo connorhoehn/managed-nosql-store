@@ -3,7 +3,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
 import { TieredItemStore, TieringConfig } from '../src/store/TieredItemStore';
-import { LRUCache } from '../src/store/LRUCache';
+import { LRUCache } from 'distributed-core';
 import { FileItemStore } from '../src/store/FileItemStore';
 import { Item, TableSchema } from '../src/types';
 

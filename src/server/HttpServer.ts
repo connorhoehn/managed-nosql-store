@@ -50,7 +50,7 @@ import { ValidationException } from '../errors';
 import { CapacityManager } from '../capacity';
 import { GlobalTableManager } from '../cluster/GlobalTables';
 import { CrossPartitionTransactionCoordinator } from '../cluster/CrossPartitionTransaction';
-import { ContinuousBackupsManager } from '../cluster/ContinuousBackupsManager';
+import { ContinuousBackupsManager } from 'distributed-core';
 
 export interface HttpServerOptions {
   port?: number;

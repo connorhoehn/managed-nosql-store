@@ -46,7 +46,7 @@ import {
 import { executeStatement, batchExecuteStatement, executeTransaction } from '../operations/partiql';
 import { GlobalTableManager, GlobalTablesError } from '../cluster/GlobalTables';
 import { CrossPartitionTransactionCoordinator } from '../cluster/CrossPartitionTransaction';
-import { ContinuousBackupsManager } from '../cluster/ContinuousBackupsManager';
+import { ContinuousBackupsManager } from 'distributed-core';
 
 function mapError(err: unknown): { status: number; body: object } {
   if (err instanceof ItemCollectionSizeLimitExceededException) {

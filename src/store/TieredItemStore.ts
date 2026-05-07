@@ -19,7 +19,7 @@
 import { AttributeValue, Item, Key, TableSchema, GSISchema } from '../types';
 import { ResourceNotFoundException, ResourceInUseException, ValidationException } from '../errors';
 import { StreamManager } from '../streams/StreamManager';
-import { LRUCache } from './LRUCache';
+import { LRUCache } from 'distributed-core';
 import { FileItemStore } from './FileItemStore';
 import { WriteObserver } from './ItemStore';
 

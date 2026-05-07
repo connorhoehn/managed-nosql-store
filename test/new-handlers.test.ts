@@ -4,7 +4,7 @@ import { HttpServer } from '../src/server/HttpServer';
 import { ItemStore } from '../src/store/ItemStore';
 import { GlobalTableManager } from '../src/cluster/GlobalTables';
 import { CrossPartitionTransactionCoordinator } from '../src/cluster/CrossPartitionTransaction';
-import { ContinuousBackupsManager } from '../src/cluster/ContinuousBackupsManager';
+import { ContinuousBackupsManager } from 'distributed-core';
 
 // ─── Test Helpers ────────────────────────────────────────────────────────────
 
