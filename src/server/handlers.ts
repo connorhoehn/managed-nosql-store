@@ -44,6 +44,9 @@ import {
   buildWriteCapacity,
 } from '../operations/capacity';
 import { executeStatement, batchExecuteStatement, executeTransaction } from '../operations/partiql';
+import { GlobalTableManager, GlobalTablesError } from '../cluster/GlobalTables';
+import { CrossPartitionTransactionCoordinator } from '../cluster/CrossPartitionTransaction';
+import { ContinuousBackupsManager } from '../cluster/ContinuousBackupsManager';
 
 function mapError(err: unknown): { status: number; body: object } {
   if (err instanceof ItemCollectionSizeLimitExceededException) {
@@ -67,10 +70,20 @@ function mapError(err: unknown): { status: number; body: object } {
   if (err instanceof ValidationException) {
     return { status: 400, body: { __type: 'ValidationException', message: (err as Error).message } };
   }
+  if (err instanceof GlobalTablesError) {
+    return { status: 400, body: { __type: (err as GlobalTablesError).code, message: (err as Error).message } };
+  }
   return { status: 500, body: { __type: 'InternalServerError', message: String(err) } };
 }
 
-type Handler = (store: ItemStore, body: Record<string, unknown>, capacityManager?: CapacityManager) => Promise<object>;
+export interface DispatchContext {
+  capacityManager?: CapacityManager;
+  globalTableManager?: GlobalTableManager;
+  crossPartitionCoordinator?: CrossPartitionTransactionCoordinator;
+  continuousBackupsManager?: ContinuousBackupsManager;
+}
+
+type Handler = (store: ItemStore, body: Record<string, unknown>, capacityManager?: CapacityManager, ctx?: DispatchContext) => Promise<object>;
 
 /**
  * Extract a partition key string from an Item or Key for capacity tracking.
@@ -635,7 +648,7 @@ async function handleBatchWriteItem(store: ItemStore, body: Record<string, unkno
   return resp;
 }
 
-async function handleTransactWriteItems(store: ItemStore, body: Record<string, unknown>, capacityManager?: CapacityManager): Promise<object> {
+async function handleTransactWriteItems(store: ItemStore, body: Record<string, unknown>, capacityManager?: CapacityManager, ctx?: DispatchContext): Promise<object> {
   const b = body as any;
   if (b.TransactItems !== undefined && !Array.isArray(b.TransactItems)) {
     throw new ValidationException('TransactItems must be an array');
@@ -710,7 +723,15 @@ async function handleTransactWriteItems(store: ItemStore, body: Record<string, u
     }
   }
 
-  await transactWriteItems(store, { transactItems, clientRequestToken: b.ClientRequestToken });
+  // If a cross-partition coordinator is available and the transaction spans
+  // multiple partitions, use the Calvin-style coordinator for deterministic
+  // cross-partition application.
+  const coordinator = ctx?.crossPartitionCoordinator;
+  if (coordinator && coordinator.needsCrossPartition(transactItems)) {
+    await coordinator.execute(transactItems);
+  } else {
+    await transactWriteItems(store, { transactItems, clientRequestToken: b.ClientRequestToken });
+  }
 
   const resp: Record<string, unknown> = {};
   if (returnConsumedCapacity && returnConsumedCapacity !== 'NONE') {
@@ -975,6 +996,159 @@ async function handleExecuteTransaction(store: ItemStore, body: Record<string, u
   });
 }
 
+// ─── Global Tables Handlers ─────────────────────────────────────────────────
+
+async function handleCreateGlobalTable(_store: ItemStore, body: Record<string, unknown>, _capacityManager?: CapacityManager, ctx?: DispatchContext): Promise<object> {
+  const b = body as any;
+  if (!ctx?.globalTableManager) {
+    throw new ValidationException('Global Tables not configured on this server');
+  }
+  if (typeof b.GlobalTableName !== 'string' || b.GlobalTableName.length === 0) {
+    throw new ValidationException('GlobalTableName must be a non-empty string');
+  }
+  if (!Array.isArray(b.ReplicationGroup) || b.ReplicationGroup.length === 0) {
+    throw new ValidationException('ReplicationGroup must be a non-empty array');
+  }
+  const description = await ctx.globalTableManager.createGlobalTable({
+    globalTableName: b.GlobalTableName,
+    replicationGroup: b.ReplicationGroup.map((r: any) => ({ regionName: r.RegionName })),
+  });
+  return {
+    GlobalTableDescription: {
+      GlobalTableName: description.globalTableName,
+      GlobalTableStatus: description.globalTableStatus,
+      ReplicationGroup: description.replicationGroup.map(r => ({
+        RegionName: r.regionName,
+        ReplicaStatus: r.replicaStatus,
+      })),
+      CreationDateTime: description.creationDateTime / 1000,
+    },
+  };
+}
+
+async function handleUpdateGlobalTable(_store: ItemStore, body: Record<string, unknown>, _capacityManager?: CapacityManager, ctx?: DispatchContext): Promise<object> {
+  const b = body as any;
+  if (!ctx?.globalTableManager) {
+    throw new ValidationException('Global Tables not configured on this server');
+  }
+  if (typeof b.GlobalTableName !== 'string' || b.GlobalTableName.length === 0) {
+    throw new ValidationException('GlobalTableName must be a non-empty string');
+  }
+  if (!Array.isArray(b.ReplicaUpdates) || b.ReplicaUpdates.length === 0) {
+    throw new ValidationException('ReplicaUpdates must be a non-empty array');
+  }
+  const replicaUpdates = b.ReplicaUpdates.map((u: any) => {
+    if (u.Create) return { Create: { regionName: u.Create.RegionName } };
+    if (u.Delete) return { Delete: { regionName: u.Delete.RegionName } };
+    throw new ValidationException('ReplicaUpdate must contain Create or Delete');
+  });
+  const description = await ctx.globalTableManager.updateGlobalTable({
+    globalTableName: b.GlobalTableName,
+    replicaUpdates,
+  });
+  return {
+    GlobalTableDescription: {
+      GlobalTableName: description.globalTableName,
+      GlobalTableStatus: description.globalTableStatus,
+      ReplicationGroup: description.replicationGroup.map(r => ({
+        RegionName: r.regionName,
+        ReplicaStatus: r.replicaStatus,
+      })),
+      CreationDateTime: description.creationDateTime / 1000,
+    },
+  };
+}
+
+async function handleDescribeGlobalTable(_store: ItemStore, body: Record<string, unknown>, _capacityManager?: CapacityManager, ctx?: DispatchContext): Promise<object> {
+  const b = body as any;
+  if (!ctx?.globalTableManager) {
+    throw new ValidationException('Global Tables not configured on this server');
+  }
+  if (typeof b.GlobalTableName !== 'string' || b.GlobalTableName.length === 0) {
+    throw new ValidationException('GlobalTableName must be a non-empty string');
+  }
+  const description = ctx.globalTableManager.describeGlobalTable(b.GlobalTableName);
+  return {
+    GlobalTableDescription: {
+      GlobalTableName: description.globalTableName,
+      GlobalTableStatus: description.globalTableStatus,
+      ReplicationGroup: description.replicationGroup.map(r => ({
+        RegionName: r.regionName,
+        ReplicaStatus: r.replicaStatus,
+      })),
+      CreationDateTime: description.creationDateTime / 1000,
+    },
+  };
+}
+
+async function handleListGlobalTables(_store: ItemStore, body: Record<string, unknown>, _capacityManager?: CapacityManager, ctx?: DispatchContext): Promise<object> {
+  if (!ctx?.globalTableManager) {
+    throw new ValidationException('Global Tables not configured on this server');
+  }
+  const b = body as any;
+  const tables = ctx.globalTableManager.listGlobalTables();
+  let result = tables.map(t => ({
+    GlobalTableName: t.globalTableName,
+    ReplicationGroup: t.replicationGroup.map(r => ({ RegionName: r.regionName })),
+  }));
+  // Support optional RegionName filter and Limit
+  if (b.RegionName) {
+    result = result.filter(t => t.ReplicationGroup.some((r: any) => r.RegionName === b.RegionName));
+  }
+  if (b.Limit && typeof b.Limit === 'number') {
+    result = result.slice(0, b.Limit);
+  }
+  return { GlobalTables: result };
+}
+
+// ─── Continuous Backups (PITR) Handlers ─────────────────────────────────────
+
+async function handleDescribeContinuousBackups(_store: ItemStore, body: Record<string, unknown>, _capacityManager?: CapacityManager, ctx?: DispatchContext): Promise<object> {
+  const b = body as any;
+  if (!ctx?.continuousBackupsManager) {
+    throw new ValidationException('Continuous Backups not configured on this server');
+  }
+  validateTableName(b.TableName);
+  const status = ctx.continuousBackupsManager.getStatus(b.TableName);
+  return {
+    ContinuousBackupsDescription: {
+      ContinuousBackupsStatus: status.enabled ? 'ENABLED' : 'DISABLED',
+      PointInTimeRecoveryDescription: {
+        PointInTimeRecoveryStatus: status.enabled ? 'ENABLED' : 'DISABLED',
+        ...(status.earliestRestorableDateTime ? { EarliestRestorableDateTime: status.earliestRestorableDateTime / 1000 } : {}),
+        ...(status.latestRestorableDateTime ? { LatestRestorableDateTime: status.latestRestorableDateTime / 1000 } : {}),
+      },
+    },
+  };
+}
+
+async function handleUpdateContinuousBackups(_store: ItemStore, body: Record<string, unknown>, _capacityManager?: CapacityManager, ctx?: DispatchContext): Promise<object> {
+  const b = body as any;
+  if (!ctx?.continuousBackupsManager) {
+    throw new ValidationException('Continuous Backups not configured on this server');
+  }
+  validateTableName(b.TableName);
+  if (!b.PointInTimeRecoverySpecification || typeof b.PointInTimeRecoverySpecification !== 'object') {
+    throw new ValidationException('PointInTimeRecoverySpecification is required');
+  }
+  if (typeof b.PointInTimeRecoverySpecification.PointInTimeRecoveryEnabled !== 'boolean') {
+    throw new ValidationException('PointInTimeRecoverySpecification.PointInTimeRecoveryEnabled must be a boolean');
+  }
+  const enabled: boolean = b.PointInTimeRecoverySpecification.PointInTimeRecoveryEnabled;
+  ctx.continuousBackupsManager.setEnabled(b.TableName, enabled);
+  const status = ctx.continuousBackupsManager.getStatus(b.TableName);
+  return {
+    ContinuousBackupsDescription: {
+      ContinuousBackupsStatus: status.enabled ? 'ENABLED' : 'DISABLED',
+      PointInTimeRecoveryDescription: {
+        PointInTimeRecoveryStatus: status.enabled ? 'ENABLED' : 'DISABLED',
+        ...(status.earliestRestorableDateTime ? { EarliestRestorableDateTime: status.earliestRestorableDateTime / 1000 } : {}),
+        ...(status.latestRestorableDateTime ? { LatestRestorableDateTime: status.latestRestorableDateTime / 1000 } : {}),
+      },
+    },
+  };
+}
+
 const HANDLERS: Record<string, Handler> = {
   CreateTable: handleCreateTable,
   PutItem: handlePutItem,
@@ -1009,14 +1183,32 @@ const HANDLERS: Record<string, Handler> = {
   ExecuteStatement: handleExecuteStatement,
   BatchExecuteStatement: handleBatchExecuteStatement,
   ExecuteTransaction: handleExecuteTransaction,
+  CreateGlobalTable: handleCreateGlobalTable,
+  UpdateGlobalTable: handleUpdateGlobalTable,
+  DescribeGlobalTable: handleDescribeGlobalTable,
+  ListGlobalTables: handleListGlobalTables,
+  DescribeContinuousBackups: handleDescribeContinuousBackups,
+  UpdateContinuousBackups: handleUpdateContinuousBackups,
 };
 
-export async function dispatch(store: ItemStore, target: string, body: Record<string, unknown>, capacityManager?: CapacityManager): Promise<{ status: number; body: object }> {
+export async function dispatch(store: ItemStore, target: string, body: Record<string, unknown>, capacityManagerOrCtx?: CapacityManager | DispatchContext): Promise<{ status: number; body: object }> {
   const opName = target.split('.').pop() ?? '';
   const handler = HANDLERS[opName];
   if (!handler) return { status: 400, body: { __type: 'UnknownOperationException', message: `Unknown operation: ${opName}` } };
+
+  // Support both legacy (capacityManager) and new (DispatchContext) calling conventions
+  let capacityManager: CapacityManager | undefined;
+  let ctx: DispatchContext | undefined;
+  if (capacityManagerOrCtx instanceof CapacityManager) {
+    capacityManager = capacityManagerOrCtx;
+    ctx = { capacityManager };
+  } else if (capacityManagerOrCtx && typeof capacityManagerOrCtx === 'object') {
+    ctx = capacityManagerOrCtx as DispatchContext;
+    capacityManager = ctx.capacityManager;
+  }
+
   try {
-    return { status: 200, body: await handler(store, body, capacityManager) };
+    return { status: 200, body: await handler(store, body, capacityManager, ctx) };
   } catch (err) {
     return mapError(err);
   }

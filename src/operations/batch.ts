@@ -4,7 +4,6 @@ import { getItem } from './get-item';
 import { putItem } from './put-item';
 import { deleteItem } from './delete-item';
 import { ValidationException } from '../errors';
-import { checkItemCollectionSize } from './item-collection';
 
 // -- BatchGetItem --
 

@@ -43,6 +43,7 @@ import type {
 import { ItemStore } from '../store/ItemStore';
 import type { Item, Key } from '../types';
 import type { QuorumReplicationOptions } from './ReplicationConfig';
+import { ReadRepairManager, CapturingAggregator } from './ReadRepairManager';
 
 // ─── Quorum Operation Types ──────────────────────────────────────────────────
 
@@ -202,6 +203,11 @@ export interface QuorumReplicationLayerConfig {
    * In production, this should send RPCs to peer nodes.
    */
   replicaTransport?: ReplicaTransport;
+  /**
+   * Enable inline read repair. When true, quorum reads will asynchronously
+   * write the freshest value back to stale replicas. Default: true.
+   */
+  readRepairEnabled?: boolean;
 }
 
 /**
@@ -225,6 +231,8 @@ export class QuorumReplicationLayer {
   private handoffQueue: HintedHandoffQueue | null = null;
   private started = false;
   private drainInterval: ReturnType<typeof setInterval> | null = null;
+  private readRepairManager: ReadRepairManager | null = null;
+  private capturingAggregator: CapturingAggregator | null = null;
 
   constructor(config: QuorumReplicationLayerConfig) {
     this.nodeId = config.nodeId;
@@ -232,6 +240,14 @@ export class QuorumReplicationLayer {
     this.options = config.quorumOptions;
     this.store = config.store ?? new ItemStore();
     this.transport = config.replicaTransport ?? new InProcessReplicaTransport();
+
+    // Initialize read repair if enabled (default: true)
+    const readRepairEnabled = config.readRepairEnabled ?? true;
+    if (readRepairEnabled) {
+      this.readRepairManager = new ReadRepairManager(this.transport, this.nodeId, {
+        enabled: true,
+      });
+    }
   }
 
   /**
@@ -266,13 +282,15 @@ export class QuorumReplicationLayer {
       return this.transport.send(replica, req, signal);
     };
 
-    // Build the response aggregator (Last-Writer-Wins)
-    const aggregator = new LWWResponseAggregator();
+    // Build the response aggregator (Last-Writer-Wins), wrapped in a
+    // CapturingAggregator so we can inspect individual responses for read repair.
+    const baseAggregator = new LWWResponseAggregator();
+    this.capturingAggregator = new CapturingAggregator(baseAggregator);
 
     // Build the QuorumProtocol
     const protocolOpts: QuorumProtocolOptions<QuorumOp, QuorumOpResponse> = {
       replicaOp,
-      aggregator,
+      aggregator: this.capturingAggregator,
       handoff: this.handoffQueue,
       localNodeId: this.nodeId,
       serializeHint: (req: QuorumOp) => JSON.stringify(req),
@@ -340,7 +358,8 @@ export class QuorumReplicationLayer {
   /**
    * Read with tunable consistency.
    *   - R=1: read from local store (eventual consistency, lowest latency)
-   *   - R=QUORUM: read from majority of replicas, return freshest (LWW)
+   *   - R=QUORUM: read from majority of replicas, return freshest (LWW).
+   *     If read repair is enabled, stale replicas are asynchronously updated.
    */
   async get(tableName: string, key: Key, consistency: 'ONE' | 'QUORUM' = 'ONE'): Promise<Item | undefined> {
     this.requireStarted();
@@ -359,6 +378,14 @@ export class QuorumReplicationLayer {
       timestamp: Date.now(),
     };
     const response = await this.executeRead(op);
+
+    // Trigger read repair for stale replicas (fire-and-forget)
+    if (this.readRepairManager && this.capturingAggregator) {
+      const allResponses = this.capturingAggregator.lastResponses;
+      this.readRepairManager.maybeRepair(response, allResponses, tableName, key);
+      this.capturingAggregator.clear();
+    }
+
     return response.item;
   }
 
@@ -393,6 +420,13 @@ export class QuorumReplicationLayer {
    */
   getStore(): ItemStore {
     return this.store;
+  }
+
+  /**
+   * Get the ReadRepairManager instance (for monitoring/testing).
+   */
+  getReadRepairManager(): ReadRepairManager | null {
+    return this.readRepairManager;
   }
 
   /**

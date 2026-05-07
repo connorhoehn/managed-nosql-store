@@ -1,7 +1,7 @@
-import { Item, Key, ExpressionContext, TableSchema } from '../types';
+import { Item, Key, ExpressionContext } from '../types';
 import { ItemStore } from '../store/ItemStore';
 import { evaluateCondition } from '../expressions/condition';
-import { ConditionalCheckFailedException, ValidationException, ItemCollectionSizeLimitExceededException } from '../errors';
+import { ConditionalCheckFailedException, ValidationException } from '../errors';
 import {
   validateExpressionAttributeNames,
   validateItemAttributeNames,

@@ -33,7 +33,7 @@ import {
 } from 'distributed-core';
 import { ItemStore } from '../store/ItemStore';
 import { TTLSweeper } from '../ttl/TTLSweeper';
-import { dispatch } from './handlers';
+import { dispatch, DispatchContext } from './handlers';
 import { StoreMetrics, OperationName } from '../metrics/StoreMetrics';
 import {
   RequestThrottle,
@@ -48,6 +48,9 @@ import {
 import { assertJsonDepthAndKeys } from './validation';
 import { ValidationException } from '../errors';
 import { CapacityManager } from '../capacity';
+import { GlobalTableManager } from '../cluster/GlobalTables';
+import { CrossPartitionTransactionCoordinator } from '../cluster/CrossPartitionTransaction';
+import { ContinuousBackupsManager } from '../cluster/ContinuousBackupsManager';
 
 export interface HttpServerOptions {
   port?: number;
@@ -70,6 +73,12 @@ export interface HttpServerOptions {
    * until explicitly registered).
    */
   capacityManager?: CapacityManager;
+  /** Global Table manager for cross-region replication. */
+  globalTableManager?: GlobalTableManager;
+  /** Cross-partition transaction coordinator. */
+  crossPartitionCoordinator?: CrossPartitionTransactionCoordinator;
+  /** Continuous backups (PITR) manager. */
+  continuousBackupsManager?: ContinuousBackupsManager;
 }
 
 // Map X-Amz-Target action names to OperationName enum values
@@ -108,11 +117,19 @@ export class HttpServer {
   private readonly throttleEnabled: boolean;
   /** Capacity manager for per-table RCU/WCU throttling. */
   readonly capacityManager: CapacityManager;
+  /** Full dispatch context for extended operations. */
+  private readonly dispatchCtx: DispatchContext;
 
   constructor(store?: ItemStore, private options: HttpServerOptions = {}) {
     this.store = store ?? new ItemStore();
     this.metrics = new StoreMetrics();
     this.capacityManager = options.capacityManager ?? new CapacityManager();
+    this.dispatchCtx = {
+      capacityManager: this.capacityManager,
+      globalTableManager: options.globalTableManager,
+      crossPartitionCoordinator: options.crossPartitionCoordinator,
+      continuousBackupsManager: options.continuousBackupsManager,
+    };
 
     const envCfg = loadThrottleConfigFromEnv();
     const cfg: RequestThrottleConfig = { ...envCfg, ...(options.throttle ?? {}) };
@@ -230,7 +247,7 @@ export class HttpServer {
     const t0 = Date.now();
     let dispatched: { status: number; body: object };
     try {
-      dispatched = await dispatch(this.store, target, body, this.capacityManager);
+      dispatched = await dispatch(this.store, target, body, this.dispatchCtx);
     } finally {
       releaseMirror();
     }
