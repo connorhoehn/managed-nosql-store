@@ -186,7 +186,7 @@ describe('RaftClusterServer — HTTP Integration', () => {
 
       expect(resp.status).toBe(200);
       expect(resp.body.TableDescription.TableName).toBe('TestTable');
-      expect(resp.body.TableDescription.TableStatus).toBe('ACTIVE');
+      expect(resp.body.TableDescription.TableStatus).toBe('CREATING');
 
       // Verify replication to all nodes
       await waitFor(() => {

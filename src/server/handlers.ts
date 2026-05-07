@@ -161,7 +161,7 @@ async function handleCreateTable(store: ItemStore, body: Record<string, unknown>
       };
     }),
   });
-  return { TableDescription: { TableName, TableStatus: 'ACTIVE' } };
+  return { TableDescription: { TableName, TableStatus: 'CREATING' } };
 }
 
 async function handlePutItem(store: ItemStore, body: Record<string, unknown>, capacityManager?: CapacityManager): Promise<object> {
@@ -892,7 +892,7 @@ async function handleUpdateTable(store: ItemStore, body: Record<string, unknown>
 
   const out = await updateTable(store, { tableName: TableName, gsiUpdates });
   const schema = out.tableDescription;
-  return { TableDescription: { TableName: schema.tableName, TableStatus: 'ACTIVE', KeySchema: buildKeySchema(schema), GlobalSecondaryIndexes: schema.gsis?.map(g => ({ IndexName: g.indexName, KeySchema: buildGSIKeySchema(g), Projection: g.projection, IndexStatus: 'ACTIVE' })) ?? [] } };
+  return { TableDescription: { TableName: schema.tableName, TableStatus: 'UPDATING', KeySchema: buildKeySchema(schema), GlobalSecondaryIndexes: schema.gsis?.map(g => ({ IndexName: g.indexName, KeySchema: buildGSIKeySchema(g), Projection: g.projection, IndexStatus: 'ACTIVE' })) ?? [] } };
 }
 
 async function handleDescribeTimeToLive(store: ItemStore, body: Record<string, unknown>): Promise<object> {
