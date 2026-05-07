@@ -10,13 +10,13 @@ import { getItem } from '../operations/get-item';
 import { updateItem } from '../operations/update-item';
 import { deleteItem } from '../operations/delete-item';
 import { query } from '../operations/query';
+import { scan } from '../operations/scan';
 import { batchGetItem, batchWriteItem } from '../operations/batch';
 import { transactWriteItems, transactGetItems } from '../operations/transact';
 import { deleteTable } from '../operations/delete-table';
 import { updateTable, GSIUpdate } from '../operations/update-table';
 import { listStreams, describeStream, getShardIterator, getRecords, updateTimeToLive } from '../operations/streams';
-import { evaluateCondition } from '../expressions/condition';
-import { Item, Key, ExpressionContext } from '../types';
+import { Item, Key } from '../types';
 import { ConditionalCheckFailedException, ResourceNotFoundException, ResourceInUseException, ValidationException, TransactionCanceledException } from '../errors';
 
 function mapError(err: unknown): { status: number; body: object } {
@@ -140,16 +140,20 @@ function handleQuery(store: ItemStore, body: Record<string, unknown>): object {
 
 function handleScan(store: ItemStore, body: Record<string, unknown>): object {
   const b = body as any;
-  let items = store.scan(b.TableName);
-  const scannedCount = items.length;
-  if (b.FilterExpression) {
-    const ctx: ExpressionContext = {
-      expressionAttributeNames: b.ExpressionAttributeNames,
-      expressionAttributeValues: b.ExpressionAttributeValues,
-    };
-    items = items.filter((item: Item) => evaluateCondition(b.FilterExpression, item, ctx));
-  }
-  return { Items: items, Count: items.length, ScannedCount: scannedCount };
+  const out = scan(store, {
+    tableName: b.TableName,
+    filterExpression: b.FilterExpression,
+    segment: b.Segment,
+    totalSegments: b.TotalSegments,
+    limit: b.Limit,
+    exclusiveStartKey: b.ExclusiveStartKey,
+    projectionExpression: b.ProjectionExpression,
+    expressionAttributeNames: b.ExpressionAttributeNames,
+    expressionAttributeValues: b.ExpressionAttributeValues,
+  });
+  const resp: Record<string, unknown> = { Items: out.items, Count: out.count, ScannedCount: out.scannedCount };
+  if (out.lastEvaluatedKey) resp['LastEvaluatedKey'] = out.lastEvaluatedKey;
+  return resp;
 }
 
 function handleDescribeTable(store: ItemStore, body: Record<string, unknown>): object {
