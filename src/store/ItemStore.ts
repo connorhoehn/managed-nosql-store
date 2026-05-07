@@ -1,3 +1,4 @@
+import { randomUUID } from 'crypto';
 import { MemoryKVStore } from 'distributed-core';
 import { AttributeValue, Item, Key, TableSchema, GSISchema, BillingMode, ProvisionedThroughput } from '../types';
 import { ResourceNotFoundException, ResourceInUseException, ValidationException } from '../errors';
@@ -129,8 +130,12 @@ export class ItemStore {
     if (this.tables.has(schema.tableName)) {
       throw new ResourceInUseException(schema.tableName);
     }
-    // Set createdAt timestamp
-    const schemaWithTimestamp: TableSchema = { ...schema, createdAt: schema.createdAt ?? Date.now() / 1000 };
+    // Set createdAt timestamp and generate tableId
+    const schemaWithTimestamp: TableSchema = {
+      ...schema,
+      tableId: schema.tableId ?? randomUUID(),
+      createdAt: schema.createdAt ?? Date.now() / 1000,
+    };
     // One MemoryKVStore-backed sorted store per GSI for O(log n) range scans
     const gsiStores = new Map<string, SyncKV<Item>>();
     for (const gsi of schemaWithTimestamp.gsis ?? []) {
@@ -223,6 +228,26 @@ export class ItemStore {
     const td = this.getTable(tableName);
     let size = 0;
     for (const item of td.items.values()) {
+      size += JSON.stringify(item).length;
+    }
+    return size;
+  }
+
+  /** Returns the number of items in a GSI. */
+  getGSIItemCount(tableName: string, indexName: string): number {
+    const td = this.getTable(tableName);
+    const gsiStore = td.gsiStores.get(indexName);
+    if (!gsiStore) return 0;
+    return gsiStore.size();
+  }
+
+  /** Returns the approximate byte size of all items in a GSI. */
+  getGSIIndexSizeBytes(tableName: string, indexName: string): number {
+    const td = this.getTable(tableName);
+    const gsiStore = td.gsiStores.get(indexName);
+    if (!gsiStore) return 0;
+    let size = 0;
+    for (const item of gsiStore.values()) {
       size += JSON.stringify(item).length;
     }
     return size;

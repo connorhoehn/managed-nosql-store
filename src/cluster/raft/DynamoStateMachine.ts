@@ -373,6 +373,7 @@ export class DynamoStateMachine extends RaftStateMachineBase<DynamoCommand, Dyna
 
     this.store.createTable({
       tableName: schema.tableName,
+      tableId: schema.tableId,
       hashKey: schema.hashKey,
       sortKey: schema.sortKey,
       gsis: gsis?.map(g => ({
