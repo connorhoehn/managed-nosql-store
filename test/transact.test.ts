@@ -57,7 +57,7 @@ describe('TransactWriteItems', () => {
       transactItems: [
         { ConditionCheck: {
           tableName: 'accounts',
-          key: { accountId: { S: 'acc1' } },
+          key: { accountId: { S: 'acc2' } },
           conditionExpression: 'status = :s',
           expressionAttributeValues: { ':s': { S: 'active' } },
         }},

@@ -112,6 +112,9 @@ describe('TransactWriteItems at max capacity (100 items)', () => {
     for (let i = 0; i < 25; i++) {
       await putItem(store, { tableName: 'accounts', item: { accountId: { S: `upd-acc${i}` }, balance: { N: '500' } } });
     }
+    for (let i = 0; i < 25; i++) {
+      await putItem(store, { tableName: 'accounts', item: { accountId: { S: `chk-acc${i}` }, balance: { N: '999' } } });
+    }
 
     const transactItems = [
       // 25 Puts to ledger
@@ -131,11 +134,11 @@ describe('TransactWriteItems at max capacity (100 items)', () => {
       ...Array.from({ length: 25 }, (_, i) => ({
         Delete: { tableName: 'accounts', key: { accountId: { S: `del-acc${i}` } } },
       })),
-      // 25 ConditionChecks
+      // 25 ConditionChecks on separate items
       ...Array.from({ length: 25 }, (_, i) => ({
         ConditionCheck: {
           tableName: 'accounts',
-          key: { accountId: { S: `upd-acc${i}` } },
+          key: { accountId: { S: `chk-acc${i}` } },
           conditionExpression: 'attribute_exists(accountId)',
         },
       })),
@@ -291,22 +294,14 @@ describe('Mixed ConditionCheck + Put + Update + Delete in single transaction', (
 
     await transactWriteItems(store, {
       transactItems: [
-        // Check sender is active and has enough funds
-        {
-          ConditionCheck: {
-            tableName: 'accounts',
-            key: { accountId: { S: 'sender' } },
-            conditionExpression: 'status = :active AND balance >= :amount',
-            expressionAttributeValues: { ':active': { S: 'active' }, ':amount': { N: '200' } },
-          },
-        },
-        // Debit sender
+        // Debit sender (with inline condition: must be active and have enough funds)
         {
           Update: {
             tableName: 'accounts',
             key: { accountId: { S: 'sender' } },
             updateExpression: 'SET balance = balance - :amt',
-            expressionAttributeValues: { ':amt': { N: '200' } },
+            conditionExpression: 'status = :active AND balance >= :amount',
+            expressionAttributeValues: { ':amt': { N: '200' }, ':active': { S: 'active' }, ':amount': { N: '200' } },
           },
         },
         // Credit receiver
@@ -345,19 +340,12 @@ describe('Mixed ConditionCheck + Put + Update + Delete in single transaction', (
     await expect(async () => await transactWriteItems(store, {
         transactItems: [
           {
-            ConditionCheck: {
-              tableName: 'accounts',
-              key: { accountId: { S: 'poor' } },
-              conditionExpression: 'balance >= :amount',
-              expressionAttributeValues: { ':amount': { N: '1000' } }, // Will fail — not enough funds
-            },
-          },
-          {
             Update: {
               tableName: 'accounts',
               key: { accountId: { S: 'poor' } },
               updateExpression: 'SET balance = balance - :amt',
-              expressionAttributeValues: { ':amt': { N: '1000' } },
+              conditionExpression: 'balance >= :amount',
+              expressionAttributeValues: { ':amt': { N: '1000' }, ':amount': { N: '1000' } }, // Will fail — not enough funds
             },
           },
           {
@@ -376,26 +364,19 @@ describe('Mixed ConditionCheck + Put + Update + Delete in single transaction', (
     expect((await getItem(store, { tableName: 'accounts', key: { accountId: { S: 'payee' } } })).item?.['balance']).toEqual({ N: '100' });
   });
 
-  it('delete + put + condition check across three tables', async () => {
+  it('delete with condition + put across tables', async () => {
     await putItem(store, { tableName: 'accounts', item: { accountId: { S: 'closer' }, balance: { N: '0' }, status: { S: 'active' } } });
     await putItem(store, { tableName: 'inventory', item: { productId: { S: 'widget' }, warehouseId: { S: 'w1' }, qty: { N: '100' } } });
 
     await transactWriteItems(store, {
       transactItems: [
-        // Condition: account exists and is active
-        {
-          ConditionCheck: {
-            tableName: 'accounts',
-            key: { accountId: { S: 'closer' } },
-            conditionExpression: 'status = :active',
-            expressionAttributeValues: { ':active': { S: 'active' } },
-          },
-        },
-        // Close the account
+        // Close the account (with inline condition: must be active)
         {
           Delete: {
             tableName: 'accounts',
             key: { accountId: { S: 'closer' } },
+            conditionExpression: 'status = :active',
+            expressionAttributeValues: { ':active': { S: 'active' } },
           },
         },
         // Write a closure record

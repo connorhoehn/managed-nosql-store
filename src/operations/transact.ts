@@ -75,6 +75,23 @@ export function transactWriteItems(store: ItemStore, input: TransactWriteItemsIn
  */
 export const transactWriteItemsAsync = transactWriteItems;
 
+function getItemKey(req: TransactWriteRequest): { tableName: string; key: Key } | null {
+  if ('ConditionCheck' in req) return { tableName: req.ConditionCheck.tableName, key: req.ConditionCheck.key };
+  if ('Put' in req) return null; // Put keys are derived from schema, handled separately
+  if ('Update' in req) return { tableName: req.Update.tableName, key: req.Update.key };
+  if ('Delete' in req) return { tableName: req.Delete.tableName, key: req.Delete.key };
+  return null;
+}
+
+function keyToString(tableName: string, key: Key): string {
+  const sortedEntries = Object.entries(key).sort(([a], [b]) => a.localeCompare(b));
+  return tableName + '::' + JSON.stringify(sortedEntries);
+}
+
+function computePayloadSize(transactItems: TransactWriteRequest[]): number {
+  return Buffer.byteLength(JSON.stringify(transactItems), 'utf8');
+}
+
 function executeTransactWrite(store: ItemStore, input: TransactWriteItemsInput): void {
   const { transactItems } = input;
 
@@ -83,6 +100,41 @@ function executeTransactWrite(store: ItemStore, input: TransactWriteItemsInput):
     throw new ValidationException(
       `Member must have length less than or equal to 100`
     );
+  }
+
+  // 4MB aggregate payload limit
+  if (computePayloadSize(transactItems) > 4_194_304) {
+    throw new ValidationException(
+      'Member must have length less than or equal to 4194304'
+    );
+  }
+
+  // Duplicate item check
+  const seen = new Set<string>();
+  for (const req of transactItems) {
+    const info = getItemKey(req);
+    if (info) {
+      const k = keyToString(info.tableName, info.key);
+      if (seen.has(k)) {
+        throw new ValidationException(
+          'Transaction request cannot include multiple operations on one item'
+        );
+      }
+      seen.add(k);
+    }
+    if ('Put' in req) {
+      // For Put, derive key from table schema
+      const schema = store.getSchema(req.Put.tableName);
+      const putKey: Key = { [schema.hashKey.name]: req.Put.item[schema.hashKey.name] };
+      if (schema.sortKey) putKey[schema.sortKey.name] = req.Put.item[schema.sortKey.name];
+      const k = keyToString(req.Put.tableName, putKey);
+      if (seen.has(k)) {
+        throw new ValidationException(
+          'Transaction request cannot include multiple operations on one item'
+        );
+      }
+      seen.add(k);
+    }
   }
 
   // Phase 0 (H-3): up-front structural validation
@@ -207,6 +259,32 @@ export interface TransactGetItemsOutput {
 }
 
 export function transactGetItems(store: ItemStore, input: TransactGetItemsInput): TransactGetItemsOutput {
+  // Max 100 items validation
+  if (input.transactItems.length > 100) {
+    throw new ValidationException(
+      'Member must have length less than or equal to 100'
+    );
+  }
+
+  // 4MB aggregate payload limit
+  if (Buffer.byteLength(JSON.stringify(input.transactItems), 'utf8') > 4_194_304) {
+    throw new ValidationException(
+      'Member must have length less than or equal to 4194304'
+    );
+  }
+
+  // Duplicate item check
+  const seen = new Set<string>();
+  for (const req of input.transactItems) {
+    const k = keyToString(req.tableName, req.key);
+    if (seen.has(k)) {
+      throw new ValidationException(
+        'Transaction request cannot include multiple operations on one item'
+      );
+    }
+    seen.add(k);
+  }
+
   // H-3: validate every request's EAN map up-front.
   for (const req of input.transactItems) {
     validateExpressionAttributeNames(req.expressionAttributeNames);
