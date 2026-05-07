@@ -51,6 +51,7 @@ import { CapacityManager } from '../capacity';
 import { GlobalTableManager } from '../cluster/GlobalTables';
 import { CrossPartitionTransactionCoordinator } from '../cluster/CrossPartitionTransaction';
 import { ContinuousBackupsManager } from 'distributed-core';
+import { PartitionSplitIntegration } from '../cluster/PartitionSplitIntegration';
 
 export interface HttpServerOptions {
   port?: number;
@@ -79,6 +80,8 @@ export interface HttpServerOptions {
   crossPartitionCoordinator?: CrossPartitionTransactionCoordinator;
   /** Continuous backups (PITR) manager. */
   continuousBackupsManager?: ContinuousBackupsManager;
+  /** Partition split auto-trigger integration (optional). */
+  partitionSplitIntegration?: PartitionSplitIntegration;
 }
 
 // Map X-Amz-Target action names to OperationName enum values
@@ -170,11 +173,17 @@ export class HttpServer {
       this.ttlSweeper = new TTLSweeper(this.store, { sweepIntervalMs: sweepInterval });
       this.ttlSweeper.start();
     }
+    if (this.options.partitionSplitIntegration) {
+      this.options.partitionSplitIntegration.start();
+    }
     return this.admission.start();
   }
 
   stop(): Promise<void> {
     if (this.ttlSweeper) { this.ttlSweeper.stop(); this.ttlSweeper = undefined; }
+    if (this.options.partitionSplitIntegration) {
+      this.options.partitionSplitIntegration.stop();
+    }
     return this.admission.stop();
   }
 
