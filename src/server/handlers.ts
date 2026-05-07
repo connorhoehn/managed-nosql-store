@@ -16,6 +16,7 @@ import { transactWriteItems, transactGetItems } from '../operations/transact';
 import { deleteTable } from '../operations/delete-table';
 import { updateTable, GSIUpdate } from '../operations/update-table';
 import { listStreams, describeStream, getShardIterator, getRecords, updateTimeToLive } from '../operations/streams';
+import { tagResource, untagResource, listTagsOfResource } from '../operations/tags';
 import { Item, Key } from '../types';
 import { ConditionalCheckFailedException, ResourceNotFoundException, ResourceInUseException, ValidationException, TransactionCanceledException } from '../errors';
 import {
@@ -510,6 +511,21 @@ function handleGetRecords(store: ItemStore, body: Record<string, unknown>): obje
   return getRecords(store, body);
 }
 
+function handleTagResource(store: ItemStore, body: Record<string, unknown>): object {
+  // Body shape (`ResourceArn`, `Tags`) is validated inside `tagResource`
+  // including the per-tag length / count rules — we keep the dispatch entry
+  // a thin pass-through so the limits live in one place.
+  return tagResource(store, body);
+}
+
+function handleUntagResource(store: ItemStore, body: Record<string, unknown>): object {
+  return untagResource(store, body);
+}
+
+function handleListTagsOfResource(store: ItemStore, body: Record<string, unknown>): object {
+  return listTagsOfResource(store, body);
+}
+
 const HANDLERS: Record<string, Handler> = {
   CreateTable: handleCreateTable,
   PutItem: handlePutItem,
@@ -532,6 +548,9 @@ const HANDLERS: Record<string, Handler> = {
   DescribeStream: handleDescribeStream,
   GetShardIterator: handleGetShardIterator,
   GetRecords: handleGetRecords,
+  TagResource: handleTagResource,
+  UntagResource: handleUntagResource,
+  ListTagsOfResource: handleListTagsOfResource,
 };
 
 export function dispatch(store: ItemStore, target: string, body: Record<string, unknown>): { status: number; body: object } {

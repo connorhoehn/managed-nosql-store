@@ -364,6 +364,85 @@ Response:
 
 ---
 
+## Resource Tagging
+
+Tags are per-table key/value metadata. They have no semantic effect on storage or query — the operations exist for parity with IaC tools (Terraform's `aws_dynamodb_table` and the AWS CDK both call `TagResource` immediately after `CreateTable`).
+
+`ResourceArn` must be of the form:
+
+```
+arn:aws:dynamodb:<region>:<account-id>:table/<TableName>
+```
+
+`region` and `account-id` are accepted permissively (we use `local` and `000000000000` by default but do not enforce them on input).
+
+**Limits** (all rejected with `ValidationException`):
+
+| Rule | Limit |
+|------|-------|
+| Tags per table | 50 |
+| Tag key length | 1..128 chars (cannot be empty) |
+| Tag value length | 0..256 chars |
+
+Tags are dropped when the table is deleted. Re-creating a table with the same name yields an empty tag set.
+
+### TagResource
+
+Add or overwrite tags on a table. Returns `{}` on success.
+
+```json
+POST /
+X-Amz-Target: DynamoDB_20120810.TagResource
+
+{
+  "ResourceArn": "arn:aws:dynamodb:local:000000000000:table/orders",
+  "Tags": [
+    { "Key": "env",  "Value": "prod" },
+    { "Key": "team", "Value": "platform" }
+  ]
+}
+```
+
+The call is all-or-nothing: a single invalid entry rejects the whole batch.
+
+### UntagResource
+
+Remove tags by key. Unknown keys are silently ignored. Returns `{}`.
+
+```json
+{
+  "ResourceArn": "arn:aws:dynamodb:local:000000000000:table/orders",
+  "TagKeys": ["env", "team"]
+}
+```
+
+### ListTagsOfResource
+
+Returns up to 10 tags per page. Round-trip the opaque `NextToken` to fetch subsequent pages.
+
+```json
+{
+  "ResourceArn": "arn:aws:dynamodb:local:000000000000:table/orders",
+  "NextToken": "10"
+}
+```
+
+Response:
+
+```json
+{
+  "Tags": [
+    { "Key": "env",  "Value": "prod" },
+    { "Key": "team", "Value": "platform" }
+  ],
+  "NextToken": "20"
+}
+```
+
+`NextToken` is omitted on the final page.
+
+---
+
 ## Data Types
 
 | DDB Type | Description |
