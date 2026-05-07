@@ -189,7 +189,12 @@ function handleQuery(store: ItemStore, body: Record<string, unknown>): object {
 
 function handleScan(store: ItemStore, body: Record<string, unknown>): object {
   const b = body as any;
-<<<<<<< HEAD
+  validateTableName(b.TableName);
+  validateLimit(b.Limit);
+  validateExpressionLength(b.FilterExpression, 'FilterExpression');
+  validateExpressionLength(b.ProjectionExpression, 'ProjectionExpression');
+  validateExpressionAttributeNames(b.ExpressionAttributeNames);
+  validateExpressionAttributeValues(b.ExpressionAttributeValues);
   const out = scan(store, {
     tableName: b.TableName,
     filterExpression: b.FilterExpression,
@@ -204,24 +209,6 @@ function handleScan(store: ItemStore, body: Record<string, unknown>): object {
   const resp: Record<string, unknown> = { Items: out.items, Count: out.count, ScannedCount: out.scannedCount };
   if (out.lastEvaluatedKey) resp['LastEvaluatedKey'] = out.lastEvaluatedKey;
   return resp;
-=======
-  validateTableName(b.TableName);
-  validateLimit(b.Limit);
-  validateExpressionLength(b.FilterExpression, 'FilterExpression');
-  validateExpressionLength(b.ProjectionExpression, 'ProjectionExpression');
-  validateExpressionAttributeNames(b.ExpressionAttributeNames);
-  validateExpressionAttributeValues(b.ExpressionAttributeValues);
-  let items = store.scan(b.TableName);
-  const scannedCount = items.length;
-  if (b.FilterExpression) {
-    const ctx: ExpressionContext = {
-      expressionAttributeNames: b.ExpressionAttributeNames,
-      expressionAttributeValues: b.ExpressionAttributeValues,
-    };
-    items = items.filter((item: Item) => evaluateCondition(b.FilterExpression, item, ctx));
-  }
-  return { Items: items, Count: items.length, ScannedCount: scannedCount };
->>>>>>> parallel/handler-validation
 }
 
 function handleDescribeTable(store: ItemStore, body: Record<string, unknown>): object {

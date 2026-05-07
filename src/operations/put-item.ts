@@ -2,6 +2,10 @@ import { Item, Key, ExpressionContext, TableSchema } from '../types';
 import { ItemStore } from '../store/ItemStore';
 import { evaluateCondition } from '../expressions/condition';
 import { ConditionalCheckFailedException, ValidationException } from '../errors';
+import {
+  validateExpressionAttributeNames,
+  validateItemAttributeNames,
+} from '../expressions/attribute-name-validator';
 
 export interface PutItemInput {
   tableName: string;
@@ -27,6 +31,13 @@ export function putItem(store: ItemStore, input: PutItemInput): PutItemOutput;
 export function putItem(store: PutItemStore, input: PutItemInput): PutItemOutput | Promise<PutItemOutput>;
 export function putItem(store: PutItemStore, input: PutItemInput): PutItemOutput | Promise<PutItemOutput> {
   const { tableName, item, conditionExpression, returnValues = 'NONE' } = input;
+  // H-3: reject prototype-pollution attribute names on the inbound item BEFORE
+  // any condition evaluation or store mutation. This is the primary write
+  // path that would otherwise let `Item: { "__proto__": { S: "evil" } }`
+  // reach an `item['__proto__'] = …` sink in downstream code paths that
+  // shallow-copy the item.
+  validateItemAttributeNames(item as unknown as Record<string, unknown>);
+  validateExpressionAttributeNames(input.expressionAttributeNames);
   const ctx: ExpressionContext = {
     expressionAttributeNames: input.expressionAttributeNames,
     expressionAttributeValues: input.expressionAttributeValues,

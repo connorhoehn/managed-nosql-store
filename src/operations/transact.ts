@@ -4,6 +4,11 @@ import { evaluateCondition } from '../expressions/condition';
 import { applyUpdateExpression } from '../expressions/update';
 import { TransactionCanceledException, ConditionalCheckFailedException, ValidationException } from '../errors';
 import { IdempotencyCache, getDefaultIdempotencyCache } from './idempotency';
+import {
+  assertSafeExpressionName,
+  validateExpressionAttributeNames,
+  validateItemAttributeNames,
+} from '../expressions/attribute-name-validator';
 
 // ── TransactWriteItems ────────────────────────────────────────────────────────
 
@@ -109,6 +114,15 @@ function executeTransactWrite(store: ItemStore, input: TransactWriteItemsInput):
     );
   }
 
+  // Phase 0 (H-3): up-front structural validation of every request — reject
+  // prototype-pollution attribute names on Put items before any condition
+  // evaluation can read or mutate state.
+  for (const req of transactItems) {
+    if ('Put' in req) {
+      validateItemAttributeNames(req.Put.item as unknown as Record<string, unknown>);
+    }
+  }
+
   const cancellationReasons: Array<{ code: string; message: string }> = [];
 
   // Phase 1: evaluate all conditions, collect failures
@@ -145,6 +159,7 @@ function executeTransactWrite(store: ItemStore, input: TransactWriteItemsInput):
   for (const req of transactItems) {
     if ('Put' in req) {
       const { tableName, item } = req.Put;
+      // H-3 validation already happened in Phase 0 above.
       store.put(tableName, item);
     } else if ('Update' in req) {
       applyTransactUpdate(store, req.Update);
@@ -156,6 +171,9 @@ function executeTransactWrite(store: ItemStore, input: TransactWriteItemsInput):
 }
 
 function makeCtx(r: { expressionAttributeNames?: Record<string, string>; expressionAttributeValues?: Record<string, Item[string]> }): ExpressionContext {
+  // H-3: validate the EAN map for every per-request context so a malicious
+  // entry rejects even if the corresponding expression never references it.
+  validateExpressionAttributeNames(r.expressionAttributeNames);
   return {
     expressionAttributeNames: r.expressionAttributeNames,
     expressionAttributeValues: r.expressionAttributeValues,
@@ -223,6 +241,10 @@ export interface TransactGetItemsOutput {
 }
 
 export function transactGetItems(store: ItemStore, input: TransactGetItemsInput): TransactGetItemsOutput {
+  // H-3: validate every request's EAN map up-front.
+  for (const req of input.transactItems) {
+    validateExpressionAttributeNames(req.expressionAttributeNames);
+  }
   const responses = input.transactItems.map(req => {
     const item = store.get(req.tableName, req.key);
     if (!item) return { item: undefined };
@@ -238,13 +260,24 @@ export function transactGetItems(store: ItemStore, input: TransactGetItemsInput)
 }
 
 function projectItem(item: Item, expr: string, ctx: ExpressionContext): Item {
-  const result: Item = {};
+  // H-3: see get-item.ts.projectItem comment.
+  const result: Item = Object.create(null);
   const paths = expr.split(',').map(p => p.trim());
   for (const path of paths) {
-    const resolved = path.startsWith('#')
-      ? ctx.expressionAttributeNames?.[path] ?? path.slice(1)
-      : path;
-    if (resolved in item) result[resolved] = item[resolved];
+    let resolved: string;
+    if (path.startsWith('#')) {
+      const ean = ctx.expressionAttributeNames;
+      resolved =
+        ean && Object.prototype.hasOwnProperty.call(ean, path)
+          ? (ean as Record<string, string>)[path]
+          : path.slice(1);
+    } else {
+      resolved = path;
+    }
+    assertSafeExpressionName(resolved);
+    if (Object.prototype.hasOwnProperty.call(item, resolved)) {
+      result[resolved] = item[resolved];
+    }
   }
   return result;
 }

@@ -1,9 +1,23 @@
 import { AttributeValue, Item, ExpressionContext } from '../types';
 import { ValidationException } from '../errors';
+import { assertSafeExpressionName } from './attribute-name-validator';
 
 function resolveName(name: string, ctx: ExpressionContext): string {
-  if (name.startsWith('#')) return ctx.expressionAttributeNames?.[name] ?? name.slice(1);
-  return name;
+  // H-3: validate any name that will be used as a bracket-lookup key on the
+  // item — including names we resolve through ExpressionAttributeNames.
+  let resolved: string;
+  if (name.startsWith('#')) {
+    const ean = ctx.expressionAttributeNames;
+    const hit =
+      ean && Object.prototype.hasOwnProperty.call(ean, name)
+        ? (ean as Record<string, string>)[name]
+        : undefined;
+    resolved = hit ?? name.slice(1);
+  } else {
+    resolved = name;
+  }
+  assertSafeExpressionName(resolved);
+  return resolved;
 }
 
 function resolveValue(placeholder: string, ctx: ExpressionContext): AttributeValue {
