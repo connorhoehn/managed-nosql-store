@@ -41,6 +41,8 @@ import {
   ddbErrorEnvelope,
   type BodyLimitsEnvConfig,
 } from '../../server/glue';
+import { assertJsonDepthAndKeys } from '../../server/validation';
+import { ValidationException } from '../../errors';
 import type { Item, Key } from '../../types';
 
 /** Operations that mutate state and must go through Raft consensus. */
@@ -213,8 +215,16 @@ export class RaftClusterServer {
 
     let body: Record<string, unknown>;
     try {
+      // H-4: see HttpServer.ts for rationale.
+      if (req.body) assertJsonDepthAndKeys(req.body);
       body = req.body ? JSON.parse(req.body) : {};
-    } catch {
+    } catch (err) {
+      if (err instanceof ValidationException) {
+        res.json(400, { __type: 'ValidationException', message: err.message }, {
+          'Content-Type': DDB_CT,
+        });
+        return;
+      }
       res.json(400, { __type: 'SerializationException' }, { 'Content-Type': DDB_CT });
       return;
     }

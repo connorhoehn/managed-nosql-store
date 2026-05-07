@@ -2,6 +2,13 @@
 
 Drop-in replacement for `amazon/dynamodb-local` — DynamoDB-equivalent durable KV store layered on distributed-core for cluster + leader election + replicated log. Provides PutItem/GetItem/UpdateItem/DeleteItem/Query/Scan, BatchGetItem/BatchWriteItem, TransactWriteItems/TransactGetItems, GSI support, and DDB JSON wire protocol compatibility.
 
+## DynamoDB Parity (honest)
+
+- **78% by op count** — equally-weighted across the AWS DDB API surface we target.
+- **96% by shadow-workload weight** — same op set, weighted by actual hit count under the three shadow-workload runners (`websocket-gateway`, `videonowandlater`, `vnl-ads`).
+
+The gap is the long tail (Backup/Restore, Export-to-S3, Global Tables admin v2, Kinesis export, DAX, Contributor Insights, Account-level limits) — none exercised by the shadow workloads. Methodology and op-by-op breakdown: [docs/parity-assessment-2026-05-06.md](docs/parity-assessment-2026-05-06.md).
+
 ## Quick Start (< 5 minutes)
 
 ### Hello World
@@ -140,8 +147,10 @@ Speaks the DDB JSON wire protocol (`X-Amz-Target: DynamoDB_20120810.*`) — **10
 | Clustering | ✅ Raft-backed (`RaftClusterServer`) + in-process `MultiNodeCluster` | ❌ Single-node only |
 | Anti-entropy | ✅ Periodic Merkle sync (`src/cluster/antientropy/`) | ❌ Not applicable |
 | Streams | ✅ `InMemoryChangeFeed`-backed, opt-in per table via `StreamSpecification` | Opt-in per table |
-| Cross-DC replication | ✅ `GlobalTables` + shard export (see `src/cluster/GlobalTables.ts`) | ❌ Not supported |
+| Cross-DC replication | 🟡 `GlobalTables` scaffolding + shard export (see `src/cluster/GlobalTables.ts`)¹ | ❌ Not supported |
 | Persistent storage | In-memory + WAL + snapshots (PITR via `WalManager` + `SnapshotManager`) | -inMemory or -dbPath file |
+
+¹ **Global Tables is aspirational / experimental in v0.1.0.** `src/cluster/GlobalTables.ts` is self-documented as scaffolding (top-of-file comment) — the per-attribute `LWWRegister` conflict resolution is real and tested, but the cross-DC replication path depends on a `distributed-core` `CrossDCReplicator` API surface that diverged from what the module was written against. `start()` raises an explicit "not implemented" error rather than crashing. Treat the row as a public-surface placeholder, not a shipping feature.
 
 ## Development
 
@@ -367,14 +376,17 @@ full breakdown.
 - ✅ Backup/restore + point-in-time recovery (`SnapshotManager` + `WalManager`)
 - ✅ Distributed Raft consensus (`RaftClusterServer`, `DynamoStateMachine`)
 - ✅ Full-data Raft snapshots (v2 envelope, streaming chunk export)
-- ✅ Anti-entropy / Merkle sync (`src/cluster/antientropy/`)
-- ✅ Global tables + partition routing (`GlobalTables`, `PartitionRouter`)
+- ✅ Anti-entropy / Merkle sync, now over distributed-core's HTTP `MerkleTransport`
+- ✅ Partition routing (`PartitionRouter` on distributed-core `HashPlacement`)
+- 🟡 Global Tables — **aspirational / experimental** (see footnote ¹ above)
 - ✅ Admission control / backpressure (`RequestThrottle`, HTTP 429)
-- ✅ HTTP body size + slow-loris guards (`RequestBodyReader`)
+- ✅ HTTP body size + slow-loris guards via distributed-core `AdmissionHttpServer`
 - ✅ DeleteTable / UpdateTable (add/remove GSI)
+- ✅ Handler-boundary input validation (TableName regex, expression length, depth, attribute-name limits)
+- ✅ Prototype-pollution defense in expression placeholder/name resolution
+- ✅ ConsistentRead / Select / ReturnConsumedCapacity wired (request side; ConsumedCapacity not yet computed)
 
-**Deferred to v0.1.1**
-- Snapshot/restore expansion (full table data in Raft snapshots; currently schemas only)
+**Known issues for v0.1.0** — see [CHANGELOG.md](CHANGELOG.md) "Known Issues".
 
 ## License
 

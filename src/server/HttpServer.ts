@@ -45,6 +45,8 @@ import {
   ddbErrorEnvelope,
   type BodyLimitsEnvConfig,
 } from './glue';
+import { assertJsonDepthAndKeys } from './validation';
+import { ValidationException } from '../errors';
 
 export interface HttpServerOptions {
   port?: number;
@@ -179,8 +181,20 @@ export class HttpServer {
 
     let body: Record<string, unknown>;
     try {
+      // H-4: pre-scan raw body for excessive nesting / key count BEFORE
+      // handing to native JSON.parse. This is an O(n) string walk that
+      // bounds the worst-case shape an attacker can present to V8.
+      if (req.body) assertJsonDepthAndKeys(req.body);
       body = req.body ? JSON.parse(req.body) : {};
-    } catch {
+    } catch (err) {
+      // Distinguish ValidationException (depth/key cap) from JSON syntax
+      // errors so DDB SDK clients see the appropriate __type.
+      if (err instanceof ValidationException) {
+        res.json(400, { __type: 'ValidationException', message: err.message }, {
+          'Content-Type': DDB_CT,
+        });
+        return;
+      }
       res.json(400, { __type: 'SerializationException', message: 'Invalid JSON body' }, {
         'Content-Type': DDB_CT,
       });

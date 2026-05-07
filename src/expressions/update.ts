@@ -2,6 +2,23 @@ import { AttributeValue, Item, ExpressionContext } from '../types';
 import { ValidationException } from '../errors';
 import { assertSafeExpressionName } from './attribute-name-validator';
 
+/**
+ * H-2 — Recursive call cap for nested function calls inside SET clauses.
+ *
+ * `resolveSetValue` recurses through `resolveOperand` for nested
+ * `if_not_exists(if_not_exists(...))` / `list_append(list_append(...))`
+ * payloads. Without a bound, deeply-nested expressions can blow the V8 stack
+ * and surface as a 500. Cap recursion at 100 levels (DDB documents 100-level
+ * nesting limits on attribute paths).
+ */
+const DEFAULT_MAX_SET_DEPTH = 100;
+
+export class UpdateParserDepthExceededError extends ValidationException {
+  constructor(maxDepth: number) {
+    super(`UpdateExpression nesting exceeds maximum depth of ${maxDepth} levels`);
+  }
+}
+
 function resolveName(name: string, ctx: ExpressionContext): string {
   // H-3: validate any name that will be used as a bracket-lookup key on the
   // item — including names we resolve through ExpressionAttributeNames.
@@ -59,14 +76,25 @@ function findTopLevel(s: string, op: '+' | '-'): number {
   return -1;
 }
 
-function resolveOperand(token: string, item: Item, ctx: ExpressionContext): AttributeValue {
+function resolveOperand(
+  token: string,
+  item: Item,
+  ctx: ExpressionContext,
+  depth: number,
+  maxDepth: number,
+): AttributeValue {
   const t = token.trim();
   // function call inside an operand: only if_not_exists / list_append are valid
   if (/^[a-z_]+\(/i.test(t)) {
-    return resolveSetValue(t, item, ctx);
+    return resolveSetValue(t, item, ctx, depth, maxDepth);
   }
   if (t.startsWith(':')) return resolveValue(t, ctx);
   return item[resolveName(t, ctx)] as AttributeValue;
+}
+
+export interface ApplyUpdateOptions {
+  /** Cap on `if_not_exists` / `list_append` / arithmetic nesting. Default 100. */
+  maxParserDepth?: number;
 }
 
 /** Parse and apply a DDB UpdateExpression against item (mutates a copy). */
@@ -74,8 +102,20 @@ export function applyUpdateExpression(
   expression: string,
   item: Item,
   ctx: ExpressionContext,
+  opts: ApplyUpdateOptions = {},
 ): Item {
   const result = { ...item };
+  const maxDepth = opts.maxParserDepth ?? DEFAULT_MAX_SET_DEPTH;
+  // Cheap pre-check on raw `(` count — same rationale as in condition.ts.
+  let openParens = 0;
+  for (let i = 0; i < expression.length; i++) {
+    if (expression[i] === '(') {
+      openParens++;
+      if (openParens > maxDepth) throw new UpdateParserDepthExceededError(maxDepth);
+    } else if (expression[i] === ')') {
+      openParens--;
+    }
+  }
 
   // Split into clause sections: SET ..., REMOVE ..., ADD ..., DELETE ...
   const sectionRe = /\b(SET|REMOVE|ADD|DELETE)\b/gi;
@@ -95,7 +135,7 @@ export function applyUpdateExpression(
 
   for (const { action, body } of sections) {
     switch (action) {
-      case 'SET': applySet(body, result, ctx); break;
+      case 'SET': applySet(body, result, ctx, maxDepth); break;
       case 'REMOVE': applyRemove(body, result, ctx); break;
       case 'ADD': applyAdd(body, result, ctx); break;
       case 'DELETE': applyDelete(body, result, ctx); break;
@@ -104,18 +144,27 @@ export function applyUpdateExpression(
   return result;
 }
 
-function applySet(body: string, item: Item, ctx: ExpressionContext): void {
+function applySet(body: string, item: Item, ctx: ExpressionContext, maxDepth: number): void {
   for (const assignment of splitOnCommas(body)) {
     const eqIdx = assignment.indexOf('=');
     if (eqIdx < 0) throw new ValidationException('Invalid SET clause: ' + assignment);
     const rawAttr = assignment.slice(0, eqIdx).trim();
     const rawVal = assignment.slice(eqIdx + 1).trim();
     const attrName = resolveName(rawAttr, ctx);
-    item[attrName] = resolveSetValue(rawVal, item, ctx);
+    item[attrName] = resolveSetValue(rawVal, item, ctx, 0, maxDepth);
   }
 }
 
-function resolveSetValue(rawIn: string, item: Item, ctx: ExpressionContext): AttributeValue {
+function resolveSetValue(
+  rawIn: string,
+  item: Item,
+  ctx: ExpressionContext,
+  depth: number,
+  maxDepth: number,
+): AttributeValue {
+  if (depth > maxDepth) {
+    throw new UpdateParserDepthExceededError(maxDepth);
+  }
   const raw = rawIn.trim();
 
   // Arithmetic must be parsed BEFORE function-call patterns, but only when the
@@ -124,15 +173,15 @@ function resolveSetValue(rawIn: string, item: Item, ctx: ExpressionContext): Att
   // 'Cannot use in operator on undefined' crash (Bug A from shadow recon).
   const plusAt = findTopLevel(raw, '+');
   if (plusAt >= 0) {
-    const a = resolveOperand(raw.slice(0, plusAt), item, ctx);
-    const b = resolveOperand(raw.slice(plusAt + 1), item, ctx);
+    const a = resolveOperand(raw.slice(0, plusAt), item, ctx, depth + 1, maxDepth);
+    const b = resolveOperand(raw.slice(plusAt + 1), item, ctx, depth + 1, maxDepth);
     return addNumbers(a, b);
   }
   const minusAt = findTopLevel(raw, '-');
   if (minusAt > 0) {
     // require >0 so a leading '-' on a number isn't treated as binary minus
-    const a = resolveOperand(raw.slice(0, minusAt), item, ctx);
-    const b = resolveOperand(raw.slice(minusAt + 1), item, ctx);
+    const a = resolveOperand(raw.slice(0, minusAt), item, ctx, depth + 1, maxDepth);
+    const b = resolveOperand(raw.slice(minusAt + 1), item, ctx, depth + 1, maxDepth);
     return subtractNumbers(a, b);
   }
 
@@ -140,21 +189,21 @@ function resolveSetValue(rawIn: string, item: Item, ctx: ExpressionContext): Att
   const ifMatch = raw.match(/^if_not_exists\(\s*([^,]+?)\s*,\s*(.+)\s*\)$/i);
   if (ifMatch) {
     const path = resolveName(ifMatch[1].trim(), ctx);
-    const fallback = resolveOperand(ifMatch[2].trim(), item, ctx);
+    const fallback = resolveOperand(ifMatch[2].trim(), item, ctx, depth + 1, maxDepth);
     return item[path] ?? fallback;
   }
   // list_append(a, b)
   const listMatch = raw.match(/^list_append\(\s*(.+?)\s*,\s*(.+)\s*\)$/i);
   if (listMatch) {
-    const a = resolveOperand(listMatch[1].trim(), item, ctx);
-    const b = resolveOperand(listMatch[2].trim(), item, ctx);
+    const a = resolveOperand(listMatch[1].trim(), item, ctx, depth + 1, maxDepth);
+    const b = resolveOperand(listMatch[2].trim(), item, ctx, depth + 1, maxDepth);
     if (!a || !('L' in a) || !b || !('L' in b)) {
       throw new ValidationException('list_append requires List type');
     }
     return { L: [...a.L, ...b.L] };
   }
 
-  return resolveOperand(raw, item, ctx);
+  return resolveOperand(raw, item, ctx, depth + 1, maxDepth);
 }
 
 function applyRemove(body: string, item: Item, ctx: ExpressionContext): void {
