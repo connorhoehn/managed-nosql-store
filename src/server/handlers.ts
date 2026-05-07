@@ -59,7 +59,7 @@ function mapError(err: unknown): { status: number; body: object } {
     return { status: 400, body: { __type: 'ConditionalCheckFailedException', message: (err as Error).message } };
   }
   if (err instanceof TransactionCanceledException) {
-    return { status: 400, body: { __type: 'TransactionCanceledException', message: (err as Error).message, CancellationReasons: (err as any).reasons } };
+    return { status: 400, body: { __type: 'TransactionCanceledException', message: (err as Error).message, CancellationReasons: (err as TransactionCanceledException).cancellationReasons } };
   }
   if (err instanceof ResourceNotFoundException) {
     return { status: 400, body: { __type: 'ResourceNotFoundException', message: (err as Error).message } };
