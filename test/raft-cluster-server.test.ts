@@ -8,6 +8,7 @@
 
 import { describe, it, expect, afterEach } from 'vitest';
 import http from 'http';
+import type { AddressInfo } from 'net';
 import { InMemoryAdapter } from 'distributed-core';
 import { RaftClusterServer } from '../src/cluster/raft/RaftClusterServer';
 
@@ -15,15 +16,20 @@ const TIMEOUT_MS = 20000;
 let testCounter = 100;
 
 /**
- * Helper: create a cluster of RaftClusterServers using in-memory transport.
+ * Helper: create a cluster of RaftClusterServers using OS-assigned ports
+ * (httpPort = 0). Tests that need the actual bound port must call
+ * {@link getPort} AFTER `server.start()` has resolved.
+ *
+ * Avoids fixed-port collisions across the suite when vitest runs files
+ * in parallel.
  */
-function createClusterServers(count = 3, basePort = 18000): RaftClusterServer[] {
+function createClusterServers(count = 3): RaftClusterServer[] {
   const prefix = `http-t${testCounter++}`;
   const nodeIds = Array.from({ length: count }, (_, i) => `${prefix}-node-${i}`);
-  return nodeIds.map((nodeId, i) => {
+  return nodeIds.map((nodeId) => {
     const peers = nodeIds.filter(id => id !== nodeId);
     return new RaftClusterServer({
-      httpPort: basePort + i,
+      httpPort: 0, // OS-assigned port — read back via server.httpServer!.address()
       httpHost: '127.0.0.1',
       raft: {
         nodeId,
@@ -126,17 +132,23 @@ async function findLeader(servers: RaftClusterServer[]): Promise<RaftClusterServ
 }
 
 /**
- * Get the HTTP port of a server. Since we constructed them with sequential ports,
- * use the index + base offset.
+ * Get the actual OS-assigned HTTP port of a started server.
+ * Must be called after `server.start()` has resolved.
  */
-function getPort(servers: RaftClusterServer[], server: RaftClusterServer, basePort: number): number {
-  const idx = servers.indexOf(server);
-  return basePort + idx;
+function getPort(server: RaftClusterServer): number {
+  const httpServer = server.httpServer;
+  if (!httpServer) {
+    throw new Error('Server not started — httpServer is null');
+  }
+  const addr = httpServer.address() as AddressInfo | string | null;
+  if (!addr || typeof addr === 'string') {
+    throw new Error(`Server address unavailable: ${addr}`);
+  }
+  return addr.port;
 }
 
 describe('RaftClusterServer — HTTP Integration', () => {
   let servers: RaftClusterServer[] = [];
-  let basePort: number;
 
   afterEach(async () => {
     await Promise.allSettled(servers.map(s => s.stop()));
@@ -145,12 +157,11 @@ describe('RaftClusterServer — HTTP Integration', () => {
 
   describe('Cluster Status Endpoint', () => {
     it('returns node role, leader, and term', async () => {
-      basePort = 18100 + testCounter * 10;
-      servers = createClusterServers(3, basePort);
+      servers = createClusterServers(3);
       await Promise.all(servers.map(s => s.start()));
       await findLeader(servers);
 
-      const resp = await getStatus(basePort);
+      const resp = await getStatus(getPort(servers[0]));
       expect(resp.status).toBe(200);
       expect(resp.body).toHaveProperty('nodeId');
       expect(resp.body).toHaveProperty('role');
@@ -162,11 +173,10 @@ describe('RaftClusterServer — HTTP Integration', () => {
 
   describe('Write Operations Through Consensus', () => {
     it('CreateTable on leader succeeds and replicates', async () => {
-      basePort = 18200 + testCounter * 10;
-      servers = createClusterServers(3, basePort);
+      servers = createClusterServers(3);
       await Promise.all(servers.map(s => s.start()));
       const leader = await findLeader(servers);
-      const leaderPort = getPort(servers, leader, basePort);
+      const leaderPort = getPort(leader);
 
       const resp = await request(leaderPort, 'CreateTable', {
         TableName: 'TestTable',
@@ -192,11 +202,10 @@ describe('RaftClusterServer — HTTP Integration', () => {
     }, TIMEOUT_MS);
 
     it('PutItem on leader replicates to followers', async () => {
-      basePort = 18300 + testCounter * 10;
-      servers = createClusterServers(3, basePort);
+      servers = createClusterServers(3);
       await Promise.all(servers.map(s => s.start()));
       const leader = await findLeader(servers);
-      const leaderPort = getPort(servers, leader, basePort);
+      const leaderPort = getPort(leader);
 
       // Create table first
       await request(leaderPort, 'CreateTable', {
@@ -227,14 +236,13 @@ describe('RaftClusterServer — HTTP Integration', () => {
     }, TIMEOUT_MS);
 
     it('write on follower returns NotLeaderException', async () => {
-      basePort = 18400 + testCounter * 10;
-      servers = createClusterServers(3, basePort);
+      servers = createClusterServers(3);
       await Promise.all(servers.map(s => s.start()));
       const leader = await findLeader(servers);
 
       // Find a follower
       const follower = servers.find(s => s !== leader)!;
-      const followerPort = getPort(servers, follower, basePort);
+      const followerPort = getPort(follower);
 
       const resp = await request(followerPort, 'PutItem', {
         TableName: 'Items',
@@ -249,11 +257,10 @@ describe('RaftClusterServer — HTTP Integration', () => {
 
   describe('Read Operations', () => {
     it('GetItem from follower returns eventually consistent data', async () => {
-      basePort = 18500 + testCounter * 10;
-      servers = createClusterServers(3, basePort);
+      servers = createClusterServers(3);
       await Promise.all(servers.map(s => s.start()));
       const leader = await findLeader(servers);
-      const leaderPort = getPort(servers, leader, basePort);
+      const leaderPort = getPort(leader);
 
       // Setup: create table and put item via leader
       await request(leaderPort, 'CreateTable', {
@@ -280,7 +287,7 @@ describe('RaftClusterServer — HTTP Integration', () => {
 
       // Read from follower (eventual consistency)
       const follower = servers.find(s => s !== leader)!;
-      const followerPort = getPort(servers, follower, basePort);
+      const followerPort = getPort(follower);
 
       const resp = await request(followerPort, 'GetItem', {
         TableName: 'ReadTest',
@@ -294,13 +301,12 @@ describe('RaftClusterServer — HTTP Integration', () => {
     }, TIMEOUT_MS);
 
     it('consistent read on follower returns NotLeaderException', async () => {
-      basePort = 18600 + testCounter * 10;
-      servers = createClusterServers(3, basePort);
+      servers = createClusterServers(3);
       await Promise.all(servers.map(s => s.start()));
       const leader = await findLeader(servers);
 
       const follower = servers.find(s => s !== leader)!;
-      const followerPort = getPort(servers, follower, basePort);
+      const followerPort = getPort(follower);
 
       const resp = await request(followerPort, 'GetItem', {
         TableName: 'ReadTest',
@@ -315,11 +321,10 @@ describe('RaftClusterServer — HTTP Integration', () => {
 
   describe('Failover via HTTP', () => {
     it('new leader accepts writes after old leader stops', async () => {
-      basePort = 18700 + testCounter * 10;
-      servers = createClusterServers(3, basePort);
+      servers = createClusterServers(3);
       await Promise.all(servers.map(s => s.start()));
       const leader = await findLeader(servers);
-      const leaderPort = getPort(servers, leader, basePort);
+      const leaderPort = getPort(leader);
 
       // Write data via old leader
       await request(leaderPort, 'CreateTable', {
@@ -351,7 +356,7 @@ describe('RaftClusterServer — HTTP Integration', () => {
       // Wait for new leader among remaining servers
       const remainingServers = servers.filter(s => s !== leader);
       const newLeader = await findLeader(remainingServers);
-      const newLeaderPort = getPort(servers, newLeader, basePort);
+      const newLeaderPort = getPort(newLeader);
 
       // Verify pre-failover data is accessible
       const getResp = await request(newLeaderPort, 'GetItem', {
