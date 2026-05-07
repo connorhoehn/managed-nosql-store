@@ -198,6 +198,17 @@ function findTopLevel(s: string, op: '+' | '-'): number {
   return -1;
 }
 
+function findTopLevelComma(s: string): number {
+  let depth = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (c === '(') depth++;
+    else if (c === ')') depth--;
+    else if (depth === 0 && c === ',') return i;
+  }
+  return -1;
+}
+
 function resolveOperand(
   token: string,
   item: Item,
@@ -308,21 +319,27 @@ function resolveSetValue(
   }
 
   // if_not_exists(path, value)
-  const ifMatch = raw.match(/^if_not_exists\(\s*([^,]+?)\s*,\s*(.+)\s*\)$/i);
-  if (ifMatch) {
-    const path = resolveName(ifMatch[1].trim(), ctx);
-    const fallback = resolveOperand(ifMatch[2].trim(), item, ctx, depth + 1, maxDepth);
-    return item[path] ?? fallback;
+  if (/^if_not_exists\(/i.test(raw)) {
+    const inner = raw.slice('if_not_exists('.length, raw.lastIndexOf(')'));
+    const splitIdx = findTopLevelComma(inner);
+    if (splitIdx >= 0) {
+      const path = resolveName(inner.slice(0, splitIdx).trim(), ctx);
+      const fallback = resolveOperand(inner.slice(splitIdx + 1).trim(), item, ctx, depth + 1, maxDepth);
+      return item[path] ?? fallback;
+    }
   }
   // list_append(a, b)
-  const listMatch = raw.match(/^list_append\(\s*(.+?)\s*,\s*(.+)\s*\)$/i);
-  if (listMatch) {
-    const a = resolveOperand(listMatch[1].trim(), item, ctx, depth + 1, maxDepth);
-    const b = resolveOperand(listMatch[2].trim(), item, ctx, depth + 1, maxDepth);
-    if (!a || !('L' in a) || !b || !('L' in b)) {
-      throw new ValidationException('list_append requires List type');
+  if (/^list_append\(/i.test(raw)) {
+    const inner = raw.slice('list_append('.length, raw.lastIndexOf(')'));
+    const splitIdx = findTopLevelComma(inner);
+    if (splitIdx >= 0) {
+      const a = resolveOperand(inner.slice(0, splitIdx).trim(), item, ctx, depth + 1, maxDepth);
+      const b = resolveOperand(inner.slice(splitIdx + 1).trim(), item, ctx, depth + 1, maxDepth);
+      if (!a || !('L' in a) || !b || !('L' in b)) {
+        throw new ValidationException('list_append requires List type');
+      }
+      return { L: [...a.L, ...b.L] };
     }
-    return { L: [...a.L, ...b.L] };
   }
 
   return resolveOperand(raw, item, ctx, depth + 1, maxDepth);

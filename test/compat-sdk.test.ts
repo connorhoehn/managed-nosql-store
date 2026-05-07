@@ -428,3 +428,146 @@ describe('Edge cases', () => {
     expect((res.Item?.['tags'] as any)?.SS).toContain('tech');
   });
 });
+
+describe('list_append in UpdateExpression', () => {
+  it('appends to an existing list (op 53)', async () => {
+    await ddb.send(new PutItemCommand({
+      TableName: 'compat-users',
+      Item: { userId: { S: 'list-append-test' }, participants: { L: [{ S: 'alice' }] } },
+    }));
+    await ddb.send(new UpdateItemCommand({
+      TableName: 'compat-users',
+      Key: { userId: { S: 'list-append-test' } },
+      UpdateExpression: 'SET participants = list_append(participants, :new)',
+      ExpressionAttributeValues: { ':new': { L: [{ S: 'bob' }] } },
+    }));
+    const res = await ddb.send(new GetItemCommand({ TableName: 'compat-users', Key: { userId: { S: 'list-append-test' } } }));
+    const participants = (res.Item?.['participants'] as any)?.L;
+    expect(participants).toHaveLength(2);
+    expect(participants[0]).toEqual({ S: 'alice' });
+    expect(participants[1]).toEqual({ S: 'bob' });
+  });
+
+  it('prepends to an existing list (op 54)', async () => {
+    await ddb.send(new PutItemCommand({
+      TableName: 'compat-users',
+      Item: { userId: { S: 'list-prepend-test' }, tags: { L: [{ S: 'existing' }] } },
+    }));
+    await ddb.send(new UpdateItemCommand({
+      TableName: 'compat-users',
+      Key: { userId: { S: 'list-prepend-test' } },
+      UpdateExpression: 'SET tags = list_append(:new, tags)',
+      ExpressionAttributeValues: { ':new': { L: [{ S: 'first' }] } },
+    }));
+    const res = await ddb.send(new GetItemCommand({ TableName: 'compat-users', Key: { userId: { S: 'list-prepend-test' } } }));
+    const tags = (res.Item?.['tags'] as any)?.L;
+    expect(tags).toHaveLength(2);
+    expect(tags[0]).toEqual({ S: 'first' });
+    expect(tags[1]).toEqual({ S: 'existing' });
+  });
+
+  it('appends multiple items at once (op 55)', async () => {
+    await ddb.send(new PutItemCommand({
+      TableName: 'compat-users',
+      Item: { userId: { S: 'list-multi-test' }, items: { L: [{ N: '1' }] } },
+    }));
+    await ddb.send(new UpdateItemCommand({
+      TableName: 'compat-users',
+      Key: { userId: { S: 'list-multi-test' } },
+      UpdateExpression: 'SET items = list_append(items, :batch)',
+      ExpressionAttributeValues: { ':batch': { L: [{ N: '2' }, { N: '3' }, { N: '4' }] } },
+    }));
+    const res = await ddb.send(new GetItemCommand({ TableName: 'compat-users', Key: { userId: { S: 'list-multi-test' } } }));
+    const items = (res.Item?.['items'] as any)?.L;
+    expect(items).toHaveLength(4);
+    expect(items.map((i: any) => i.N)).toEqual(['1', '2', '3', '4']);
+  });
+
+  it('list_append with if_not_exists for initial list (op 56)', async () => {
+    await ddb.send(new PutItemCommand({
+      TableName: 'compat-users',
+      Item: { userId: { S: 'list-init-test' } },
+    }));
+    await ddb.send(new UpdateItemCommand({
+      TableName: 'compat-users',
+      Key: { userId: { S: 'list-init-test' } },
+      UpdateExpression: 'SET participants = list_append(if_not_exists(participants, :empty), :new)',
+      ExpressionAttributeValues: { ':empty': { L: [] }, ':new': { L: [{ S: 'first-user' }] } },
+    }));
+    const res = await ddb.send(new GetItemCommand({ TableName: 'compat-users', Key: { userId: { S: 'list-init-test' } } }));
+    const participants = (res.Item?.['participants'] as any)?.L;
+    expect(participants).toHaveLength(1);
+    expect(participants[0]).toEqual({ S: 'first-user' });
+  });
+});
+
+describe('Binary (B) attributes', () => {
+  it('stores and retrieves binary data (op 57)', async () => {
+    const payload = Buffer.from('hello world compressed data');
+    await ddb.send(new PutItemCommand({
+      TableName: 'compat-users',
+      Item: { userId: { S: 'binary-test' }, snapshot: { B: payload } },
+    }));
+    const res = await ddb.send(new GetItemCommand({ TableName: 'compat-users', Key: { userId: { S: 'binary-test' } } }));
+    const retrieved = res.Item?.['snapshot'] as any;
+    expect(retrieved?.B).toBeDefined();
+    // AWS SDK returns Uint8Array; compare the decoded content
+    const buf = Buffer.from(retrieved.B);
+    expect(buf.toString()).toBe('hello world compressed data');
+  });
+
+  it('stores large binary payload like gzip snapshot (op 58)', async () => {
+    // Simulate a gzip'd Y.js snapshot (~1KB of random data)
+    const data = Buffer.alloc(1024);
+    for (let i = 0; i < 1024; i++) data[i] = i % 256;
+    await ddb.send(new PutItemCommand({
+      TableName: 'compat-users',
+      Item: { userId: { S: 'binary-large' }, snapshot: { B: data }, sizeBytes: { N: '1024' } },
+    }));
+    const res = await ddb.send(new GetItemCommand({ TableName: 'compat-users', Key: { userId: { S: 'binary-large' } } }));
+    const retrieved = Buffer.from((res.Item?.['snapshot'] as any).B);
+    expect(retrieved.length).toBe(1024);
+    expect(retrieved[0]).toBe(0);
+    expect(retrieved[255]).toBe(255);
+    expect(retrieved[256]).toBe(0);
+  });
+
+  it('binary in UpdateItem SET (op 59)', async () => {
+    await ddb.send(new PutItemCommand({
+      TableName: 'compat-users',
+      Item: { userId: { S: 'binary-update' }, name: { S: 'test' } },
+    }));
+    const newSnapshot = Buffer.from('updated-snapshot-data');
+    await ddb.send(new UpdateItemCommand({
+      TableName: 'compat-users',
+      Key: { userId: { S: 'binary-update' } },
+      UpdateExpression: 'SET snapshot = :s',
+      ExpressionAttributeValues: { ':s': { B: newSnapshot } },
+    }));
+    const res = await ddb.send(new GetItemCommand({ TableName: 'compat-users', Key: { userId: { S: 'binary-update' } } }));
+    const buf = Buffer.from((res.Item?.['snapshot'] as any).B);
+    expect(buf.toString()).toBe('updated-snapshot-data');
+  });
+
+  it('binary in Query filter (op 60)', async () => {
+    const marker = Buffer.from('findme');
+    await ddb.send(new PutItemCommand({
+      TableName: 'compat-posts',
+      Item: { roomId: { S: 'bin-room' }, postId: { S: 'bp1' }, authorId: { S: 'x' }, data: { B: marker } },
+    }));
+    await ddb.send(new PutItemCommand({
+      TableName: 'compat-posts',
+      Item: { roomId: { S: 'bin-room' }, postId: { S: 'bp2' }, authorId: { S: 'x' }, data: { B: Buffer.from('other') } },
+    }));
+    const res = await ddb.send(new QueryCommand({
+      TableName: 'compat-posts',
+      KeyConditionExpression: 'roomId = :r',
+      ExpressionAttributeValues: { ':r': { S: 'bin-room' } },
+    }));
+    expect(res.Count).toBe(2);
+    // Both items should have binary data preserved
+    for (const item of res.Items ?? []) {
+      expect((item['data'] as any)?.B).toBeDefined();
+    }
+  });
+});
