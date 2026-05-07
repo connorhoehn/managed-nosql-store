@@ -304,3 +304,49 @@ Take this as a planning document, not a sales pitch. The current codebase is **l
 Closing the gap is months of work, not weeks. The good news: distributed-core ships ~70% of the primitives we need. The hard parts are (a) recovering the QuorumIntegration deletion, (b) the synchronous→async ItemStore migration to support disk-backed storage, and (c) capacity modeling, which is non-trivial because it touches every operation.
 
 When the future agent picks this up, start with Stream A — it's the smallest, most contained, repairs a known mistake, and unblocks Stream C. Treat it as the warm-up for the larger work.
+
+---
+
+## §11. Addendum — Stream F: separate metadata service (MemDS-equivalent)
+
+Filed in response to operator concern that we conflated routing + storage in a single process.
+
+### The gap
+Real DDB separates **metadata** (partition → storage-node mapping, table schemas, index definitions) from **storage** (the actual row data). MemDS is the metadata tier — replicated, in-memory, independently scaled. Storage nodes don't talk to each other; they talk to MemDS for routing decisions and to their replication-group peers for replication.
+
+We currently have no such separation. `ItemStore.tables` is an in-process `Map`; routing happens via `HashPlacement` synchronously per request; adding more storage = adding RAM to the same process. This is a **scaling ceiling**: cannot exceed one machine no matter what we do to compaction / disk / capacity.
+
+### What this stream covers
+1. Define a `MetadataService` interface: `lookupTable`, `lookupPartition`, `getStorageNodes(tableName, partitionKey)`, `routeWrite(key)`, `routeRead(key)`.
+2. In-process implementation (current behavior, just behind the interface).
+3. Out-of-process implementation: a small dedicated service over HTTP (or use distributed-core's `frontdoor`) replicated via Raft — the metadata becomes its own Raft group, separate from data Raft groups.
+4. Storage nodes (existing `RaftClusterServer`) consult metadata service for routing rather than holding their own routing tables.
+5. Migration path: keep in-process metadata as the default; out-of-process opt-in via env config.
+6. Hot-partition signal flow: `MetadataService` becomes the natural place for AutoAdmin to update routing after a split (Stream D phase 2 dependency).
+
+### Why this matters
+Without separating routing from storage, we cannot:
+- Scale data storage independently of metadata
+- Add storage nodes without restarting the routing layer
+- Implement true global tables (each region needs its own metadata service that can resolve the full namespace)
+- Implement AutoAdmin partition splitting (router needs to be able to update routing tables atomically across all storage nodes)
+
+### Effort
+4-6 weeks. Largely a refactor + new service, not net-new logic. distributed-core's `frontdoor`/`createNode` family + Raft primitives are exactly the building blocks.
+
+### Sequencing
+Bumps after Stream A (need quorum/Raft work first to handle metadata service replication), before Stream D phase 2 (AutoAdmin needs metadata service to update routing). Logical placement: between phases 2 and 3 of the §5 sequencing.
+
+### Updated full sequence
+
+| Phase | Work | Weeks | Milestone |
+|---|---|---|---|
+| 1 | Stream A (quorum + hinted handoff) | 2-3 | Eventual-consistency mode shipped |
+| 2 | Stream B (SSD-backed storage) | 3-4 | Real durability claim possible |
+| 3 | **Stream F (separate metadata service)** | **4-6** | **Storage scales independently of routing — architectural ceiling lifted** |
+| 4 | Stream D phase 1 (capacity buckets) | 3 | Real ConsumedCapacity, real throttle |
+| 5 | Stream C (global tables) | 2-3 | Cross-region replication works |
+| 6 | Stream D phase 2 (adaptive + hot-partition split) | 3-4 | AutoAdmin-equivalent shipped |
+| 7 | Stream E (tiering — optional) | 3-4 | Storage tiering for cost / scale |
+
+**Total**: 20-27 weeks. Phases 1-4 (~12-16 weeks) get to a credible "scales beyond one machine, durable, capacity-modeled" production-ready system.
