@@ -119,6 +119,24 @@ export class TTLSweeper {
       this.detach = null;
       this.attached = false;
     }
+    // Drop every TTL index entry so the underlying maps/arrays release their
+    // strings + records to GC. Without this, a stopped (but still-referenced)
+    // sweeper retains O(N) memory proportional to the not-yet-expired items
+    // it had indexed — surfaced by `bench:memory` as a ~13MB residual after
+    // deleteTable when the sweeper outlives the table (e.g. held in a local
+    // until the enclosing scope returns). See parallel/investigate-bench-leak.
+    this.clearIndex();
+  }
+
+  /**
+   * Drop every entry from the TTL index. `InMemoryTTLStore` has no `clear()`
+   * primitive, so we enumerate all keys via `expiredKeys(Infinity)` (which
+   * yields every indexed key, since everything is "expired" relative to
+   * positive infinity) and call `clearTTL` on each.
+   */
+  private clearIndex(): void {
+    const all = Array.from(this.index.expiredKeys(Number.POSITIVE_INFINITY));
+    for (const k of all) this.index.clearTTL(k);
   }
 
   /**
