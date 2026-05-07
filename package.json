@@ -6,6 +6,8 @@
   "types": "dist/index.d.ts",
   "scripts": {
     "build": "tsc",
+    "start": "node dist/main.js",
+    "dev": "tsx src/main.ts",
     "test": "vitest run",
     "test:watch": "vitest",
     "typecheck": "tsc --noEmit",
@@ -16,7 +18,7 @@
     "bench:memory": "NODE_OPTIONS=--expose-gc npx -y tsx bench/memory-baseline.ts"
   },
   "dependencies": {
-    "distributed-core": "github:connorhoehn/distributed-core#44944ec"
+    "distributed-core": "github:connorhoehn/distributed-core#1682d1c"
   },
   "devDependencies": {
     "@aws-sdk/client-dynamodb": "^3.1043.0",

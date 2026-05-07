@@ -35,6 +35,7 @@ import { StreamManager } from '../src/streams/StreamManager';
 import { createTable } from '../src/operations/create-table';
 import { putItem } from '../src/operations/put-item';
 import { deleteTable } from '../src/operations/delete-table';
+import { TTLSweeper } from '../src/ttl/TTLSweeper';
 
 interface PhaseSnapshot {
   phase: string;
@@ -285,9 +286,16 @@ async function main(): Promise<void> {
   seenRecords.length = 0;
   snaps.push(snapshot('100k-stream-drain', t0));
 
-  // (5) Sweep the 50k expired items via the store's built-in sweepExpired().
-  const swept = store.sweepExpired();
-  console.log(`(swept ${swept} TTL-expired items)`);
+  // (5) Sweep the 50k expired items via TTLSweeper (the legacy store.sweepExpired
+  // was removed in the wave-5 distributed-core adoption — TTLSweeper now owns the
+  // O(log N + k) sorted-by-expiry index). Long sweepIntervalMs disables the
+  // background timer; we trigger manually via sweepNow().
+  const sweeper = new TTLSweeper(store, { sweepIntervalMs: 60 * 60 * 1000 });
+  const sweptBefore = store.scan(TABLE).length;
+  sweeper.sweepNow();
+  const sweptAfter = store.scan(TABLE).length;
+  console.log(`(swept ${sweptBefore - sweptAfter} TTL-expired items)`);
+  sweeper.stop();
   snaps.push(snapshot('50k-ttl-sweep', t0));
 
   // (6) Drop the table. This is the critical phase — if heap doesn't fall,
