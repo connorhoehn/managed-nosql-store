@@ -101,6 +101,12 @@ export interface WriteObserver {
 export class ItemStore {
   private tables = new Map<string, TableData>();
   private writeObservers: WriteObserver[] = [];
+  /**
+   * Per-table user tag storage (DDB TagResource / UntagResource / ListTagsOfResource).
+   * Outer key is the table name; inner map is tag-key -> tag-value. Lazily
+   * populated — a table with no tags has no entry. Cleared on `deleteTable`.
+   */
+  private tags = new Map<string, Map<string, string>>();
   readonly streams: StreamManager;
 
   constructor(streams?: StreamManager) {
@@ -147,7 +153,58 @@ export class ItemStore {
     this.requireTable(tableName);
     this.tables.delete(tableName);
     this.streams.removeStream(tableName);
+    this.tags.delete(tableName);
     for (const obs of this.writeObservers) obs.onTableDeleted?.(tableName);
+  }
+
+  /**
+   * Set/overwrite a single tag on a table. Caller is expected to have already
+   * validated the table exists and the key/value satisfy DDB's tagging rules
+   * (see `src/operations/tags.ts`). This method is purely storage — no
+   * validation of key/value content.
+   *
+   * Throws `ResourceNotFoundException` if the table does not exist.
+   */
+  addTag(tableName: string, key: string, value: string): void {
+    this.requireTable(tableName);
+    let bucket = this.tags.get(tableName);
+    if (!bucket) {
+      bucket = new Map<string, string>();
+      this.tags.set(tableName, bucket);
+    }
+    bucket.set(key, value);
+  }
+
+  /**
+   * Remove a single tag (no-op if the key isn't present). Throws
+   * `ResourceNotFoundException` if the table does not exist.
+   */
+  removeTag(tableName: string, key: string): void {
+    this.requireTable(tableName);
+    this.tags.get(tableName)?.delete(key);
+  }
+
+  /**
+   * Returns all tags for the given table as `[key, value]` pairs in
+   * insertion order (deterministic — needed for stable pagination in
+   * `ListTagsOfResource`). Empty array if the table has no tags. Throws
+   * `ResourceNotFoundException` if the table does not exist.
+   */
+  listTags(tableName: string): Array<[string, string]> {
+    this.requireTable(tableName);
+    const bucket = this.tags.get(tableName);
+    if (!bucket) return [];
+    return Array.from(bucket.entries());
+  }
+
+  /**
+   * Drop all tags for a table without removing the table itself. Used by
+   * `DeleteTable`'s wire handler to keep tag storage consistent with
+   * table lifecycle. No-op if the table or its tags don't exist (we're
+   * tolerant here so callers don't have to guard).
+   */
+  dropTags(tableName: string): void {
+    this.tags.delete(tableName);
   }
 
   getSchema(tableName: string): TableSchema {

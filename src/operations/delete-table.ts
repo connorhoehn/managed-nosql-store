@@ -11,6 +11,7 @@ export interface DeleteTableOutput {
 
 export function deleteTable(store: ItemStore, input: DeleteTableInput): DeleteTableOutput {
   const schema = store.describeTable(input.tableName);
+  store.dropTags(input.tableName);
   store.deleteTable(input.tableName);
   return {
     tableDescription: { ...schema, tableStatus: 'DELETING' },
