@@ -270,7 +270,7 @@ describe('Capacity throttling integration', () => {
       expect(body.ConsumedCapacity[0].WriteCapacityUnits).toBeGreaterThanOrEqual(2);
     });
 
-    it('throws ProvisionedThroughputExceededException when WCU exhausted via batch', async () => {
+    it('returns UnprocessedItems when WCU exhausted via batch (partial failure)', async () => {
       // Exhaust all burst capacity (1500 WCU)
       for (let i = 0; i < 60; i++) {
         const puts = [];
@@ -282,7 +282,7 @@ describe('Capacity throttling integration', () => {
         }, capacityManager);
       }
 
-      // Now a single batch write should be throttled
+      // Now a single batch write should return unprocessed items (DDB partial failure behavior)
       const result = await dispatch(store, 'DynamoDB_20120810.BatchWriteItem', {
         RequestItems: {
           TestTable: [
@@ -290,8 +290,12 @@ describe('Capacity throttling integration', () => {
           ],
         },
       }, capacityManager);
-      expect(result.status).toBe(400);
-      expect((result.body as any).__type).toBe('ProvisionedThroughputExceededException');
+      expect(result.status).toBe(200);
+      const body = result.body as any;
+      expect(body.UnprocessedItems).toBeDefined();
+      expect(body.UnprocessedItems['TestTable']).toBeDefined();
+      expect(body.UnprocessedItems['TestTable'].length).toBe(1);
+      expect(body.UnprocessedItems['TestTable'][0].PutRequest.Item.pk.S).toBe('overflow');
     });
   });
 

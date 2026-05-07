@@ -3,7 +3,7 @@ import { ItemStore } from '../store/ItemStore';
 import { getItem } from './get-item';
 import { putItem } from './put-item';
 import { deleteItem } from './delete-item';
-import { ValidationException } from '../errors';
+import { ValidationException, ProvisionedThroughputExceededException } from '../errors';
 
 // -- BatchGetItem --
 
@@ -66,11 +66,22 @@ export interface BatchWriteItemInput {
 }
 
 export interface BatchWriteItemOutput {
-  /** Requests that were not processed (always empty in local mode). */
+  /** Requests that were not processed due to capacity throttling. */
   unprocessedItems: Record<string, WriteRequest[]>;
 }
 
-export function batchWriteItem(store: ItemStore, input: BatchWriteItemInput): BatchWriteItemOutput {
+/**
+ * Optional per-item capacity checker. Called before each write is executed.
+ * If it throws ProvisionedThroughputExceededException, the item (and all
+ * remaining items for that table) are returned in unprocessedItems.
+ */
+export type WriteCapacityChecker = (tableName: string, request: WriteRequest) => void;
+
+export function batchWriteItem(
+  store: ItemStore,
+  input: BatchWriteItemInput,
+  capacityChecker?: WriteCapacityChecker,
+): BatchWriteItemOutput {
   // E2: BatchWriteItem max 25 items validation
   let totalRequests = 0;
   for (const requests of Object.values(input.requestItems)) {
@@ -82,8 +93,39 @@ export function batchWriteItem(store: ItemStore, input: BatchWriteItemInput): Ba
     );
   }
 
+  const unprocessedItems: Record<string, WriteRequest[]> = {};
+
   for (const [tableName, requests] of Object.entries(input.requestItems)) {
-    for (const req of requests) {
+    let throttled = false;
+
+    for (let i = 0; i < requests.length; i++) {
+      const req = requests[i];
+
+      // Once throttled, all remaining items for this table go to unprocessed
+      if (throttled) {
+        if (!unprocessedItems[tableName]) unprocessedItems[tableName] = [];
+        unprocessedItems[tableName].push(req);
+        continue;
+      }
+
+      // Check capacity before executing the write
+      if (capacityChecker) {
+        try {
+          capacityChecker(tableName, req);
+        } catch (err) {
+          if (err instanceof ProvisionedThroughputExceededException) {
+            // This item and all remaining items go to unprocessed
+            throttled = true;
+            if (!unprocessedItems[tableName]) unprocessedItems[tableName] = [];
+            unprocessedItems[tableName].push(req);
+            continue;
+          }
+          // Non-throttle errors are genuine — re-throw
+          throw err;
+        }
+      }
+
+      // Execute the write
       if ('PutRequest' in req) {
         putItem(store, { tableName, item: req.PutRequest.item });
       } else {
@@ -92,5 +134,5 @@ export function batchWriteItem(store: ItemStore, input: BatchWriteItemInput): Ba
     }
   }
 
-  return { unprocessedItems: {} };
+  return { unprocessedItems };
 }

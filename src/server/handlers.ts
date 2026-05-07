@@ -11,7 +11,7 @@ import { updateItem } from '../operations/update-item';
 import { deleteItem } from '../operations/delete-item';
 import { query } from '../operations/query';
 import { scan } from '../operations/scan';
-import { batchGetItem, batchWriteItem } from '../operations/batch';
+import { batchGetItem, batchWriteItem, WriteRequest, WriteCapacityChecker } from '../operations/batch';
 import { transactWriteItems, transactGetItems } from '../operations/transact';
 import { deleteTable } from '../operations/delete-table';
 import { updateTable, GSIUpdate } from '../operations/update-table';
@@ -622,35 +622,51 @@ async function handleBatchWriteItem(store: ItemStore, body: Record<string, unkno
     });
   }
 
-  // Consume capacity before executing writes
+  // Build per-item capacity checker that consumes WCU individually.
+  // If capacity is exhausted, the checker throws ProvisionedThroughputExceededException
+  // and batchWriteItem will route that item + remaining items into unprocessedItems.
+  let capacityChecker: WriteCapacityChecker | undefined;
   if (capacityManager) {
-    for (const [tableName, reqs] of Object.entries(rawRequestItems)) {
-      for (const r of reqs) {
-        if (r?.PutRequest) {
-          const item = r.PutRequest.Item as Item;
-          const pk = extractPartitionKeyString(store, tableName, item);
-          const sizeBytes = calculateItemSizeBytes(item);
-          capacityManager.consumeWrite(tableName, pk, sizeBytes);
-        } else if (r?.DeleteRequest) {
-          const key = r.DeleteRequest.Key as Key;
-          const pk = extractPartitionKeyString(store, tableName, key);
-          const existingItem = store.get(tableName, key);
-          const sizeBytes = calculateItemSizeBytes(existingItem);
-          capacityManager.consumeWrite(tableName, pk, sizeBytes);
-        }
+    capacityChecker = (tableName: string, request: WriteRequest) => {
+      if ('PutRequest' in request) {
+        const item = request.PutRequest.item as Item;
+        const pk = extractPartitionKeyString(store, tableName, item);
+        const sizeBytes = calculateItemSizeBytes(item);
+        capacityManager.consumeWrite(tableName, pk, sizeBytes);
+      } else {
+        const key = (request as { DeleteRequest: { key: Key } }).DeleteRequest.key;
+        const pk = extractPartitionKeyString(store, tableName, key);
+        const existingItem = store.get(tableName, key);
+        const sizeBytes = calculateItemSizeBytes(existingItem);
+        capacityManager.consumeWrite(tableName, pk, sizeBytes);
       }
-    }
+    };
   }
 
-  const out = await batchWriteItem(store, { requestItems });
+  const out = await batchWriteItem(store, { requestItems }, capacityChecker);
 
-  // Build ConsumedCapacity per table
-  const resp: Record<string, unknown> = { UnprocessedItems: out.unprocessedItems };
+  // Convert internal unprocessedItems to DDB wire format
+  const wireUnprocessedItems: Record<string, object[]> = {};
+  for (const [tableName, reqs] of Object.entries(out.unprocessedItems)) {
+    wireUnprocessedItems[tableName] = reqs.map(req => {
+      if ('PutRequest' in req) {
+        return { PutRequest: { Item: req.PutRequest.item } };
+      } else {
+        return { DeleteRequest: { Key: (req as { DeleteRequest: { key: Key } }).DeleteRequest.key } };
+      }
+    });
+  }
+
+  // Build ConsumedCapacity per table (only for items that were actually processed)
+  const resp: Record<string, unknown> = { UnprocessedItems: wireUnprocessedItems };
   if (returnConsumedCapacity && returnConsumedCapacity !== 'NONE') {
     const consumedCapacityList: ConsumedCapacity[] = [];
     for (const [tableName, reqs] of Object.entries(rawRequestItems)) {
+      // Determine how many items were actually processed (not in unprocessed)
+      const unprocessedCount = out.unprocessedItems[tableName]?.length ?? 0;
+      const processedReqs = reqs.slice(0, reqs.length - unprocessedCount);
       let totalWcu = 0;
-      for (const r of reqs) {
+      for (const r of processedReqs) {
         if (r?.PutRequest) {
           const item = r.PutRequest.Item as Item;
           const sizeBytes = calculateItemSizeBytes(item);
@@ -660,17 +676,19 @@ async function handleBatchWriteItem(store: ItemStore, body: Record<string, unkno
           totalWcu += 1;
         }
       }
-      const cc: ConsumedCapacity = {
-        TableName: tableName,
-        CapacityUnits: totalWcu,
-        WriteCapacityUnits: totalWcu,
-      };
-      if (returnConsumedCapacity === 'INDEXES') {
-        cc.Table = { CapacityUnits: totalWcu, WriteCapacityUnits: totalWcu };
+      if (totalWcu > 0) {
+        const cc: ConsumedCapacity = {
+          TableName: tableName,
+          CapacityUnits: totalWcu,
+          WriteCapacityUnits: totalWcu,
+        };
+        if (returnConsumedCapacity === 'INDEXES') {
+          cc.Table = { CapacityUnits: totalWcu, WriteCapacityUnits: totalWcu };
+        }
+        consumedCapacityList.push(cc);
       }
-      consumedCapacityList.push(cc);
     }
-    resp['ConsumedCapacity'] = consumedCapacityList;
+    if (consumedCapacityList.length > 0) resp['ConsumedCapacity'] = consumedCapacityList;
   }
 
   // ItemCollectionMetrics for batch writes
