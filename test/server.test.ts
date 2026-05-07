@@ -134,4 +134,21 @@ describe('DDB wire protocol server', () => {
     expect(res.data.Table.TableName).toBe('users');
     expect(res.data.Table.TableStatus).toBe('ACTIVE');
   });
+
+  it('DescribeEndpoints returns correct shape', async () => {
+    const res = await ddbPost('DescribeEndpoints', {});
+    expect(res.status).toBe(200);
+    expect(res.data.Endpoints).toHaveLength(1);
+    expect(res.data.Endpoints[0].Address).toBe('localhost:8000');
+    expect(res.data.Endpoints[0].CachePeriodInMinutes).toBe(1440);
+  });
+
+  it('DescribeLimits returns correct shape', async () => {
+    const res = await ddbPost('DescribeLimits', {});
+    expect(res.status).toBe(200);
+    expect(res.data.AccountMaxReadCapacityUnits).toBe(80000);
+    expect(res.data.AccountMaxWriteCapacityUnits).toBe(80000);
+    expect(res.data.TableMaxReadCapacityUnits).toBe(40000);
+    expect(res.data.TableMaxWriteCapacityUnits).toBe(40000);
+  });
 });

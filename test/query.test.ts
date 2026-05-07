@@ -151,6 +151,23 @@ describe('Query', () => {
     expect(out.items[0]['roomId']).toBeDefined();
   });
 
+  it('1MB page limit: stops accumulating items when cumulative size exceeds 1MB', async () => {
+    // Create a table with large items to trigger the 1MB page limit
+    await createTable(store, { tableName: 'big', hashKey: { name: 'pk', type: 'S' }, sortKey: { name: 'sk', type: 'S' } });
+    const bigValue = 'x'.repeat(300 * 1024); // 300KB each
+    for (let i = 0; i < 5; i++) {
+      await putItem(store, { tableName: 'big', item: { pk: { S: 'partition1' }, sk: { S: `s${i.toString().padStart(2, '0')}` }, data: { S: bigValue } } });
+    }
+    const out = await query(store, {
+      tableName: 'big',
+      keyConditionExpression: 'pk = :p',
+      expressionAttributeValues: { ':p': { S: 'partition1' } },
+    });
+    // Each item is ~300KB; 1MB / 300KB ≈ 3 items max before exceeding 1MB
+    expect(out.items.length).toBeLessThan(5);
+    expect(out.lastEvaluatedKey).toBeDefined();
+  });
+
   // --- DynamoDB ScannedCount/Limit parity (regression for shadow-recon bug) ---
   // DDB: ScannedCount is items examined PRE-filter, but BOTH ScannedCount and Count
   // are bounded by Limit. amazon/dynamodb-local caps ScannedCount at Limit.
