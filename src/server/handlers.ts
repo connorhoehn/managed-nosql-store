@@ -216,6 +216,16 @@ async function handleGetItem(store: ItemStore, body: Record<string, unknown>, ca
   const consistentRead: boolean = b.ConsistentRead ?? true;
   const returnConsumedCapacity: ReturnConsumedCapacity | undefined = b.ReturnConsumedCapacity;
 
+  // Consume read capacity BEFORE executing the read to enforce throttling.
+  // We use the stored item size for accurate RCU calculation (same as DynamoDB
+  // which charges based on stored item, not projected result).
+  if (capacityManager) {
+    const pk = extractPartitionKeyString(store, tableName, key);
+    const storedItem = store.get(tableName, key);
+    const sizeBytes = calculateItemSizeBytes(storedItem);
+    capacityManager.consumeRead(tableName, pk, sizeBytes, consistentRead);
+  }
+
   const out = await getItem(store, {
     tableName,
     key,
@@ -223,13 +233,6 @@ async function handleGetItem(store: ItemStore, body: Record<string, unknown>, ca
     projectionExpression: b.ProjectionExpression,
     expressionAttributeNames: b.ExpressionAttributeNames,
   });
-
-  // Consume read capacity after we know the item size
-  if (capacityManager) {
-    const pk = extractPartitionKeyString(store, tableName, key);
-    const sizeBytes = calculateItemSizeBytes(out.item);
-    capacityManager.consumeRead(tableName, pk, sizeBytes, consistentRead);
-  }
 
   const resp: Record<string, unknown> = {};
   if (out.item) resp['Item'] = out.item;
@@ -254,11 +257,16 @@ async function handleUpdateItem(store: ItemStore, body: Record<string, unknown>,
   const key = b.Key as Key;
   const returnConsumedCapacity: ReturnConsumedCapacity | undefined = b.ReturnConsumedCapacity;
 
-  // For UpdateItem, we consume capacity based on the resulting item size.
-  // We need to execute the operation first to know the final item, then charge.
-  // However, for throttling correctness, we check capacity before executing.
-  // We'll use a conservative estimate (existing item size or 1 WCU minimum).
-  // After the operation, the actual reporting uses the real item size.
+  // For UpdateItem, we consume capacity BEFORE the write to enforce throttling.
+  // We use the existing item size as a conservative estimate (DynamoDB charges
+  // the larger of old/new item size, but we must reject before mutating).
+  if (capacityManager) {
+    const pk = extractPartitionKeyString(store, tableName, key);
+    const existingItem = store.get(tableName, key);
+    const sizeBytes = calculateItemSizeBytes(existingItem);
+    capacityManager.consumeWrite(tableName, pk, sizeBytes);
+  }
+
   const out = await updateItem(store, {
     tableName,
     key,
@@ -269,14 +277,9 @@ async function handleUpdateItem(store: ItemStore, body: Record<string, unknown>,
     expressionAttributeValues: b.ExpressionAttributeValues,
   });
 
-  // Read the updated item from the store to calculate actual WCU
+  // Read the updated item from the store to calculate actual WCU for reporting
   const updatedItem = store.get(tableName, key);
   const sizeBytes = calculateItemSizeBytes(updatedItem);
-
-  if (capacityManager) {
-    const pk = extractPartitionKeyString(store, tableName, key);
-    capacityManager.consumeWrite(tableName, pk, sizeBytes);
-  }
 
   const resp: Record<string, unknown> = {};
   if (out.attributes) resp['Attributes'] = out.attributes;
@@ -360,15 +363,14 @@ async function handleQuery(store: ItemStore, body: Record<string, unknown>, capa
     returnConsumedCapacity: b.ReturnConsumedCapacity,
   });
 
-  // Consume read capacity through the manager for throttling
-  if (capacityManager && out.items.length > 0) {
-    const pk = extractPartitionKeyString(store, b.TableName, out.items[0]);
-    for (const item of out.items) {
-      const sizeBytes = calculateItemSizeBytes(item);
-      capacityManager.consumeRead(b.TableName, pk, sizeBytes, !!b.ConsistentRead);
-    }
-  } else if (capacityManager) {
-    capacityManager.consumeRead(b.TableName, '__query__', 0, !!b.ConsistentRead);
+  // Consume read capacity through the manager for throttling.
+  // Uses consumeMultiRead which sums RCU and performs a single tryConsume
+  // (throws ProvisionedThroughputExceededException if insufficient).
+  if (capacityManager) {
+    const pk = out.items.length > 0
+      ? extractPartitionKeyString(store, b.TableName, out.items[0])
+      : '__query__';
+    capacityManager.consumeMultiRead(b.TableName, pk, out.items, !!b.ConsistentRead);
   }
 
   const resp: Record<string, unknown> = { Items: out.items, Count: out.count, ScannedCount: out.scannedCount };
@@ -401,15 +403,13 @@ async function handleScan(store: ItemStore, body: Record<string, unknown>, capac
     returnConsumedCapacity: b.ReturnConsumedCapacity,
   });
 
-  // Consume read capacity through the manager for throttling
-  if (capacityManager && out.items.length > 0) {
-    const pk = '__scan__';
-    for (const item of out.items) {
-      const sizeBytes = calculateItemSizeBytes(item);
-      capacityManager.consumeRead(b.TableName, pk, sizeBytes, !!b.ConsistentRead);
-    }
-  } else if (capacityManager) {
-    capacityManager.consumeRead(b.TableName, '__scan__', 0, !!b.ConsistentRead);
+  // Consume read capacity through the manager for throttling.
+  // Uses consumeMultiRead which sums RCU and performs a single tryConsume.
+  if (capacityManager) {
+    const pk = out.items.length > 0
+      ? extractPartitionKeyString(store, b.TableName, out.items[0])
+      : '__scan__';
+    capacityManager.consumeMultiRead(b.TableName, pk, out.items, !!b.ConsistentRead);
   }
 
   const resp: Record<string, unknown> = { Items: out.items, Count: out.count, ScannedCount: out.scannedCount };
