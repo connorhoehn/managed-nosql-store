@@ -211,7 +211,10 @@ export class StoreMetrics {
 
     // Error + throttle counters
     this.errorCount = this.registry.counter('errors.total', {});
-    this.throttledCount = this.registry.counter('requests.throttled_total', {});
+    // Dot-form per distributed-core house style (see docs/observability/prometheus.md).
+    // The Prometheus exporter mangles dots → underscores at the wire boundary,
+    // producing the canonical scrapable name `ddb_requests_throttled_total`.
+    this.throttledCount = this.registry.counter('requests.throttled.total', {});
   }
 
   // Operation tracking
