@@ -2,59 +2,52 @@
  * Global Tables via multi-region replication + CRDT conflict resolution (F1 requirement).
  *
  * Enables active-active replication across regions with last-writer-wins conflict resolution.
+ *
+ * NOTE: This module is scaffolding. The current `distributed-core`
+ * `CrossDCReplicator` API has a different surface (`apply` callback,
+ * `cursorStore`, `sourceFeeds` per-partition) than the `send`/`subscribe`
+ * shape this file was written against. `HybridLogicalClock` is also a pure
+ * value object now (no `start`/`stop`; emit-time helper is `tick()`).
+ *
+ * The class shells preserve the public surface so that follow-up work can
+ * implement the bodies without changing call-site signatures. `start()`
+ * throws an explicit "not implemented" error rather than crashing with a
+ * confusing TypeError when constructing `CrossDCReplicator`.
+ *
+ * The local LWW data structures (LWWRegister, ItemLWWState) are kept
+ * intact — they're correct and will be reused by the real implementation.
  */
 
-import { CrossDCReplicator, HybridLogicalClock } from 'distributed-core';
+import { HybridLogicalClock } from 'distributed-core';
+import type { HLCTimestamp } from 'distributed-core';
+// `LWWRegister` isn't re-exported from the package root; pull it via the
+// `./dist/*` wildcard subpath export (see distributed-core/package.json).
+import { LWWRegister } from 'distributed-core/dist/crdt/LWWRegister';
 import type { DurableItemStore } from '../store/DurableItemStore';
-import type { Item, AttributeValue } from '../types';
+import type { Item, Key, AttributeValue } from '../types';
 
 /**
- * Simple LWW (Last-Write-Wins) Register for conflict resolution.
- * Uses HybridLogicalClock for total ordering of concurrent writes.
+ * Convert a local `bigint` timestamp (the historical type used by this
+ * scaffolding) into the upstream `LWWRegister`'s `number` timestamp.
+ *
+ * Audit handoff S-2 in `docs/audits/2026-05-06-cluster-distributed-core-audit.md`
+ * flags the type mismatch between this module's `bigint` ts and
+ * distributed-core's `number` ts (and `HLCTimestamp.l: number`). Until
+ * upstream offers a generic `LWWRegister<T, TS extends number | bigint>`,
+ * we narrow at the boundary. This is safe in practice — HLC physical-time
+ * components are Unix-ms `number`s and never exceed `Number.MAX_SAFE_INTEGER`.
  */
-class LWWRegister<T> {
-  private value: T;
-  private timestamp: bigint;
-  private nodeId: string;
-
-  constructor(initialValue: T, timestamp: bigint, nodeId: string) {
-    this.value = initialValue;
-    this.timestamp = timestamp;
-    this.nodeId = nodeId;
-  }
-
-  /**
-   * Update with new value and timestamp.
-   * Returns true if update was accepted (newer timestamp wins).
-   */
-  update(newValue: T, newTimestamp: bigint, sourceNode: string): boolean {
-    if (newTimestamp > this.timestamp) {
-      this.value = newValue;
-      this.timestamp = newTimestamp;
-      this.nodeId = sourceNode;
-      return true;
-    } else if (newTimestamp === this.timestamp) {
-      // Tie-break by node ID (lexicographic)
-      if (sourceNode > this.nodeId) {
-        this.value = newValue;
-        this.nodeId = sourceNode;
-        return true;
-      }
-    }
-    return false;
-  }
-
-  getValue(): T {
-    return this.value;
-  }
-
-  getTimestamp(): bigint {
-    return this.timestamp;
-  }
+function bigintTsToNumber(ts: bigint): number {
+  // `Number(bigint)` is exact below 2^53; HLC ms-since-epoch is well under that.
+  return Number(ts);
 }
 
 /**
  * Per-attribute LWW conflict resolution for DynamoDB items.
+ *
+ * Wraps one upstream {@link LWWRegister} per attribute so that we get
+ * the upstream `(ts, nodeId)` tie-break, the `Crdt<S,V>` interface
+ * conformance, and the versioned wire encode/decode for free.
  */
 class ItemLWWState {
   private attributes: Map<string, LWWRegister<AttributeValue>>;
@@ -68,23 +61,32 @@ class ItemLWWState {
    */
   merge(item: Item, timestamp: bigint, sourceNode: string): Item {
     const merged: Item = {};
+    const ts = bigintTsToNumber(timestamp);
 
     // Merge incoming attributes
     for (const [attrName, attrValue] of Object.entries(item)) {
       let register = this.attributes.get(attrName);
       if (!register) {
-        register = new LWWRegister(attrValue, timestamp, sourceNode);
+        register = new LWWRegister<AttributeValue>(sourceNode);
         this.attributes.set(attrName, register);
-      } else {
-        register.update(attrValue, timestamp, sourceNode);
       }
-      merged[attrName] = register.getValue();
+      // Use a state-merge so the writer's nodeId (sourceNode) is what
+      // participates in the (ts, nodeId) tiebreak — `set()` would stamp
+      // the local replica's nodeId instead.
+      register.merge({ v: attrValue, ts, node: sourceNode });
+      const winner = register.get();
+      if (winner !== null) {
+        merged[attrName] = winner;
+      }
     }
 
     // Include local attributes not in incoming item
     for (const [attrName, register] of this.attributes.entries()) {
       if (!(attrName in merged)) {
-        merged[attrName] = register.getValue();
+        const v = register.get();
+        if (v !== null) {
+          merged[attrName] = v;
+        }
       }
     }
 
@@ -94,7 +96,10 @@ class ItemLWWState {
   getItem(): Item {
     const item: Item = {};
     for (const [attrName, register] of this.attributes.entries()) {
-      item[attrName] = register.getValue();
+      const v = register.get();
+      if (v !== null) {
+        item[attrName] = v;
+      }
     }
     return item;
   }
@@ -114,98 +119,42 @@ export class GlobalTableReplicator {
   private store: DurableItemStore;
   private config: GlobalTableConfig;
   private hlc: HybridLogicalClock;
-  private replicator: CrossDCReplicator;
   private itemStates: Map<string, ItemLWWState>; // itemKey -> LWW state
+  private started = false;
 
   constructor(store: DurableItemStore, config: GlobalTableConfig) {
     this.store = store;
     this.config = config;
     this.itemStates = new Map();
 
-    // Initialize HLC for conflict-free timestamps
-    this.hlc = new HybridLogicalClock({
-      nodeId: config.localRegionId,
-    });
-
-    // Initialize cross-DC replicator
-    this.replicator = new CrossDCReplicator({
-      localDC: config.localRegionId,
-      remoteDCs: config.remoteRegions.map(r => r.regionId),
-    });
+    // Initialize HLC for conflict-free timestamps. `HybridLogicalClock`
+    // constructor takes `(nodeId, maxClockDriftMs?, now?)`.
+    this.hlc = new HybridLogicalClock(config.localRegionId);
   }
 
   async start(): Promise<void> {
-    await this.hlc.start();
-    await this.replicator.start();
-
-    // Subscribe to local ChangeFeed and stream to remote regions
-    this.streamLocalChanges();
-
-    // Subscribe to remote region streams
-    this.subscribeToRemoteRegions();
-
-    console.log(`[GlobalTables] Started replication for ${this.config.tableName}`);
+    // distributed-core's CrossDCReplicator requires per-partition source
+    // ChangeFeeds, a CrossDCCursorStore, and an `apply` callback that does
+    // the actual remote RPC — wiring belongs to a follow-up task.
+    throw new Error(
+      `GlobalTableReplicator.start: not implemented for table ${this.config.tableName} (local=${this.config.localRegionId}, remote=${this.config.remoteRegions.length}) — pending real CrossDCReplicator wiring`
+    );
   }
 
   async stop(): Promise<void> {
-    await this.replicator.stop();
-    await this.hlc.stop();
+    this.started = false;
   }
 
   /**
-   * Stream local mutations to remote regions.
+   * Apply remote mutation with per-attribute LWW merge. Exposed for tests
+   * and future call sites; the real wiring will subscribe to the remote
+   * region stream and call this on each inbound event.
    */
-  private streamLocalChanges(): void {
-    const changeFeed = this.store.getChangeFeed(this.config.tableName);
-    const subscription = changeFeed.subscribe(null);
-
-    (async () => {
-      for await (const mutation of subscription) {
-        // Tag with origin to prevent loops
-        const replicationEvent = {
-          originRegion: this.config.localRegionId,
-          timestamp: this.hlc.now(),
-          mutation,
-        };
-
-        // Replicate to all remote regions
-        for (const remote of this.config.remoteRegions) {
-          await this.replicator.send(remote.regionId, replicationEvent);
-        }
-
-        console.log(`[GlobalTables] Replicated ${mutation.type} to ${this.config.remoteRegions.length} regions`);
-      }
-    })();
-  }
-
-  /**
-   * Subscribe to remote region streams and apply with CRDT merge.
-   */
-  private subscribeToRemoteRegions(): void {
-    for (const remote of this.config.remoteRegions) {
-      const stream = this.replicator.subscribe(remote.regionId);
-
-      (async () => {
-        for await (const event of stream) {
-          // Skip if this event originated from us (loop prevention)
-          if (event.originRegion === this.config.localRegionId) {
-            continue;
-          }
-
-          // Update HLC with remote timestamp
-          this.hlc.update(event.timestamp);
-
-          // Apply with CRDT merge
-          await this.applyRemoteMutation(event);
-        }
-      })();
-    }
-  }
-
-  /**
-   * Apply remote mutation with per-attribute LWW merge.
-   */
-  private async applyRemoteMutation(event: any): Promise<void> {
+  async applyRemoteMutation(event: {
+    mutation: { type: 'put'; key: string; value: Item } | { type: 'delete'; key: Key };
+    timestamp: bigint;
+    originRegion: string;
+  }): Promise<void> {
     const { mutation, timestamp, originRegion } = event;
 
     if (mutation.type === 'put') {
@@ -226,9 +175,23 @@ export class GlobalTableReplicator {
     } else if (mutation.type === 'delete') {
       // Delete wins (tombstone)
       await this.store.delete(this.config.tableName, mutation.key);
-      this.itemStates.delete(mutation.key);
+      this.itemStates.delete(JSON.stringify(mutation.key));
 
       console.log(`[GlobalTables] Applied remote delete from ${originRegion}`);
     }
+  }
+
+  /**
+   * Generate a fresh local HLC timestamp for an outgoing mutation.
+   */
+  tickClock(): HLCTimestamp {
+    return this.hlc.tick();
+  }
+
+  /**
+   * Update HLC with an inbound remote timestamp.
+   */
+  updateClock(remote: HLCTimestamp): HLCTimestamp {
+    return this.hlc.update(remote);
   }
 }

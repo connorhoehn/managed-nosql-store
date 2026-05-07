@@ -1,69 +1,84 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import { ItemStore } from '../src/store/ItemStore';
 import { createTable } from '../src/operations/create-table';
+import { putItem } from '../src/operations/put-item';
 import { deleteTable } from '../src/operations/delete-table';
 import { ResourceNotFoundException } from '../src/errors';
 
-describe('DeleteTable', () => {
-  let store: ItemStore;
+let store: ItemStore;
 
-  beforeEach(() => {
-    store = new ItemStore();
-  });
+beforeEach(() => {
+  store = new ItemStore();
+});
 
-  it('deletes an existing table', () => {
+describe('DeleteTable operation', () => {
+  it('removes the table and its items', () => {
     createTable(store, {
-      tableName: 'Users',
+      tableName: 'foo',
       hashKey: { name: 'id', type: 'S' },
     });
+    putItem(store, { tableName: 'foo', item: { id: { S: '1' }, v: { S: 'a' } } });
 
-    expect(store.listTables()).toContain('Users');
-
-    deleteTable(store, { tableName: 'Users' });
-
-    expect(store.listTables()).not.toContain('Users');
+    const out = deleteTable(store, { tableName: 'foo' });
+    expect(out.tableDescription.tableStatus).toBe('DELETING');
+    expect(out.tableDescription.tableName).toBe('foo');
+    expect(store.listTables()).not.toContain('foo');
   });
 
-  it('throws ResourceNotFoundException when table does not exist', () => {
-    expect(() => deleteTable(store, { tableName: 'NonExistent' }))
-      .toThrow(ResourceNotFoundException);
+  it('throws ResourceNotFoundException on missing table', () => {
+    expect(() => deleteTable(store, { tableName: 'nope' })).toThrow(ResourceNotFoundException);
   });
 
-  it('deletes table with GSIs', () => {
+  it('drops GSI stores', () => {
     createTable(store, {
-      tableName: 'Products',
+      tableName: 'foo',
       hashKey: { name: 'id', type: 'S' },
-      gsis: [
-        {
-          indexName: 'CategoryIndex',
-          hashKey: { name: 'category', type: 'S' },
-        },
-      ],
+      gsis: [{ indexName: 'gsi1', hashKey: { name: 'gk', type: 'S' } }],
     });
+    putItem(store, { tableName: 'foo', item: { id: { S: '1' }, gk: { S: 'a' } } });
 
-    expect(store.listTables()).toContain('Products');
-
-    deleteTable(store, { tableName: 'Products' });
-
-    expect(store.listTables()).not.toContain('Products');
+    deleteTable(store, { tableName: 'foo' });
+    expect(() => store.queryGSI('foo', 'gsi1', { S: 'a' })).toThrow(ResourceNotFoundException);
   });
 
-  it('allows recreating a deleted table', () => {
+  it('drops stream state for the table', () => {
     createTable(store, {
-      tableName: 'Events',
+      tableName: 'foo',
+      hashKey: { name: 'id', type: 'S' },
+      streamEnabled: true,
+    });
+    expect(store.streams.getStreamArn('foo')).toBeDefined();
+
+    deleteTable(store, { tableName: 'foo' });
+    expect(store.streams.getStreamArn('foo')).toBeUndefined();
+    expect(store.streams.listStreams()).toHaveLength(0);
+  });
+
+  it('drops TTL state when table is deleted and recreated', () => {
+    createTable(store, {
+      tableName: 'foo',
+      hashKey: { name: 'id', type: 'S' },
+      ttlAttribute: 'expiresAt',
+    });
+    deleteTable(store, { tableName: 'foo' });
+
+    createTable(store, {
+      tableName: 'foo',
       hashKey: { name: 'id', type: 'S' },
     });
+    expect(store.getTtlAttribute('foo')).toBeUndefined();
+  });
 
-    deleteTable(store, { tableName: 'Events' });
-
-    // Should be able to create again with same name
+  it('allows the table to be recreated after deletion', () => {
     createTable(store, {
-      tableName: 'Events',
-      hashKey: { name: 'eventId', type: 'S' },
+      tableName: 'foo',
+      hashKey: { name: 'id', type: 'S' },
     });
-
-    expect(store.listTables()).toContain('Events');
-    const schema = store.describeTable('Events');
-    expect(schema.hashKey.name).toBe('eventId');
+    deleteTable(store, { tableName: 'foo' });
+    createTable(store, {
+      tableName: 'foo',
+      hashKey: { name: 'id', type: 'S' },
+    });
+    expect(store.listTables()).toContain('foo');
   });
 });

@@ -1,15 +1,68 @@
+/**
+ * HttpServer — the data-plane DDB-wire-protocol HTTP entrypoint.
+ *
+ * Built on top of distributed-core's `AdmissionHttpServer` primitive
+ * (handoff #373) — that ships the body-size guard, slow-loris read timeout,
+ * and admission-control gating that this file used to hand-roll. We're left
+ * with the DDB-specific glue:
+ *
+ *   - `X-Amz-Target` parsing → operation name → handler dispatch
+ *   - Response shaping for the dashboard GET routes (HTML + metrics JSON)
+ *   - Per-operation latency / error metric recording
+ *   - DDB-shaped error envelope for handler errors (via `ddbErrorEnvelope`)
+ *
+ * Public API kept stable:
+ *   - constructor signature (`HttpServerOptions`, including `throttle` +
+ *     `bodyLimits` overrides).
+ *   - `start()` / `stop()` lifecycle.
+ *   - `requestThrottle` getter — tests pre-saturate this counter to drive
+ *     synthetic backpressure scenarios. The mirror keeps the legacy
+ *     `RequestThrottle` semantics (acquire/release on a counter) in lock-
+ *     step with AdmissionHttpServer's own admission state.
+ *   - `metrics` (`StoreMetrics`) — unchanged.
+ *   - `itemStore` getter — unchanged.
+ */
+
 import http from 'http';
 import fs from 'fs';
 import path from 'path';
+import {
+  AdmissionHttpServer,
+  type AdmissionRequest,
+  type AdmissionResponse,
+} from 'distributed-core';
 import { ItemStore } from '../store/ItemStore';
+import { TTLSweeper } from '../ttl/TTLSweeper';
 import { dispatch } from './handlers';
-import { LocalMetrics, OperationName } from '../metrics/LocalMetrics';
+import { StoreMetrics, OperationName } from '../metrics/StoreMetrics';
+import {
+  RequestThrottle,
+  RequestThrottleConfig,
+} from './RequestThrottle';
+import {
+  loadThrottleConfigFromEnv,
+  loadBodyLimitsFromEnv,
+  ddbErrorEnvelope,
+  type BodyLimitsEnvConfig,
+} from './glue';
+import { assertJsonDepthAndKeys } from './validation';
+import { ValidationException } from '../errors';
 
 export interface HttpServerOptions {
   port?: number;
   host?: string;
   /** TTL sweep interval in seconds (default 300). Set to 0 to disable. */
   ttlSweepIntervalSeconds?: number;
+  /**
+   * Override request throttle / backpressure settings. Defaults are read
+   * from env vars (BACKPRESSURE_*). Pass `{ enabled: false }` to disable.
+   */
+  throttle?: Partial<RequestThrottleConfig>;
+  /**
+   * Override request body-size + read-timeout limits. Defaults are read from
+   * env vars (MAX_REQUEST_BODY_BYTES, REQUEST_READ_TIMEOUT_MS).
+   */
+  bodyLimits?: Partial<BodyLimitsEnvConfig>;
 }
 
 // Map X-Amz-Target action names to OperationName enum values
@@ -35,41 +88,71 @@ const TARGET_TO_OP: Record<string, OperationName> = {
   'DynamoDB_20120810.GetRecords': 'GetRecords',
 };
 
+/** DDB SDKs read `__type` from the JSON body regardless of HTTP status. */
+const DDB_CT = 'application/x-amz-json-1.0';
+
 export class HttpServer {
-  private server: http.Server;
+  private readonly admission: AdmissionHttpServer;
   private store: ItemStore;
-  private sweepTimer: ReturnType<typeof setInterval> | undefined;
-  readonly metrics: LocalMetrics;
+  private ttlSweeper: TTLSweeper | undefined;
+  readonly metrics: StoreMetrics;
+  /** Mirror counter for the `requestThrottle` getter (tests use it). */
+  private readonly throttleMirror: RequestThrottle;
+  private readonly throttleEnabled: boolean;
 
   constructor(store?: ItemStore, private options: HttpServerOptions = {}) {
     this.store = store ?? new ItemStore();
-    this.metrics = new LocalMetrics();
-    this.server = http.createServer((req, res) => this.handleRequest(req, res));
-  }
+    this.metrics = new StoreMetrics();
 
-  get itemStore(): ItemStore { return this.store; }
+    const envCfg = loadThrottleConfigFromEnv();
+    const cfg: RequestThrottleConfig = { ...envCfg, ...(options.throttle ?? {}) };
+    this.throttleEnabled = cfg.enabled !== false;
+    this.throttleMirror = new RequestThrottle(cfg);
 
-  start(): Promise<void> {
-    const port = this.options.port ?? 8000;
-    const host = this.options.host ?? '127.0.0.1';
-    const sweepInterval = (this.options.ttlSweepIntervalSeconds ?? 300) * 1000;
-    if (sweepInterval > 0) {
-      this.sweepTimer = setInterval(() => this.store.sweepExpired(), sweepInterval);
-      if (this.sweepTimer.unref) this.sweepTimer.unref();
-    }
-    return new Promise((resolve, reject) => {
-      this.server.once('error', reject);
-      this.server.listen(port, host, () => resolve());
+    const envLimits = loadBodyLimitsFromEnv();
+    const limits = { ...envLimits, ...(options.bodyLimits ?? {}) };
+
+    this.metrics.setBackpressureProvider(() => this.throttleMirror.stats());
+
+    this.admission = new AdmissionHttpServer({
+      port: options.port ?? 8000,
+      hostname: options.host ?? '127.0.0.1',
+      backpressure: {
+        enabled: this.throttleEnabled,
+        maxInFlight: cfg.maxInFlight,
+        maxQueueSize: cfg.maxQueueSize ?? cfg.maxInFlight,
+      },
+      bodyLimits: {
+        maxBytes: limits.maxBodyBytes,
+        readTimeoutMs: limits.readTimeoutMs,
+      },
+      onRequest: (req, res) => this.dispatchRequest(req, res),
+      errorMapper: (err) => ddbErrorEnvelope(err),
     });
   }
 
-  stop(): Promise<void> {
-    if (this.sweepTimer) { clearInterval(this.sweepTimer); this.sweepTimer = undefined; }
-    return new Promise((resolve, reject) => this.server.close(err => err ? reject(err) : resolve()));
+  get itemStore(): ItemStore { return this.store; }
+  /** Exposed for tests + diagnostics. */
+  get requestThrottle(): RequestThrottle { return this.throttleMirror; }
+  /** Underlying Node HTTP server (kept for back-compat with tests reading `.server.address()`). */
+  get server(): http.Server { return this.admission.nodeServer; }
+
+  start(): Promise<void> {
+    const sweepInterval = (this.options.ttlSweepIntervalSeconds ?? 300) * 1000;
+    if (sweepInterval > 0) {
+      this.ttlSweeper = new TTLSweeper(this.store, { sweepIntervalMs: sweepInterval });
+      this.ttlSweeper.start();
+    }
+    return this.admission.start();
   }
 
-  private handleRequest(req: http.IncomingMessage, res: http.ServerResponse): void {
-    // Dashboard routes (GET only)
+  stop(): Promise<void> {
+    if (this.ttlSweeper) { this.ttlSweeper.stop(); this.ttlSweeper = undefined; }
+    return this.admission.stop();
+  }
+
+  private dispatchRequest(req: AdmissionRequest, res: AdmissionResponse): void {
+    // ─── Dashboard routes (GET only) ─────────────────────────────────────────
     if (req.method === 'GET') {
       if (req.url === '/dashboard' || req.url === '/dashboard/') {
         return this.serveDashboard(res);
@@ -77,54 +160,84 @@ export class HttpServer {
       if (req.url === '/dashboard/metrics') {
         return this.serveMetrics(res);
       }
-      res.writeHead(404, { 'Content-Type': 'text/plain' });
-      res.end('Not Found');
+      res.text(404, 'Not Found');
       return;
     }
 
     if (req.method !== 'POST') {
-      res.writeHead(405, { 'Content-Type': 'application/x-amz-json-1.0' });
-      res.end(JSON.stringify({ __type: 'MethodNotAllowedException', message: 'Only POST is supported' }));
+      res.json(405, { __type: 'MethodNotAllowedException', message: 'Only POST is supported' }, {
+        'Content-Type': DDB_CT,
+      });
       return;
     }
 
     const target = req.headers['x-amz-target'] as string | undefined;
     if (!target) {
-      res.writeHead(400, { 'Content-Type': 'application/x-amz-json-1.0' });
-      res.end(JSON.stringify({ __type: 'MissingAction', message: 'X-Amz-Target header required' }));
+      res.json(400, { __type: 'MissingAction', message: 'X-Amz-Target header required' }, {
+        'Content-Type': DDB_CT,
+      });
       return;
     }
 
-    let raw = '';
-    req.on('data', chunk => { raw += chunk; });
-    req.on('end', () => {
-      let body: Record<string, unknown>;
-      try {
-        body = raw ? JSON.parse(raw) : {};
-      } catch {
-        res.writeHead(400, { 'Content-Type': 'application/x-amz-json-1.0' });
-        res.end(JSON.stringify({ __type: 'SerializationException', message: 'Invalid JSON body' }));
+    let body: Record<string, unknown>;
+    try {
+      // H-4: pre-scan raw body for excessive nesting / key count BEFORE
+      // handing to native JSON.parse. This is an O(n) string walk that
+      // bounds the worst-case shape an attacker can present to V8.
+      if (req.body) assertJsonDepthAndKeys(req.body);
+      body = req.body ? JSON.parse(req.body) : {};
+    } catch (err) {
+      // Distinguish ValidationException (depth/key cap) from JSON syntax
+      // errors so DDB SDK clients see the appropriate __type.
+      if (err instanceof ValidationException) {
+        res.json(400, { __type: 'ValidationException', message: err.message }, {
+          'Content-Type': DDB_CT,
+        });
         return;
       }
+      res.json(400, { __type: 'SerializationException', message: 'Invalid JSON body' }, {
+        'Content-Type': DDB_CT,
+      });
+      return;
+    }
 
-      const t0 = Date.now();
-      const result = dispatch(this.store, target, body);
-      const latencyMs = Date.now() - t0;
-
-      const op = TARGET_TO_OP[target];
-      if (op) {
-        const isError = result.status >= 400;
-        this.metrics.record(op, latencyMs, isError);
-
-        // Refresh per-table stats after write operations
-        if (['PutItem', 'UpdateItem', 'DeleteItem', 'BatchWriteItem', 'TransactWriteItems', 'CreateTable', 'DeleteTable'].includes(op)) {
-          this.refreshTableStats();
-        }
+    // Mirror admission counter so `requestThrottle.stats()` reports requests
+    // observed through the admission path. We do NOT gate on this — the
+    // upstream AdmissionHttpServer already gated; by the time we land here
+    // the slot is already held in its bookkeeping. The mirror just gives
+    // tests visibility into accepted/in-flight numbers.
+    let mirrored = false;
+    if (this.throttleEnabled) {
+      mirrored = this.throttleMirror.tryAcquire();
+    }
+    const releaseMirror = (): void => {
+      if (mirrored) {
+        mirrored = false;
+        this.throttleMirror.release();
       }
+    };
 
-      res.writeHead(result.status, { 'Content-Type': 'application/x-amz-json-1.0' });
-      res.end(JSON.stringify(result.body));
-    });
+    const t0 = Date.now();
+    let dispatched: { status: number; body: object };
+    try {
+      dispatched = dispatch(this.store, target, body);
+    } finally {
+      releaseMirror();
+    }
+    const latencyMs = Date.now() - t0;
+
+    const op = TARGET_TO_OP[target];
+    if (op) {
+      const isError = dispatched.status >= 400;
+      this.metrics.record(op, latencyMs, isError);
+
+      // Refresh per-table stats after write operations
+      if (['PutItem', 'UpdateItem', 'DeleteItem', 'BatchWriteItem', 'TransactWriteItems', 'CreateTable', 'DeleteTable'].includes(op)) {
+        this.refreshTableStats();
+      }
+    }
+
+    res.json(dispatched.status, dispatched.body, { 'Content-Type': DDB_CT });
   }
 
   private refreshTableStats(): void {
@@ -136,7 +249,7 @@ export class HttpServer {
     }
   }
 
-  private serveDashboard(res: http.ServerResponse): void {
+  private serveDashboard(res: AdmissionResponse): void {
     // Try ops/ relative to project root, then fall back to dist/
     const candidates = [
       path.join(__dirname, '../../ops/dashboard.html'),
@@ -144,21 +257,15 @@ export class HttpServer {
     ];
     for (const p of candidates) {
       if (fs.existsSync(p)) {
-        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-        res.end(fs.readFileSync(p, 'utf8'));
+        res.raw(200, fs.readFileSync(p, 'utf8'), { 'Content-Type': 'text/html; charset=utf-8' });
         return;
       }
     }
-    res.writeHead(404, { 'Content-Type': 'text/plain' });
-    res.end('Dashboard HTML not found. Run from project root.');
+    res.text(404, 'Dashboard HTML not found. Run from project root.');
   }
 
-  private serveMetrics(res: http.ServerResponse): void {
-    const snap = this.metrics.snapshot();
-    res.writeHead(200, {
-      'Content-Type': 'application/json',
-      'Access-Control-Allow-Origin': '*',
-    });
-    res.end(JSON.stringify(snap));
+  private serveMetrics(res: AdmissionResponse): void {
+    const snap = this.metrics.dashboardSnapshot();
+    res.json(200, snap, { 'Access-Control-Allow-Origin': '*' });
   }
 }

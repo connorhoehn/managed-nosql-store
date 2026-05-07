@@ -3,6 +3,7 @@ import { ItemStore } from '../store/ItemStore';
 import { evaluateCondition } from '../expressions/condition';
 import { applyUpdateExpression } from '../expressions/update';
 import { ConditionalCheckFailedException } from '../errors';
+import { validateExpressionAttributeNames } from '../expressions/attribute-name-validator';
 
 export interface UpdateItemInput {
   tableName: string;
@@ -20,6 +21,11 @@ export interface UpdateItemOutput {
 
 export function updateItem(store: ItemStore, input: UpdateItemInput): UpdateItemOutput {
   const { tableName, key, updateExpression, conditionExpression, returnValues = 'NONE' } = input;
+  // H-3: validate the entire ExpressionAttributeNames map up-front so a
+  // malicious entry rejects even if the updateExpression never references
+  // its placeholder. resolveName() will re-validate any name it resolves —
+  // this is just fail-fast.
+  validateExpressionAttributeNames(input.expressionAttributeNames);
   const ctx: ExpressionContext = {
     expressionAttributeNames: input.expressionAttributeNames,
     expressionAttributeValues: input.expressionAttributeValues,

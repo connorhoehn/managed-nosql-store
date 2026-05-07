@@ -9,6 +9,11 @@
  * "NotLeaderException" with a hint to retry against the leader. In production
  * deployments, a load balancer or client-side routing handles leader discovery.
  *
+ * Built on top of distributed-core's `AdmissionHttpServer` primitive
+ * (handoff #373) — body-size guard, slow-loris read timeout, and admission
+ * control all live in the upstream module. Only the DDB-wire / Raft-routing
+ * glue lives here.
+ *
  * Environment variables:
  *   NODE_ID         — unique node identifier
  *   CLUSTER_NODES   — comma-separated peer IDs
@@ -19,9 +24,25 @@
  */
 
 import http from 'http';
+import {
+  AdmissionHttpServer,
+  type AdmissionRequest,
+  type AdmissionResponse,
+} from 'distributed-core';
 import { DistributedRaftNode, DistributedRaftNodeConfig } from './DistributedRaftNode';
-import { DynamoCommand } from './DynamoStateMachine';
 import { dispatch } from '../../server/handlers';
+import {
+  RequestThrottle,
+  RequestThrottleConfig,
+} from '../../server/RequestThrottle';
+import {
+  loadThrottleConfigFromEnv,
+  loadBodyLimitsFromEnv,
+  ddbErrorEnvelope,
+  type BodyLimitsEnvConfig,
+} from '../../server/glue';
+import { assertJsonDepthAndKeys } from '../../server/validation';
+import { ValidationException } from '../../errors';
 import type { Item, Key } from '../../types';
 
 /** Operations that mutate state and must go through Raft consensus. */
@@ -50,6 +71,9 @@ const READ_OPERATIONS = new Set([
   'GetRecords',
 ]);
 
+/** DDB SDKs read `__type` from the JSON body regardless of HTTP status. */
+const DDB_CT = 'application/x-amz-json-1.0';
+
 export interface RaftClusterServerConfig {
   /** HTTP API port. Default: 8000. */
   httpPort?: number;
@@ -57,6 +81,16 @@ export interface RaftClusterServerConfig {
   httpHost?: string;
   /** Raft node configuration. */
   raft: DistributedRaftNodeConfig;
+  /**
+   * Request throttle / backpressure overrides. Defaults are read from env
+   * vars (BACKPRESSURE_*). Pass `{ enabled: false }` to disable.
+   */
+  throttle?: Partial<RequestThrottleConfig>;
+  /**
+   * Override request body-size + read-timeout limits. Defaults are read from
+   * env vars (MAX_REQUEST_BODY_BYTES, REQUEST_READ_TIMEOUT_MS).
+   */
+  bodyLimits?: Partial<BodyLimitsEnvConfig>;
 }
 
 /**
@@ -67,13 +101,47 @@ export class RaftClusterServer {
   private readonly httpPort: number;
   private readonly httpHost: string;
   private readonly raftNode: DistributedRaftNode;
-  private httpServer: http.Server | null = null;
+  private readonly throttleMirror: RequestThrottle;
+  private readonly throttleEnabled: boolean;
+  private admission: AdmissionHttpServer | null = null;
+  private readonly admissionConfig: ConstructorParameters<typeof AdmissionHttpServer>[0];
   private started = false;
 
   constructor(config: RaftClusterServerConfig) {
     this.httpPort = config.httpPort ?? 8000;
     this.httpHost = config.httpHost ?? '0.0.0.0';
     this.raftNode = new DistributedRaftNode(config.raft);
+
+    const envCfg = loadThrottleConfigFromEnv();
+    const cfg: RequestThrottleConfig = { ...envCfg, ...(config.throttle ?? {}) };
+    this.throttleEnabled = cfg.enabled !== false;
+    this.throttleMirror = new RequestThrottle(cfg);
+
+    const envLimits = loadBodyLimitsFromEnv();
+    const limits = { ...envLimits, ...(config.bodyLimits ?? {}) };
+
+    this.admissionConfig = {
+      port: this.httpPort,
+      hostname: this.httpHost,
+      backpressure: {
+        enabled: this.throttleEnabled,
+        maxInFlight: cfg.maxInFlight,
+        maxQueueSize: cfg.maxQueueSize ?? cfg.maxInFlight,
+      },
+      bodyLimits: {
+        maxBytes: limits.maxBodyBytes,
+        readTimeoutMs: limits.readTimeoutMs,
+      },
+      onRequest: (req, res) => this.dispatchRequest(req, res),
+      errorMapper: (err) => ddbErrorEnvelope(err),
+    };
+  }
+
+  /** Exposed for tests + diagnostics. */
+  get requestThrottle(): RequestThrottle { return this.throttleMirror; }
+  /** Underlying Node HTTP server (kept for back-compat). */
+  get httpServer(): http.Server | null {
+    return this.admission ? this.admission.nodeServer : null;
   }
 
   /**
@@ -85,13 +153,10 @@ export class RaftClusterServer {
     // Start Raft consensus first
     await this.raftNode.start();
 
-    // Start HTTP server
-    this.httpServer = http.createServer((req, res) => this.handleRequest(req, res));
-
-    await new Promise<void>((resolve, reject) => {
-      this.httpServer!.once('error', reject);
-      this.httpServer!.listen(this.httpPort, this.httpHost, () => resolve());
-    });
+    // Construct + start the AdmissionHttpServer. We construct here (not in
+    // the ctor) so each `start()` after a `stop()` gets a fresh listener.
+    this.admission = new AdmissionHttpServer(this.admissionConfig);
+    await this.admission.start();
 
     this.started = true;
     console.log(
@@ -107,11 +172,9 @@ export class RaftClusterServer {
   async stop(): Promise<void> {
     if (!this.started) return;
 
-    if (this.httpServer) {
-      await new Promise<void>((resolve, reject) => {
-        this.httpServer!.close(err => err ? reject(err) : resolve());
-      });
-      this.httpServer = null;
+    if (this.admission) {
+      await this.admission.stop();
+      this.admission = null;
     }
 
     await this.raftNode.stop();
@@ -125,47 +188,61 @@ export class RaftClusterServer {
     return this.raftNode;
   }
 
-  private handleRequest(req: http.IncomingMessage, res: http.ServerResponse): void {
+  private dispatchRequest(req: AdmissionRequest, res: AdmissionResponse): Promise<void> | void {
     // Health/status endpoint
     if (req.method === 'GET' && req.url === '/cluster/status') {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({
+      res.json(200, {
         nodeId: this.raftNode.config.nodeId,
         role: this.raftNode.getRole(),
         leader: this.raftNode.getLeaderId(),
         term: this.raftNode.getCurrentTerm(),
-      }));
+      });
       return;
     }
 
     if (req.method !== 'POST') {
-      res.writeHead(405, { 'Content-Type': 'application/x-amz-json-1.0' });
-      res.end(JSON.stringify({ __type: 'MethodNotAllowedException' }));
+      res.json(405, { __type: 'MethodNotAllowedException' }, { 'Content-Type': DDB_CT });
       return;
     }
 
     const target = req.headers['x-amz-target'] as string | undefined;
     if (!target) {
-      res.writeHead(400, { 'Content-Type': 'application/x-amz-json-1.0' });
-      res.end(JSON.stringify({ __type: 'MissingAction', message: 'X-Amz-Target required' }));
+      res.json(400, { __type: 'MissingAction', message: 'X-Amz-Target required' }, {
+        'Content-Type': DDB_CT,
+      });
       return;
     }
 
-    let raw = '';
-    req.on('data', chunk => { raw += chunk; });
-    req.on('end', () => {
-      let body: Record<string, unknown>;
-      try {
-        body = raw ? JSON.parse(raw) : {};
-      } catch {
-        res.writeHead(400, { 'Content-Type': 'application/x-amz-json-1.0' });
-        res.end(JSON.stringify({ __type: 'SerializationException' }));
+    let body: Record<string, unknown>;
+    try {
+      // H-4: see HttpServer.ts for rationale.
+      if (req.body) assertJsonDepthAndKeys(req.body);
+      body = req.body ? JSON.parse(req.body) : {};
+    } catch (err) {
+      if (err instanceof ValidationException) {
+        res.json(400, { __type: 'ValidationException', message: err.message }, {
+          'Content-Type': DDB_CT,
+        });
         return;
       }
+      res.json(400, { __type: 'SerializationException' }, { 'Content-Type': DDB_CT });
+      return;
+    }
 
-      const opName = target.split('.').pop() ?? '';
-      this.routeOperation(opName, body, res);
-    });
+    // Mirror admission counter (see HttpServer.ts for rationale).
+    let mirrored = false;
+    if (this.throttleEnabled) {
+      mirrored = this.throttleMirror.tryAcquire();
+    }
+    const releaseMirror = (): void => {
+      if (mirrored) {
+        mirrored = false;
+        this.throttleMirror.release();
+      }
+    };
+
+    const opName = target.split('.').pop() ?? '';
+    return this.routeOperation(opName, body, res).finally(releaseMirror);
   }
 
   /**
@@ -175,18 +252,20 @@ export class RaftClusterServer {
    * - Writes: must go through Raft consensus (propose to leader)
    * - Reads: served from local state machine (optionally with readIndex for consistency)
    */
-  private routeOperation(
+  private async routeOperation(
     opName: string,
     body: Record<string, unknown>,
-    res: http.ServerResponse,
-  ): void {
+    res: AdmissionResponse,
+  ): Promise<void> {
     if (WRITE_OPERATIONS.has(opName)) {
-      this.handleWrite(opName, body, res);
+      await this.handleWrite(opName, body, res);
     } else if (READ_OPERATIONS.has(opName)) {
       this.handleRead(opName, body, res);
     } else {
-      res.writeHead(400, { 'Content-Type': 'application/x-amz-json-1.0' });
-      res.end(JSON.stringify({ __type: 'UnknownOperationException', message: `Unknown operation: ${opName}` }));
+      res.json(400, {
+        __type: 'UnknownOperationException',
+        message: `Unknown operation: ${opName}`,
+      }, { 'Content-Type': DDB_CT });
     }
   }
 
@@ -195,47 +274,35 @@ export class RaftClusterServer {
    * Only the leader can accept writes. If this node is not the leader,
    * return NotLeaderException with a hint about the current leader.
    */
-  private handleWrite(opName: string, body: Record<string, unknown>, res: http.ServerResponse): void {
-    // Reject writes if not the leader
+  private async handleWrite(opName: string, body: Record<string, unknown>, res: AdmissionResponse): Promise<void> {
     if (!this.raftNode.isLeader()) {
       const leaderId = this.raftNode.getLeaderId();
-      res.writeHead(503, { 'Content-Type': 'application/x-amz-json-1.0' });
-      res.end(JSON.stringify({
+      res.json(503, {
         __type: 'NotLeaderException',
         message: `This node is not the leader. Current leader: ${leaderId ?? 'unknown (election in progress)'}`,
         leader: leaderId,
-      }));
+      }, { 'Content-Type': DDB_CT });
       return;
     }
 
-    // For write operations, we still use the dispatch function which writes
-    // to the local store. The Raft state machine ensures this store is the
-    // authoritative copy. The writes are linearizable because:
-    //   1. Only the leader accepts writes
-    //   2. The leader's store IS the committed Raft state
-    //   3. The Raft log replicates to followers via AppendEntries
-    //
-    // For single-item mutations we ALSO propose through Raft for proper
-    // replication. For complex operations (batch, transact) that need the
-    // full expression evaluation engine, we use a two-phase approach:
-    // evaluate locally then replicate the result.
-    this.proposeWrite(opName, body).then(result => {
-      res.writeHead(result.status, { 'Content-Type': 'application/x-amz-json-1.0' });
-      res.end(JSON.stringify(result.body));
-    }).catch(err => {
-      // If we lost leadership mid-write
-      if (err?.name === 'NotLeaderError' || err?.message?.includes('not the leader')) {
-        res.writeHead(503, { 'Content-Type': 'application/x-amz-json-1.0' });
-        res.end(JSON.stringify({
+    try {
+      const result = await this.proposeWrite(opName, body);
+      res.json(result.status, result.body, { 'Content-Type': DDB_CT });
+    } catch (err: unknown) {
+      const e = err as { name?: string; message?: string };
+      if (e?.name === 'NotLeaderError' || e?.message?.includes('not the leader')) {
+        res.json(503, {
           __type: 'NotLeaderException',
           message: 'Leadership lost during write. Retry against the new leader.',
           leader: this.raftNode.getLeaderId(),
-        }));
+        }, { 'Content-Type': DDB_CT });
         return;
       }
-      res.writeHead(500, { 'Content-Type': 'application/x-amz-json-1.0' });
-      res.end(JSON.stringify({ __type: 'InternalServerError', message: String(err?.message ?? err) }));
-    });
+      res.json(500, {
+        __type: 'InternalServerError',
+        message: String(e?.message ?? err),
+      }, { 'Content-Type': DDB_CT });
+    }
   }
 
   /**
@@ -285,18 +352,10 @@ export class RaftClusterServer {
       }
 
       case 'PutItem': {
-        // For PutItem with condition expressions, evaluate condition locally
-        // (leader's state is authoritative) then propose the put.
-        // The condition check + put is atomic because only the leader proposes.
         const store = this.raftNode.getStore();
         if (b.ConditionExpression) {
-          // Use the dispatch path for condition evaluation — it throws on failure
           const result = dispatch(store, `DynamoDB_20120810.PutItem`, body);
           if (result.status !== 200) return result;
-          // Condition passed: the item was written to the local store already.
-          // Now we need to replicate it via Raft to followers.
-          // Since dispatch already wrote to the leader store, and Raft replicates
-          // through the log, we propose the put command for replication.
         }
         const previousItem = await this.raftNode.put(b.TableName, b.Item as Item);
         const responseBody: Record<string, unknown> = {};
@@ -312,23 +371,12 @@ export class RaftClusterServer {
         if (b.ReturnValues === 'ALL_OLD' && previousItem) {
           responseBody['Attributes'] = previousItem;
         }
-        return { status: 200, body: responseBody };
+        return { status: 200, body: previousItem ? responseBody : {} };
       }
 
       case 'UpdateItem':
       case 'BatchWriteItem':
       case 'TransactWriteItems': {
-        // Complex operations with expressions/conditions/multiple items.
-        // Evaluate fully on the leader's authoritative store (which is the
-        // Raft state machine). The state machine is the single source of truth.
-        // After evaluation, propose the resulting mutations for replication.
-        //
-        // For now, we dispatch directly to the local store. The Raft log
-        // replicates the committed state to followers via snapshot/log.
-        // This is safe because:
-        //   1. Only the leader executes this path
-        //   2. The leader's store IS the Raft state machine
-        //   3. Followers replicate through the Raft log
         const store = this.raftNode.getStore();
         const target = `DynamoDB_20120810.${opName}`;
         return dispatch(store, target, body);
@@ -343,27 +391,22 @@ export class RaftClusterServer {
    * Handle read operations from the local state machine.
    * ConsistentRead=true triggers a readIndex to ensure linearizability.
    */
-  private handleRead(opName: string, body: Record<string, unknown>, res: http.ServerResponse): void {
+  private handleRead(opName: string, body: Record<string, unknown>, res: AdmissionResponse): void {
     const store = this.raftNode.getStore();
     const consistentRead = (body as any).ConsistentRead === true;
 
     if (consistentRead && !this.raftNode.isLeader()) {
-      // For consistent reads on a follower, reject with NotLeaderException
-      // so the client retries against the leader
       const leaderId = this.raftNode.getLeaderId();
-      res.writeHead(503, { 'Content-Type': 'application/x-amz-json-1.0' });
-      res.end(JSON.stringify({
+      res.json(503, {
         __type: 'NotLeaderException',
         message: `Consistent reads must be served by the leader. Current leader: ${leaderId ?? 'unknown'}`,
         leader: leaderId,
-      }));
+      }, { 'Content-Type': DDB_CT });
       return;
     }
 
-    // Serve read from local store
     const target = `DynamoDB_20120810.${opName}`;
     const result = dispatch(store, target, body);
-    res.writeHead(result.status, { 'Content-Type': 'application/x-amz-json-1.0' });
-    res.end(JSON.stringify(result.body));
+    res.json(result.status, result.body, { 'Content-Type': DDB_CT });
   }
 }

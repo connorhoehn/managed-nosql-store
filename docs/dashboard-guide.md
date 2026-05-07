@@ -16,15 +16,18 @@ The operational dashboard provides a real-time view of your managed-nosql-store 
 # Start the demo with dashboard + metrics + simulated workload
 tsx examples/dashboard-demo.ts
 
-# Dashboard: http://localhost:8080
-# Metrics: http://localhost:9090/metrics
+# Dashboard: http://localhost:8080/dashboard
+# Dashboard JSON metrics: http://localhost:8080/dashboard/metrics
+# Prometheus metrics: http://localhost:9090/metrics
 ```
 
 ## Architecture
 
 ```
 ┌─────────────────┐
-│ DashboardServer │  Port 8080 (serves ops/dashboard.html)
+│ HttpServer      │  Port 8080 — serves DDB API (POST /) plus
+│                 │  GET /dashboard           (ops/dashboard.html)
+│                 │  GET /dashboard/metrics   (LocalMetrics JSON snapshot)
 └────────┬────────┘
          │
          ▼
@@ -38,35 +41,36 @@ tsx examples/dashboard-demo.ts
 └─────────────────┘
 ```
 
-The dashboard is a standalone HTML page that polls the Prometheus `/metrics` endpoint every 5 seconds and renders the data using vanilla JavaScript (no build step required).
+The dashboard is a static HTML page (`ops/dashboard.html`) served directly by `HttpServer`. It polls `/dashboard/metrics` every 5 seconds and renders the data using vanilla JavaScript (no build step required). For Prometheus scraping, run the optional `MetricsServer` alongside.
 
 ## Usage
 
-### Standalone Dashboard
+### Default (single-process)
+
+`HttpServer` already serves the dashboard from any node started via `src/main.ts` — no extra wiring needed:
 
 ```typescript
-import { DashboardServer } from 'managed-nosql-store/dashboard';
+import { HttpServer } from 'managed-nosql-store/server/HttpServer';
 
-const dashboardServer = new DashboardServer(8080);
-await dashboardServer.start();
-// Dashboard available at http://localhost:8080
+const server = new HttpServer(undefined, { port: 8080, host: '127.0.0.1' });
+await server.start();
+// Dashboard at http://localhost:8080/dashboard
 ```
 
-### With Metrics Integration
+### With Prometheus Scrape Endpoint
 
 ```typescript
-import { StoreMetrics } from 'managed-nosql-store/metrics';
-import { MetricsServer } from 'managed-nosql-store/metrics';
-import { DashboardServer } from 'managed-nosql-store/dashboard';
+import { StoreMetrics, MetricsServer } from 'managed-nosql-store/metrics';
+import { HttpServer } from 'managed-nosql-store/server/HttpServer';
 
 const metrics = new StoreMetrics();
 const metricsServer = new MetricsServer(metrics, 9090);
-const dashboardServer = new DashboardServer(8080);
+const httpServer = new HttpServer(undefined, { port: 8080 });
 
 await metricsServer.start();
-await dashboardServer.start();
+await httpServer.start();
 
-// Record operations
+// Record operations against StoreMetrics for Prometheus export
 metrics.recordPutItem(latencyMs);
 metrics.setTableItemCount('users', 1000);
 ```

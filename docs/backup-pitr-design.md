@@ -162,7 +162,29 @@ const restoredStore = pitrManager.restoreToTimestamp(targetTime);
 
 ## Current Status
 
-**Phase 6**: SnapshotManager implemented with full snapshots + retention  
-**Phase 8**: PITR blocked on WAL infrastructure (not yet implemented)
+**Phase 6**: SnapshotManager implemented with full snapshots + retention
+**Phase 8**: PITR landed (snapshot + WAL replay) — see `src/backup/SnapshotManager.ts` and `src/backup/WalManager.ts`
 
 For Phase 6, the backup → restore roundtrip works as specified. PITR requires Phase 8 distributed-core integration (WAL + object storage).
+
+---
+
+## Raft Snapshots (in-flight)
+
+Separate from the disk-based `SnapshotManager` above, the Raft state machine in
+`src/cluster/raft/DynamoStateMachine.ts` exposes `exportUserState()` /
+`importUserState()` so a follower joining or catching up can be initialized
+from a single state-machine snapshot instead of replaying the full log.
+
+Today `exportUserState()` walks every table via `store.scan(tableName)` and
+serializes both schema and items, so newly-joining followers do receive item
+data along with the table definitions. A sibling agent on the
+**`parallel/snapshot-expand-v2`** branch is rebuilding this path to harden
+the encoding (streaming chunks, deterministic key derivation, GSI/LSI
+re-projection on import) and to add coverage for the edge cases that the
+current path glosses over (large items, `B` attributes, sets).
+
+Operators tracking that work should consult the `parallel/snapshot-expand-v2`
+branch directly. This document is **not** blocked on its merge — the
+existing snapshot path is correct for the small/in-process clusters covered
+by `MultiNodeCluster` and the integration tests.

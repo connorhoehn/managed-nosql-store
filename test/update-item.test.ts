@@ -76,4 +76,112 @@ describe('UpdateItem', () => {
     updateItem(store, { tableName: 'posts', key: newKey, updateExpression: 'SET body = :b', expressionAttributeValues: { ':b': { S: 'new' } } });
     expect(getItem(store, { tableName: 'posts', key: newKey }).item?.['body']).toEqual({ S: 'new' });
   });
+
+  // --- Regression: shadow recon Bug A ---
+  // SET #x = if_not_exists(#v, :z) + :inc REMOVE #y
+  // previously crashed with InternalServerError: Cannot use 'in' operator to search for 'N' in undefined
+  it('SET if_not_exists(...) + :inc REMOVE combo (Bug A regression)', () => {
+    updateItem(store, {
+      tableName: 'posts',
+      key,
+      updateExpression: 'SET #x = if_not_exists(#v, :z) + :inc REMOVE #y',
+      expressionAttributeNames: { '#x': 'counter', '#v': 'counter', '#y': 'body' },
+      expressionAttributeValues: { ':z': { N: '0' }, ':inc': { N: '1' } },
+    });
+    const item = getItem(store, { tableName: 'posts', key }).item;
+    expect(item?.['counter']).toEqual({ N: '1' });
+    expect(item?.['body']).toBeUndefined();
+  });
+
+  it('SET if_not_exists(...) + :inc when attribute already exists', () => {
+    putItem(store, { tableName: 'posts', item: { roomId: { S: 'r1' }, postId: { S: 'p1' }, counter: { N: '7' } } });
+    updateItem(store, {
+      tableName: 'posts', key,
+      updateExpression: 'SET #x = if_not_exists(#v, :z) + :inc',
+      expressionAttributeNames: { '#x': 'counter', '#v': 'counter' },
+      expressionAttributeValues: { ':z': { N: '0' }, ':inc': { N: '1' } },
+    });
+    expect(getItem(store, { tableName: 'posts', key }).item?.['counter']).toEqual({ N: '8' });
+  });
+
+  // --- Regression: shadow recon Bug B ---
+  // SET updatedAt = :now silently no-op'd in some cases
+  it('SET updatedAt = :now persists value (Bug B regression)', () => {
+    updateItem(store, {
+      tableName: 'posts', key,
+      updateExpression: 'SET updatedAt = :now',
+      expressionAttributeValues: { ':now': { N: '1736188800' } },
+    });
+    const item = getItem(store, { tableName: 'posts', key }).item;
+    expect(item?.['updatedAt']).toEqual({ N: '1736188800' });
+  });
+
+  it('SET budget = :budget, updatedAt = :now persists both (vnl-ads scenario)', () => {
+    updateItem(store, {
+      tableName: 'posts', key,
+      updateExpression: 'SET budget = :budget, updatedAt = :now',
+      expressionAttributeValues: {
+        ':budget': { N: '1234' },
+        ':now': { N: '1736188800' },
+      },
+    });
+    const item = getItem(store, { tableName: 'posts', key }).item;
+    expect(item?.['budget']).toEqual({ N: '1234' });
+    expect(item?.['updatedAt']).toEqual({ N: '1736188800' });
+  });
+
+  it('SET multi-clause persists every assignment (Bug B compound regression)', () => {
+    updateItem(store, {
+      tableName: 'posts', key,
+      updateExpression: 'SET updatedAt = :now, body = :b ADD likes :one',
+      expressionAttributeValues: {
+        ':now': { N: '1736188800' },
+        ':b': { S: 'edited' },
+        ':one': { N: '1' },
+      },
+    });
+    const item = getItem(store, { tableName: 'posts', key }).item;
+    expect(item?.['updatedAt']).toEqual({ N: '1736188800' });
+    expect(item?.['body']).toEqual({ S: 'edited' });
+    expect(item?.['likes']).toEqual({ N: '1' });
+  });
+
+  it('atomic write semantics: SET is rolled back if ADD type-mismatch throws', () => {
+    // Documents the all-or-nothing semantics that mask "SET silently no-op'd"
+    // symptoms when a later clause raises (Bug B family).
+    expect(() => updateItem(store, {
+      tableName: 'posts', key,
+      // body is type S; ADD on a string attr will throw
+      updateExpression: 'SET edited = :t ADD body :one',
+      expressionAttributeValues: { ':t': { S: 'now' }, ':one': { N: '1' } },
+    })).toThrow();
+    const item = getItem(store, { tableName: 'posts', key }).item;
+    expect(item?.['edited']).toBeUndefined(); // SET did NOT persist
+  });
+
+  // Property-style coverage of compound SET + REMOVE + ADD + DELETE
+  it('compound SET + REMOVE + ADD + DELETE all apply', () => {
+    putItem(store, {
+      tableName: 'posts',
+      item: {
+        roomId: { S: 'r1' }, postId: { S: 'p1' },
+        body: { S: 'old' }, likes: { N: '5' },
+        tags: { SS: ['a', 'b', 'c'] }, transient: { S: 'gone' },
+      },
+    });
+    updateItem(store, {
+      tableName: 'posts', key,
+      updateExpression: 'SET body = :b REMOVE transient ADD likes :inc DELETE tags :rm',
+      expressionAttributeValues: {
+        ':b': { S: 'new' },
+        ':inc': { N: '2' },
+        ':rm': { SS: ['b'] },
+      },
+    });
+    const item = getItem(store, { tableName: 'posts', key }).item!;
+    expect(item['body']).toEqual({ S: 'new' });
+    expect(item['transient']).toBeUndefined();
+    expect(item['likes']).toEqual({ N: '7' });
+    expect((item['tags'] as { SS: string[] }).SS.sort()).toEqual(['a', 'c']);
+  });
 });

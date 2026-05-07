@@ -1,7 +1,7 @@
+import { MemoryKVStore } from 'distributed-core';
 import { AttributeValue, Item, Key, TableSchema, GSISchema } from '../types';
 import { ResourceNotFoundException, ResourceInUseException, ValidationException } from '../errors';
 import { StreamManager } from '../streams/StreamManager';
-import { ChangeFeedEntry } from '../streams/projections';
 
 function keyString(schema: TableSchema, key: Key): string {
   const hv = key[schema.hashKey.name];
@@ -22,108 +22,123 @@ function extractKey(schema: TableSchema, item: Item): Key {
 }
 
 /**
- * Sorted map for GSI entries. Uses a sorted array for O(log n) range scans.
- * Keys are string-serialized as JSON.stringify([gsiHashKey, gsiSortKey?, basePK]).
+ * Sync facade over distributed-core's `MemoryKVStore<string, V>`.
+ *
+ * `MemoryKVStore` is the canonical ordered KV from distributed-core; its
+ * `KVStore` interface methods return Promises but the in-memory impl never
+ * actually awaits. `ItemStore`'s public API is synchronous and pervasive
+ * across `src/operations/*`, so we adopt the synchronous read API
+ * (`peek`/`peekRange`/`peekEntries`/`peekSize`) added in distributed-core to
+ * close the consumer reach-around (see hub#346). Mutations still flow
+ * through the Promise-returning methods (their bodies execute synchronously,
+ * so state is updated before the fulfilled promise is returned).
  */
-class SortedMap {
-  private entries: Array<{ key: string; value: Item }> = [];
+class SyncKV<V> {
+  private readonly kv: MemoryKVStore<string, V>;
 
-  put(key: string, value: Item): void {
-    const idx = this.findIndex(key);
-    if (idx >= 0 && this.entries[idx].key === key) {
-      this.entries[idx].value = value;
-    } else {
-      // Insert at correct sorted position
-      const insertIdx = idx >= 0 ? idx : this.findInsertIndex(key);
-      this.entries.splice(insertIdx, 0, { key, value });
-    }
+  constructor() {
+    this.kv = new MemoryKVStore<string, V>({ compare: (a, b) => (a < b ? -1 : a > b ? 1 : 0) });
+  }
+
+  get(key: string): V | undefined {
+    return this.kv.peek(key);
+  }
+
+  has(key: string): boolean {
+    return this.kv.peek(key) !== undefined;
+  }
+
+  put(key: string, value: V): void {
+    void this.kv.put(key, value);
   }
 
   delete(key: string): void {
-    const idx = this.findIndex(key);
-    if (idx >= 0 && this.entries[idx].key === key) {
-      this.entries.splice(idx, 1);
-    }
+    void this.kv.delete(key);
+  }
+
+  size(): number {
+    return this.kv.peekSize();
+  }
+
+  *values(): IterableIterator<V> {
+    for (const [, v] of this.kv.peekEntries()) yield v;
+  }
+
+  entries(): IterableIterator<[string, V]> {
+    return this.kv.peekEntries();
   }
 
   /**
-   * Range scan: returns all entries where lo <= key < hi (lexicographic).
-   * This is O(log n + k) where k is the number of results.
+   * Range scan: returns all live entries with `lo <= key < hi`.
+   * Backed by `MemoryKVStore.peekRange` — O(log n + k).
    */
-  range(lo: string, hi: string): Array<{ key: string; value: Item }> {
-    const startIdx = this.lowerBound(lo);
-    const results: Array<{ key: string; value: Item }> = [];
-    for (let i = startIdx; i < this.entries.length; i++) {
-      if (this.entries[i].key >= hi) break;
-      results.push(this.entries[i]);
-    }
-    return results;
-  }
-
-  get size(): number {
-    return this.entries.length;
-  }
-
-  private findIndex(key: string): number {
-    let lo = 0, hi = this.entries.length - 1;
-    while (lo <= hi) {
-      const mid = (lo + hi) >>> 1;
-      const cmp = this.entries[mid].key.localeCompare(key);
-      if (cmp === 0) return mid;
-      if (cmp < 0) lo = mid + 1;
-      else hi = mid - 1;
-    }
-    return -1;
-  }
-
-  private findInsertIndex(key: string): number {
-    let lo = 0, hi = this.entries.length;
-    while (lo < hi) {
-      const mid = (lo + hi) >>> 1;
-      if (this.entries[mid].key.localeCompare(key) < 0) lo = mid + 1;
-      else hi = mid;
-    }
-    return lo;
-  }
-
-  private lowerBound(key: string): number {
-    let lo = 0, hi = this.entries.length;
-    while (lo < hi) {
-      const mid = (lo + hi) >>> 1;
-      if (this.entries[mid].key.localeCompare(key) < 0) lo = mid + 1;
-      else hi = mid;
-    }
-    return lo;
+  range(lo: string, hi: string): Array<{ key: string; value: V }> {
+    return this.kv.peekRange(lo, hi).map(([key, value]) => ({ key, value }));
   }
 }
 
 interface TableData {
   schema: TableSchema;
-  items: Map<string, Item>;
-  gsiStores: Map<string, SortedMap>;
+  items: SyncKV<Item>;
+  gsiStores: Map<string, SyncKV<Item>>;
+}
+
+/**
+ * Observer hook for write events. Used by TTLSweeper to maintain a
+ * sorted-by-expiry index without paying for full-table scans on every sweep.
+ *
+ * Callbacks fire AFTER the underlying mutation has been applied. The
+ * `keyString` is the same opaque encoding used by the store internally
+ * (see `keyString` helper above) and is stable for a given key value.
+ */
+export interface WriteObserver {
+  onPut?(tableName: string, keyString: string, item: Item, old: Item | undefined): void;
+  onDelete?(tableName: string, keyString: string, old: Item | undefined): void;
+  onTableCreated?(schema: TableSchema): void;
+  onTableDeleted?(tableName: string): void;
 }
 
 export class ItemStore {
   private tables = new Map<string, TableData>();
+  private writeObservers: WriteObserver[] = [];
+  /**
+   * Per-table user tag storage (DDB TagResource / UntagResource / ListTagsOfResource).
+   * Outer key is the table name; inner map is tag-key -> tag-value. Lazily
+   * populated — a table with no tags has no entry. Cleared on `deleteTable`.
+   */
+  private tags = new Map<string, Map<string, string>>();
   readonly streams: StreamManager;
 
   constructor(streams?: StreamManager) {
     this.streams = streams ?? new StreamManager();
   }
 
+  /**
+   * Register a write observer. Returns an unsubscribe function. Observers
+   * are invoked synchronously after each mutation (in registration order).
+   */
+  addWriteObserver(observer: WriteObserver): () => void {
+    this.writeObservers.push(observer);
+    return () => {
+      const i = this.writeObservers.indexOf(observer);
+      if (i >= 0) this.writeObservers.splice(i, 1);
+    };
+  }
+
   createTable(schema: TableSchema): void {
     if (this.tables.has(schema.tableName)) {
       throw new ResourceInUseException(schema.tableName);
     }
-    // Create a SortedMap per GSI for O(log n) range scans
-    const gsiStores = new Map<string, SortedMap>();
+    // One MemoryKVStore-backed sorted store per GSI for O(log n) range scans
+    const gsiStores = new Map<string, SyncKV<Item>>();
     for (const gsi of schema.gsis ?? []) {
-      gsiStores.set(gsi.indexName, new SortedMap());
+      gsiStores.set(gsi.indexName, new SyncKV<Item>());
     }
-    this.tables.set(schema.tableName, { schema, items: new Map(), gsiStores });
+    this.tables.set(schema.tableName, { schema, items: new SyncKV<Item>(), gsiStores });
     if (schema.streamEnabled) {
       this.streams.enableStream(schema.tableName, schema);
     }
+    for (const obs of this.writeObservers) obs.onTableCreated?.(schema);
   }
 
   describeTable(tableName: string): TableSchema {
@@ -137,6 +152,59 @@ export class ItemStore {
   deleteTable(tableName: string): void {
     this.requireTable(tableName);
     this.tables.delete(tableName);
+    this.streams.removeStream(tableName);
+    this.tags.delete(tableName);
+    for (const obs of this.writeObservers) obs.onTableDeleted?.(tableName);
+  }
+
+  /**
+   * Set/overwrite a single tag on a table. Caller is expected to have already
+   * validated the table exists and the key/value satisfy DDB's tagging rules
+   * (see `src/operations/tags.ts`). This method is purely storage — no
+   * validation of key/value content.
+   *
+   * Throws `ResourceNotFoundException` if the table does not exist.
+   */
+  addTag(tableName: string, key: string, value: string): void {
+    this.requireTable(tableName);
+    let bucket = this.tags.get(tableName);
+    if (!bucket) {
+      bucket = new Map<string, string>();
+      this.tags.set(tableName, bucket);
+    }
+    bucket.set(key, value);
+  }
+
+  /**
+   * Remove a single tag (no-op if the key isn't present). Throws
+   * `ResourceNotFoundException` if the table does not exist.
+   */
+  removeTag(tableName: string, key: string): void {
+    this.requireTable(tableName);
+    this.tags.get(tableName)?.delete(key);
+  }
+
+  /**
+   * Returns all tags for the given table as `[key, value]` pairs in
+   * insertion order (deterministic — needed for stable pagination in
+   * `ListTagsOfResource`). Empty array if the table has no tags. Throws
+   * `ResourceNotFoundException` if the table does not exist.
+   */
+  listTags(tableName: string): Array<[string, string]> {
+    this.requireTable(tableName);
+    const bucket = this.tags.get(tableName);
+    if (!bucket) return [];
+    return Array.from(bucket.entries());
+  }
+
+  /**
+   * Drop all tags for a table without removing the table itself. Used by
+   * `DeleteTable`'s wire handler to keep tag storage consistent with
+   * table lifecycle. No-op if the table or its tags don't exist (we're
+   * tolerant here so callers don't have to guard).
+   */
+  dropTags(tableName: string): void {
+    this.tags.delete(tableName);
   }
 
   getSchema(tableName: string): TableSchema {
@@ -147,7 +215,7 @@ export class ItemStore {
     const td = this.getTable(tableName);
     const k = keyString(td.schema, item as Key);
     const old = td.items.get(k);
-    td.items.set(k, { ...item });
+    td.items.put(k, { ...item });
 
     // Maintain GSI stores
     for (const gsi of td.schema.gsis ?? []) {
@@ -174,6 +242,7 @@ export class ItemStore {
     if (td.schema.streamEnabled) {
       this.streams.addRecord(tableName, td.schema, old ? 'MODIFY' : 'INSERT', { ...item }, old ? { ...old } : undefined);
     }
+    for (const obs of this.writeObservers) obs.onPut?.(tableName, k, item, old);
     return old;
   }
 
@@ -202,12 +271,15 @@ export class ItemStore {
     if (td.schema.streamEnabled && old) {
       this.streams.addRecord(tableName, td.schema, 'REMOVE', undefined, { ...old });
     }
+    for (const obs of this.writeObservers) obs.onDelete?.(tableName, k, old);
     return old;
   }
 
   scan(tableName: string): Item[] {
     const td = this.getTable(tableName);
-    return Array.from(td.items.values()).map(i => ({ ...i }));
+    const out: Item[] = [];
+    for (const v of td.items.values()) out.push({ ...v });
+    return out;
   }
 
   /** Returns all items with matching hash key, sorted by sort key string. */
@@ -221,7 +293,7 @@ export class ItemStore {
   }
 
   /**
-   * Query a GSI using O(log n) range scan on the GSI's SortedMap.
+   * Query a GSI using O(log n) range scan on the GSI's KVStore.
    * Returns items matching the GSI hash key, with projection applied.
    */
   queryGSI(tableName: string, indexName: string, gsiHashKeyValue: AttributeValue): Item[] {
@@ -255,30 +327,40 @@ export class ItemStore {
     td.schema = { ...td.schema, ttlAttribute: attributeName };
   }
 
-  /** Sweep items that have expired TTL. Returns count of deleted items. */
-  sweepExpired(): number {
-    const now = Math.floor(Date.now() / 1000);
-    let count = 0;
-    for (const [tableName, td] of this.tables.entries()) {
-      const ttlAttr = td.schema.ttlAttribute;
-      if (!ttlAttr) continue;
-      const toDelete: string[] = [];
-      for (const [k, item] of td.items.entries()) {
-        const ttlVal = item[ttlAttr];
-        if (ttlVal && 'N' in ttlVal) {
-          const expiry = parseInt(ttlVal.N, 10);
-          if (expiry <= now) {
-            toDelete.push(k);
-            if (td.schema.streamEnabled) {
-              this.streams.addRecord(tableName, td.schema, 'REMOVE', undefined, { ...item });
-            }
-          }
-        }
-      }
-      for (const k of toDelete) td.items.delete(k);
-      count += toDelete.length;
+  getTtlAttribute(tableName: string): string | undefined {
+    return this.getTable(tableName).schema.ttlAttribute;
+  }
+
+  /**
+   * Add a GSI to an existing table and backfill it from existing items.
+   * Throws if a GSI with the same name already exists.
+   */
+  addGSI(tableName: string, gsi: GSISchema): void {
+    const td = this.getTable(tableName);
+    const existing = td.schema.gsis ?? [];
+    if (existing.some(g => g.indexName === gsi.indexName)) {
+      throw new ResourceInUseException(`GSI ${gsi.indexName} already exists`);
     }
-    return count;
+    const gsiStore = new SyncKV<Item>();
+    for (const [k, item] of td.items.entries()) {
+      const gsiKey = buildGSIKey(gsi, item, k);
+      if (gsiKey !== null) {
+        gsiStore.put(gsiKey, projectForGSI(td.schema, gsi, item));
+      }
+    }
+    td.gsiStores.set(gsi.indexName, gsiStore);
+    td.schema = { ...td.schema, gsis: [...existing, gsi] };
+  }
+
+  /** Remove a GSI from an existing table. Throws if it doesn't exist. */
+  removeGSI(tableName: string, indexName: string): void {
+    const td = this.getTable(tableName);
+    const existing = td.schema.gsis ?? [];
+    if (!existing.some(g => g.indexName === indexName)) {
+      throw new ResourceNotFoundException(`GSI ${indexName}`);
+    }
+    td.gsiStores.delete(indexName);
+    td.schema = { ...td.schema, gsis: existing.filter(g => g.indexName !== indexName) };
   }
 
   private getTable(name: string): TableData {

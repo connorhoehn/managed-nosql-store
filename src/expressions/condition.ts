@@ -1,5 +1,6 @@
 import { AttributeValue, Item, ExpressionContext } from '../types';
 import { ValidationException } from '../errors';
+import { assertSafeExpressionName } from './attribute-name-validator';
 
 type Token = { type: 'NAME' | 'PLACEHOLDER' | 'OP' | 'LPAREN' | 'RPAREN' | 'COMMA'; value: string };
 
@@ -41,8 +42,24 @@ function tokenize(expr: string): Token[] {
 }
 
 function resolveName(name: string, ctx: ExpressionContext): string {
-  if (name.startsWith('#')) return ctx.expressionAttributeNames?.[name] ?? name.slice(1);
-  return name;
+  // H-3: validate before doing anything that could turn into a bracket-lookup
+  // on an item. We check both the placeholder-resolved value AND raw names
+  // pulled directly from the expression text.
+  let resolved: string;
+  if (name.startsWith('#')) {
+    const ean = ctx.expressionAttributeNames;
+    // Use Object.prototype.hasOwnProperty so an own `__proto__` placeholder
+    // cannot fall through to the prototype chain.
+    const hit =
+      ean && Object.prototype.hasOwnProperty.call(ean, name)
+        ? (ean as Record<string, string>)[name]
+        : undefined;
+    resolved = hit ?? name.slice(1);
+  } else {
+    resolved = name;
+  }
+  assertSafeExpressionName(resolved);
+  return resolved;
 }
 
 function resolveValue(placeholder: string, ctx: ExpressionContext): AttributeValue {
@@ -75,13 +92,56 @@ function compareAttrs(a: AttributeValue, b: AttributeValue): number {
   throw new ValidationException(`Cannot compare type ${ta}`);
 }
 
+/**
+ * H-2 — Recursive-descent parser depth cap.
+ *
+ * The condition parser recurses on `(`, `NOT`, `parseOr` / `parseAnd` /
+ * `parseNot` / `parsePrimary`. Without a bound, a payload like
+ * `((((((... 10000x ...))))))` or `NOT NOT NOT … NOT x` blows the V8 stack
+ * (~10–15 K frames default) and surfaces as a 500 InternalServerError that
+ * leaks the stack in the response. We track recursion depth and convert any
+ * overflow into a `ValidationException` (400) — matching the shape the AWS SDK
+ * already retries-cleanly against.
+ *
+ * Default cap is 100 — DDB's documented "100 levels deep" attribute nesting
+ * cap (and well below V8's stack ceiling for our two-frame-per-level use).
+ */
+const DEFAULT_MAX_PARSER_DEPTH = 100;
+
+export class ParserDepthExceededError extends ValidationException {
+  constructor(maxDepth: number) {
+    super(
+      `Expression nesting exceeds maximum depth of ${maxDepth} levels`,
+    );
+  }
+}
+
 class ConditionParser {
   private pos = 0;
-  constructor(private tokens: Token[], private item: Item, private ctx: ExpressionContext) {}
+  private depth = 0;
+  private readonly maxDepth: number;
+  constructor(
+    private tokens: Token[],
+    private item: Item,
+    private ctx: ExpressionContext,
+    maxDepth: number = DEFAULT_MAX_PARSER_DEPTH,
+  ) {
+    this.maxDepth = maxDepth;
+  }
 
   parse(): boolean {
     const result = this.parseOr();
     return result;
+  }
+
+  private enter(): void {
+    this.depth++;
+    if (this.depth > this.maxDepth) {
+      throw new ParserDepthExceededError(this.maxDepth);
+    }
+  }
+  private leave(): void {
+    this.depth--;
   }
 
   private parseOr(): boolean {
@@ -97,14 +157,32 @@ class ConditionParser {
   }
 
   private parseNot(): boolean {
-    if (this.peek()?.value === 'NOT') { this.consume(); return !this.parseNot(); }
+    if (this.peek()?.value === 'NOT') {
+      this.consume();
+      // NOT increments user-visible nesting (NOT NOT NOT ... is unbounded
+      // recursion otherwise).
+      this.enter();
+      try {
+        return !this.parseNot();
+      } finally {
+        this.leave();
+      }
+    }
     return this.parsePrimary();
   }
 
   private parsePrimary(): boolean {
     if (this.peek()?.type === 'LPAREN') {
       this.consume();
-      const result = this.parseOr();
+      // Each paren level is one user-visible nesting step. Bound here to
+      // match DDB's documented 100-level nesting cap.
+      this.enter();
+      let result: boolean;
+      try {
+        result = this.parseOr();
+      } finally {
+        this.leave();
+      }
       this.expect('RPAREN');
       return result;
     }
@@ -256,11 +334,31 @@ class ConditionParser {
   }
 }
 
+export interface EvaluateConditionOptions {
+  /** Override the recursion depth cap (default 100, matching DDB nesting). */
+  maxParserDepth?: number;
+}
+
 export function evaluateCondition(
   expression: string,
   item: Item,
   ctx: ExpressionContext,
+  opts: EvaluateConditionOptions = {},
 ): boolean {
   const tokens = tokenize(expression);
-  return new ConditionParser(tokens, item, ctx).parse();
+  // Cheap pre-check: cap LPAREN count so we don't even start the parser on
+  // pathological inputs. Each `(` adds 2 frames (parsePrimary → parseOr).
+  const maxDepth = opts.maxParserDepth ?? DEFAULT_MAX_PARSER_DEPTH;
+  let parens = 0;
+  for (const t of tokens) {
+    if (t.type === 'LPAREN') {
+      parens++;
+      if (parens > maxDepth) {
+        throw new ParserDepthExceededError(maxDepth);
+      }
+    } else if (t.type === 'RPAREN') {
+      parens--;
+    }
+  }
+  return new ConditionParser(tokens, item, ctx, maxDepth).parse();
 }

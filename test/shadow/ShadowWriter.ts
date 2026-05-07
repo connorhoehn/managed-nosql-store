@@ -6,11 +6,23 @@ import { DivergenceReporter } from './DivergenceReporter';
  * a primary (managed-nosql-store) and shadow (dynamodb-local) endpoint.
  *
  * - The primary response is always returned to the caller.
- * - The shadow replay runs concurrently and never blocks the primary.
+ * - Shadow replays run off the primary path (never block it) but are
+ *   serialized in dispatch order: each replay awaits the previous one.
+ *   Without this serialization, two ops touching the same key (Put then
+ *   Update, Put then Query, two Puts to the same conditional key) could
+ *   land on the shadow in arbitrary order, producing spurious divergences
+ *   that look like managed-nosql-store bugs but are actually harness
+ *   artifacts. See test/shadow-harness-race.test.ts for reproduction.
  * - Responses are compared and divergences are logged.
  */
 export class ShadowWriter {
-  private inflightShadowOps: Promise<void>[] = [];
+  /**
+   * Tail of the serialized shadow-replay chain. Each new replay attaches
+   * itself to this tail so that shadow ops execute in the same order they
+   * were dispatched on the primary, while still running off the caller's
+   * critical path.
+   */
+  private shadowTail: Promise<void> = Promise.resolve();
 
   constructor(
     private primary: DynamoDBClient,
@@ -20,7 +32,8 @@ export class ShadowWriter {
 
   /**
    * Send a command to both primary and shadow endpoints.
-   * Returns the primary result. Shadow comparison happens asynchronously.
+   * Returns the primary result. Shadow comparison happens asynchronously
+   * but is serialized in dispatch order against earlier shadow replays.
    */
   async send(command: { constructor: { name: string }; input?: unknown }): Promise<any> {
     const opName = command.constructor.name;
@@ -37,20 +50,15 @@ export class ShadowWriter {
 
     const primaryMs = Date.now() - primaryStart;
 
-    // Replay on shadow concurrently — never block primary path
-    const shadowPromise = this.replayOnShadow(opName, command, primaryResult, primaryError, primaryMs);
-    this.inflightShadowOps.push(shadowPromise);
-
-    // Clean up resolved promises periodically
-    if (this.inflightShadowOps.length > 100) {
-      this.inflightShadowOps = this.inflightShadowOps.filter(
-        (p) => {
-          let resolved = false;
-          p.then(() => { resolved = true; }).catch(() => { resolved = true; });
-          return !resolved;
-        }
-      );
-    }
+    // Chain the next shadow replay onto the tail so ops execute on the
+    // shadow in dispatch order (not in completion order). Any rejection
+    // from earlier replays must not poison later ones, so we attach via
+    // .then(...).catch(() => {}) — every link resolves successfully.
+    const prev = this.shadowTail;
+    this.shadowTail = prev.then(
+      () => this.replayOnShadow(opName, command, primaryResult, primaryError, primaryMs),
+      () => this.replayOnShadow(opName, command, primaryResult, primaryError, primaryMs),
+    );
 
     if (primaryError) {
       throw primaryError;
@@ -64,8 +72,8 @@ export class ShadowWriter {
    * Call this before generating reports to ensure all comparisons are done.
    */
   async drain(): Promise<void> {
-    await Promise.allSettled(this.inflightShadowOps);
-    this.inflightShadowOps = [];
+    // Awaiting the tail drains every replay queued so far, in order.
+    await this.shadowTail.catch(() => {});
   }
 
   private async replayOnShadow(

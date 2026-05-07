@@ -2,6 +2,13 @@
 
 Drop-in replacement for `amazon/dynamodb-local` — DynamoDB-equivalent durable KV store layered on distributed-core for cluster + leader election + replicated log. Provides PutItem/GetItem/UpdateItem/DeleteItem/Query/Scan, BatchGetItem/BatchWriteItem, TransactWriteItems/TransactGetItems, GSI support, and DDB JSON wire protocol compatibility.
 
+## DynamoDB Parity (honest)
+
+- **78% by op count** — equally-weighted across the AWS DDB API surface we target.
+- **96% by shadow-workload weight** — same op set, weighted by actual hit count under the three shadow-workload runners (`websocket-gateway`, `videonowandlater`, `vnl-ads`).
+
+The gap is the long tail (Backup/Restore, Export-to-S3, Global Tables admin v2, Kinesis export, DAX, Contributor Insights, Account-level limits) — none exercised by the shadow workloads. Methodology and op-by-op breakdown: [docs/parity-assessment-2026-05-06.md](docs/parity-assessment-2026-05-06.md).
+
 ## Quick Start (< 5 minutes)
 
 ### Hello World
@@ -68,9 +75,11 @@ npm start  # listens on http://localhost:8000
 | Operation | Status | Notes |
 |-----------|--------|-------|
 | **Table Management** | | |
-| CreateTable | ✅ | Hash + range keys, GSIs |
+| CreateTable | ✅ | Hash + range keys, GSIs, LSIs, StreamSpecification, BillingMode |
 | ListTables | ✅ | |
 | DescribeTable | ✅ | |
+| DeleteTable | ✅ | Drops items, GSI keyspaces, stream/TTL state; returns `TableStatus: DELETING` |
+| UpdateTable | ✅ | `GlobalSecondaryIndexUpdates` (Create/Delete), synchronous backfill, 20-GSI cap |
 | **Single Item Ops** | | |
 | PutItem | ✅ | ConditionExpression, ReturnValues |
 | GetItem | ✅ | ConsistentRead, ProjectionExpression |
@@ -95,11 +104,14 @@ npm start  # listens on http://localhost:8000
 | FilterExpression | ✅ | Post-scan filtering |
 | ProjectionExpression | ✅ | All read operations (GetItem/Query/Scan/Batch/Transact) |
 | **Streams** | ✅ | |
-| DynamoDB Streams | ✅ | NEW_IMAGE/OLD_IMAGE/KEYS_ONLY/NEW_AND_OLD_IMAGES, GetShardIterator, GetRecords |
+| DynamoDB Streams | ✅ | NEW_IMAGE/OLD_IMAGE/KEYS_ONLY/NEW_AND_OLD_IMAGES |
+| ListStreams / DescribeStream | ✅ | Per-table |
+| GetShardIterator / GetRecords | ✅ | TRIM_HORIZON / LATEST / AT_SEQUENCE_NUMBER / AFTER_SEQUENCE_NUMBER. Backed by `InMemoryChangeFeed` (bounded ring) — evicted-cursor reads raise `ValidationException` |
 | Stream Consumers | ✅ | At-least-once delivery, checkpointing, see `docs/streams-consumer-guide.md` |
 | **Other** | | |
-| TTL | ✅ | Background sweeper (5-min interval), emits stream events |
+| TTL (UpdateTimeToLive / DescribeTimeToLive) | ✅ | Background sweeper (5-min interval), emits `REMOVE` stream events |
 | Pagination | ✅ | Query/Scan with LastEvaluatedKey/ExclusiveStartKey |
+| Admission control / backpressure | ✅ | `RequestThrottle` returns `ProvisionedThroughputExceededException`; tunable via `BACKPRESSURE_*` env vars |
 
 ### Data Types
 
@@ -122,7 +134,7 @@ Speaks the DDB JSON wire protocol (`X-Amz-Target: DynamoDB_20120810.*`) — **10
 |---------|---------------------|---------------|
 | GSI consistency | **Synchronous** (always up-to-date) | Eventually consistent (lag) |
 | Capacity tracking | Not tracked | ConsumedCapacity returned |
-| Throttling | No throttling | Provisioned/on-demand limits |
+| Throttling | Admission-control (in-flight ceiling via `RequestThrottle`; returns `ProvisionedThroughputExceededException` / HTTP 429) | Provisioned/on-demand WCU/RCU limits |
 | Item size limit | ✅ 400 KB | ✅ 400 KB |
 | Batch size limits | ✅ 25 writes / 100 gets | ✅ 25 writes / 100 gets |
 | Transaction limits | ✅ 100 items / 4 MB | ✅ 100 items / 4 MB |
@@ -132,10 +144,13 @@ Speaks the DDB JSON wire protocol (`X-Amz-Target: DynamoDB_20120810.*`) — **10
 | Feature | managed-nosql-store | amazon/dynamodb-local |
 |---------|---------------------|------------------------|
 | GSI maintenance | Leader-elected background writer | In-process |
-| Clustering | ✅ Raft-backed (Phase 8) | ❌ Single-node only |
-| Streams | ✅ Always-on ChangeFeed | Opt-in per table |
-| Cross-DC replication | ✅ Built-in (Phase 8) | ❌ Not supported |
-| Persistent storage | In-memory + WAL (Phase 8) | -inMemory or -dbPath file |
+| Clustering | ✅ Raft-backed (`RaftClusterServer`) + in-process `MultiNodeCluster` | ❌ Single-node only |
+| Anti-entropy | ✅ Periodic Merkle sync (`src/cluster/antientropy/`) | ❌ Not applicable |
+| Streams | ✅ `InMemoryChangeFeed`-backed, opt-in per table via `StreamSpecification` | Opt-in per table |
+| Cross-DC replication | 🟡 `GlobalTables` scaffolding + shard export (see `src/cluster/GlobalTables.ts`)¹ | ❌ Not supported |
+| Persistent storage | In-memory + WAL + snapshots (PITR via `WalManager` + `SnapshotManager`) | -inMemory or -dbPath file |
+
+¹ **Global Tables is aspirational / experimental in v0.1.0.** `src/cluster/GlobalTables.ts` is self-documented as scaffolding (top-of-file comment) — the per-attribute `LWWRegister` conflict resolution is real and tested, but the cross-DC replication path depends on a `distributed-core` `CrossDCReplicator` API surface that diverged from what the module was written against. `start()` raises an explicit "not implemented" error rather than crashing. Treat the row as a public-surface placeholder, not a shipping feature.
 
 ## Development
 
@@ -149,7 +164,7 @@ npm run typecheck
 # Run unit tests
 npm test
 
-# Run E2E Docker tests
+# Run E2E Docker tests (requires Docker daemon — see "Running e2e-docker tests" below)
 npm test -- e2e-docker.test.ts
 
 # Run Docker compat test script
@@ -161,6 +176,35 @@ npm run build
 # Start server
 npm start
 ```
+
+### Running e2e-docker tests
+
+`test/e2e-docker.test.ts` boots a real container of `managed-nosql-store` and exercises the full DDB API surface end-to-end via `@aws-sdk/client-dynamodb`. It requires a running Docker daemon. The test suite is skipped automatically (with a `Colima/Docker not available — skipping e2e tests` log line) when no daemon is reachable, so it never produces a hard failure on machines without Docker.
+
+On macOS the project uses **Colima** (not Docker Desktop). One-time setup:
+
+```bash
+# Install Colima + the Docker CLI (if not already present)
+brew install colima docker
+
+# Start the VM (defaults are fine; bump CPU/RAM if you run heavy workloads)
+colima start
+
+# Sanity-check
+colima status
+docker info
+```
+
+Once Colima is running, the e2e suite will execute against a freshly-built container:
+
+```bash
+npm test -- e2e-docker.test.ts
+```
+
+Notes:
+- The `beforeAll` hook runs `docker build -t managed-nosql-store:e2e-test .` and `docker run -d -p 8003:8000 ...` against the project's `Dockerfile`. The container is torn down in `afterAll`.
+- If you need to rebuild from scratch, remove the cached image first: `docker rmi managed-nosql-store:e2e-test`.
+- To stop Colima when done: `colima stop`.
 
 ## Deployment
 
@@ -311,23 +355,38 @@ See `.planning/migration/websocket-gateway-playbook.md` for a full migration exa
 
 ## Current Status
 
+**v0.1.0** — first semver release. See [CHANGELOG.md](CHANGELOG.md) for the
+full breakdown.
+
 **Phase 1-7 Complete** ✅
 - All CRUD operations (Put/Get/Update/Delete/Query/Scan/Batch/Transact)
 - Expressions (Condition/Update/KeyCondition/Filter/Projection)
 - Indexes (GSI up to 20 + LSI up to 5, all projection types)
-- Streams (projections + iterators + GetRecords + at-least-once consumer guide)
-- TTL with background sweeper
+- Streams (projections + iterators + GetRecords + at-least-once consumer guide), wired over the wire
+- TTL with background sweeper (O(log N + k)), `UpdateTimeToLive` / `DescribeTimeToLive` wired
+- Table management: Create / Describe / List / Delete / Update (GSI add/remove)
 - DDB JSON wire protocol (54 ops tested)
 - Docker image as drop-in replacement
-- Operational dashboard + metrics API
+- Operational dashboard + metrics API (now includes throttling + backpressure stats)
 - Benchmark harness + stress tests
 - Property-based consistency tests (1000 random seeds)
 - Multi-node in-process cluster with leader failover
 
-**Phase 8 In Progress**
-- Backup/restore + point-in-time recovery
-- Distributed Raft consensus (production deployment path)
-- CI/CD pipeline
+**Phase 8 — Landed**
+- ✅ Backup/restore + point-in-time recovery (`SnapshotManager` + `WalManager`)
+- ✅ Distributed Raft consensus (`RaftClusterServer`, `DynamoStateMachine`)
+- ✅ Full-data Raft snapshots (v2 envelope, streaming chunk export)
+- ✅ Anti-entropy / Merkle sync, now over distributed-core's HTTP `MerkleTransport`
+- ✅ Partition routing (`PartitionRouter` on distributed-core `HashPlacement`)
+- 🟡 Global Tables — **aspirational / experimental** (see footnote ¹ above)
+- ✅ Admission control / backpressure (`RequestThrottle`, HTTP 429)
+- ✅ HTTP body size + slow-loris guards via distributed-core `AdmissionHttpServer`
+- ✅ DeleteTable / UpdateTable (add/remove GSI)
+- ✅ Handler-boundary input validation (TableName regex, expression length, depth, attribute-name limits)
+- ✅ Prototype-pollution defense in expression placeholder/name resolution
+- ✅ ConsistentRead / Select / ReturnConsumedCapacity wired (request side; ConsumedCapacity not yet computed)
+
+**Known issues for v0.1.0** — see [CHANGELOG.md](CHANGELOG.md) "Known Issues".
 
 ## License
 

@@ -101,4 +101,69 @@ describe('Scan', () => {
     const out = scan(store, { tableName: 'items', segment: 0, totalSegments: 1 });
     expect(out.items).toHaveLength(5);
   });
+
+  // --- DynamoDB ScannedCount/Limit parity (regression for shadow-recon bug) ---
+  // DDB: ScannedCount is items examined PRE-filter, but BOTH ScannedCount and Count
+  // are bounded by Limit. amazon/dynamodb-local caps ScannedCount at Limit.
+  // Ref: https://docs.aws.amazon.com/amazondynamodb/latest/APIReference/API_Scan.html
+  describe('ScannedCount honors Limit (DDB parity)', () => {
+    it('Limit + no filter: ScannedCount == Count == Limit', () => {
+      const out = scan(store, { tableName: 'items', limit: 2 });
+      expect(out.scannedCount).toBe(2);
+      expect(out.count).toBe(2);
+      expect(out.scannedCount).toBeLessThanOrEqual(2);
+    });
+
+    it('Limit + filter that drops items: ScannedCount == Limit, Count <= Limit', () => {
+      const out = scan(store, {
+        tableName: 'items',
+        limit: 3,
+        filterExpression: 'cat = :c',
+        expressionAttributeValues: { ':c': { S: 'books' } },
+      });
+      expect(out.scannedCount).toBe(3);
+      expect(out.count).toBeLessThanOrEqual(out.scannedCount);
+      expect(out.scannedCount).toBeLessThanOrEqual(3);
+    });
+
+    it('Limit + filter that keeps all items: ScannedCount == Count == Limit', () => {
+      const out = scan(store, {
+        tableName: 'items',
+        limit: 3,
+        filterExpression: 'price >= :p',
+        expressionAttributeValues: { ':p': { N: '0' } },
+      });
+      expect(out.scannedCount).toBe(3);
+      expect(out.count).toBe(3);
+    });
+
+    it('No Limit: ScannedCount equals all candidates, Count = post-filter', () => {
+      const out = scan(store, {
+        tableName: 'items',
+        filterExpression: 'cat = :c',
+        expressionAttributeValues: { ':c': { S: 'books' } },
+      });
+      expect(out.scannedCount).toBe(5);
+      expect(out.count).toBe(3);
+    });
+
+    it('Limit larger than dataset: ScannedCount = dataset size, no LastEvaluatedKey', () => {
+      const out = scan(store, { tableName: 'items', limit: 100 });
+      expect(out.scannedCount).toBe(5);
+      expect(out.count).toBe(5);
+      expect(out.lastEvaluatedKey).toBeUndefined();
+    });
+
+    it('Limit + filter that drops everything: ScannedCount == Limit, Count == 0', () => {
+      const out = scan(store, {
+        tableName: 'items',
+        limit: 2,
+        filterExpression: 'cat = :c',
+        expressionAttributeValues: { ':c': { S: 'nonexistent' } },
+      });
+      expect(out.scannedCount).toBe(2);
+      expect(out.count).toBe(0);
+      expect(out.lastEvaluatedKey).toBeDefined();
+    });
+  });
 });

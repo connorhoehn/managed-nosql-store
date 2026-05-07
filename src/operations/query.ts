@@ -2,6 +2,18 @@ import { AttributeValue, Item, Key, ExpressionContext, TableSchema } from '../ty
 import { ItemStore } from '../store/ItemStore';
 import { evaluateCondition } from '../expressions/condition';
 import { parseKeyCondition, sortItems } from '../expressions/key-condition';
+import {
+  assertSafeExpressionName,
+  validateExpressionAttributeNames,
+} from '../expressions/attribute-name-validator';
+import {
+  Select,
+  ReturnConsumedCapacity,
+  ConsumedCapacity,
+  validateSelect,
+  validateConsistentReadOnIndex,
+  synthReadCapacity,
+} from './capacity';
 
 export interface QueryInput {
   tableName: string;
@@ -14,6 +26,10 @@ export interface QueryInput {
   projectionExpression?: string;
   expressionAttributeNames?: Record<string, string>;
   expressionAttributeValues?: Record<string, Item[string]>;
+  /** Strongly-consistent read on base/LSI; rejected on GSI. */
+  consistentRead?: boolean;
+  select?: Select;
+  returnConsumedCapacity?: ReturnConsumedCapacity;
 }
 
 export interface QueryOutput {
@@ -21,6 +37,7 @@ export interface QueryOutput {
   count: number;
   scannedCount: number;
   lastEvaluatedKey?: Key;
+  consumedCapacity?: ConsumedCapacity;
 }
 
 export function query(store: ItemStore, input: QueryInput): QueryOutput {
@@ -33,6 +50,8 @@ export function query(store: ItemStore, input: QueryInput): QueryOutput {
     exclusiveStartKey,
   } = input;
 
+  // H-3: fail fast on a malicious EAN map.
+  validateExpressionAttributeNames(input.expressionAttributeNames);
   const ctx: ExpressionContext = {
     expressionAttributeNames: input.expressionAttributeNames,
     expressionAttributeValues: input.expressionAttributeValues,
@@ -89,21 +108,54 @@ export function query(store: ItemStore, input: QueryInput): QueryOutput {
     });
   }
 
+  // DynamoDB semantics: Limit applies to the number of items examined
+  // (scannedCount), BEFORE FilterExpression is applied. LastEvaluatedKey is
+  // set whenever the Limit was HIT — i.e., the slice equals the limit — even
+  // if we don't yet know whether more items exist. amazon/dynamodb-local
+  // emits LEK whenever the page filled to Limit, regardless of whether
+  // additional candidates remain. The caller must paginate via LEK; the next
+  // page may return zero items if the end of the dataset was reached
+  // exactly. ScannedCount is bounded by Limit. Ref: API_Query.html.
+  const totalCandidates = candidates.length;
+  let limited = false;
+  if (limit !== undefined && totalCandidates > limit) {
+    candidates = candidates.slice(0, limit);
+    limited = true;
+  }
   const scannedCount = candidates.length;
+
+  let lastEvaluatedKey: Key | undefined;
+  // Emit LEK whenever the slice equals the limit — matches DDB-local. This
+  // includes the boundary case where Count == Limit exactly (totalCandidates
+  // == limit, no truncation), since DDB cannot distinguish "ran out of items"
+  // from "hit the limit" without scanning one more item.
+  const hitLimit = limit !== undefined && limit > 0 && scannedCount === limit;
+  if (limited || hitLimit) {
+    const last = candidates[candidates.length - 1];
+    if (last) lastEvaluatedKey = buildLastEvaluatedKey(store, tableName, schema, last, isGSI ? input.indexName : undefined);
+  }
+
   if (filterExpression) {
     candidates = candidates.filter(item => evaluateCondition(filterExpression, item, ctx));
   }
 
-  let lastEvaluatedKey: Key | undefined;
-  if (limit !== undefined && candidates.length > limit) {
-    candidates = candidates.slice(0, limit);
-    const last = candidates[candidates.length - 1];
-    if (last) lastEvaluatedKey = store.extractKey(tableName, last);
-  }
-
-  // Apply index projection if querying an index
-  // Note: For GSI queries, projection is already applied in the GSI store,
-  // but we still apply it here for consistency with the DynamoDB API contract
+  // Apply index projection if querying an index.
+  //
+  // DynamoDB semantics: a GSI/LSI query can ONLY return attributes that are
+  // physically projected onto the index. Querying an index never reaches the
+  // base item, so non-projected attributes are not retrievable through the
+  // index even if they exist on the base record.
+  //
+  // - GSI: projection is enforced primarily at WRITE time in
+  //   `ItemStore.put` via `projectForGSI` — only the projected subset is
+  //   stored in the GSI's KVStore, which mirrors what real DynamoDB does
+  //   internally and saves storage. We still re-apply the projection here as
+  //   a defense-in-depth filter so that any code path which inserts a
+  //   non-projected attribute into the GSI store (e.g. backfill bugs, future
+  //   adapters) cannot leak attributes onto the wire.
+  // - LSI: there is no separate LSI store (LSIs share the base table's
+  //   physical layout in DDB and in our store), so the projection MUST be
+  //   enforced at read time here.
   if (input.indexName) {
     if (isLSI) {
       const lsi = schema.lsis?.find(l => l.indexName === input.indexName);
@@ -117,9 +169,16 @@ export function query(store: ItemStore, input: QueryInput): QueryOutput {
         );
       }
     } else if (isGSI) {
-      // GSI projection is already applied in the GSI store via projectForGSI,
-      // so we don't need to re-apply it here. The items from queryGSI already
-      // have the correct projection.
+      const gsi = schema.gsis?.find(g => g.indexName === input.indexName);
+      if (gsi) {
+        const projectionParam =
+          gsi.projection.type === 'INCLUDE'
+            ? { INCLUDE: gsi.projection.nonKeyAttributes ?? [] }
+            : gsi.projection.type;
+        candidates = candidates.map(item =>
+          applyIndexProjection(item, projectionParam, schema, gsi.hashKey.name, gsi.sortKey?.name)
+        );
+      }
     }
   }
 
@@ -127,11 +186,26 @@ export function query(store: ItemStore, input: QueryInput): QueryOutput {
     candidates = candidates.map(item => projectItem(item, input.projectionExpression!, ctx));
   }
 
+  // Select / ConsistentRead / ReturnConsumedCapacity
+  validateConsistentReadOnIndex(input.consistentRead, isGSI);
+  validateSelect(input.select, input.projectionExpression, !!input.indexName);
+
+  const items = input.select === 'COUNT' ? [] : candidates;
+  const consumedCapacity = synthReadCapacity(
+    input.returnConsumedCapacity,
+    tableName,
+    scannedCount,
+    !!input.consistentRead,
+    input.indexName,
+    isGSI,
+  );
+
   return {
-    items: candidates,
+    items,
     count: candidates.length,
     scannedCount,
     lastEvaluatedKey,
+    ...(consumedCapacity ? { consumedCapacity } : {}),
   };
 }
 
@@ -139,14 +213,51 @@ function extractSortValue(key: Key, sortKeyName: string): AttributeValue | undef
   return key[sortKeyName];
 }
 
+/**
+ * Build a LastEvaluatedKey for a Query response.
+ *
+ * For base-table / LSI queries, LEK is the base table primary key (HK [+ SK]).
+ * For GSI queries, real DynamoDB returns LEK that contains BOTH the base table
+ * primary key AND the GSI key, so a subsequent Query with that LEK as
+ * ExclusiveStartKey resumes correctly on the index.
+ */
+function buildLastEvaluatedKey(
+  store: ItemStore,
+  tableName: string,
+  schema: TableSchema,
+  item: Item,
+  gsiIndexName?: string,
+): Key {
+  const key = store.extractKey(tableName, item);
+  if (gsiIndexName) {
+    const gsi = schema.gsis?.find(g => g.indexName === gsiIndexName);
+    if (gsi) {
+      if (gsi.hashKey.name in item) key[gsi.hashKey.name] = item[gsi.hashKey.name];
+      if (gsi.sortKey && gsi.sortKey.name in item) key[gsi.sortKey.name] = item[gsi.sortKey.name];
+    }
+  }
+  return key;
+}
+
 function projectItem(item: Item, expr: string, ctx: ExpressionContext): Item {
-  const result: Item = {};
+  // H-3: see get-item.ts.projectItem comment.
+  const result: Item = Object.create(null);
   const paths = expr.split(',').map(p => p.trim());
   for (const path of paths) {
-    const resolved = path.startsWith('#')
-      ? ctx.expressionAttributeNames?.[path] ?? path.slice(1)
-      : path;
-    if (resolved in item) result[resolved] = item[resolved];
+    let resolved: string;
+    if (path.startsWith('#')) {
+      const ean = ctx.expressionAttributeNames;
+      resolved =
+        ean && Object.prototype.hasOwnProperty.call(ean, path)
+          ? (ean as Record<string, string>)[path]
+          : path.slice(1);
+    } else {
+      resolved = path;
+    }
+    assertSafeExpressionName(resolved);
+    if (Object.prototype.hasOwnProperty.call(item, resolved)) {
+      result[resolved] = item[resolved];
+    }
   }
   return result;
 }
