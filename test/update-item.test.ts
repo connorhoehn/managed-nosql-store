@@ -4,7 +4,7 @@ import { createTable } from '../src/operations/create-table';
 import { putItem } from '../src/operations/put-item';
 import { updateItem } from '../src/operations/update-item';
 import { getItem } from '../src/operations/get-item';
-import { ConditionalCheckFailedException } from '../src/errors';
+import { ConditionalCheckFailedException, ValidationException } from '../src/errors';
 
 let store: ItemStore;
 beforeEach(async () => {
@@ -157,6 +157,23 @@ describe('UpdateItem', () => {
     })).rejects.toThrow();
     const item = (await getItem(store, { tableName: 'posts', key })).item;
     expect(item?.['edited']).toBeUndefined(); // SET did NOT persist
+  });
+
+  it('rejects update that would exceed 400KB item size limit', async () => {
+    // Create a large value that will push the item over 400KB
+    const largeValue = 'x'.repeat(400 * 1024);
+    await expect(async () => await updateItem(store, {
+      tableName: 'posts',
+      key,
+      updateExpression: 'SET bigData = :d',
+      expressionAttributeValues: { ':d': { S: largeValue } },
+    })).rejects.toThrow(ValidationException);
+    await expect(async () => await updateItem(store, {
+      tableName: 'posts',
+      key,
+      updateExpression: 'SET bigData = :d',
+      expressionAttributeValues: { ':d': { S: largeValue } },
+    })).rejects.toThrow('Item size has exceeded the maximum allowed size of 400 KB');
   });
 
   // Property-style coverage of compound SET + REMOVE + ADD + DELETE

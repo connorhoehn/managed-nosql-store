@@ -1149,6 +1149,23 @@ async function handleUpdateContinuousBackups(_store: ItemStore, body: Record<str
   };
 }
 
+async function handleDescribeEndpoints(_store: ItemStore, _body: Record<string, unknown>): Promise<object> {
+  return {
+    Endpoints: [
+      { Address: 'localhost:8000', CachePeriodInMinutes: 1440 },
+    ],
+  };
+}
+
+async function handleDescribeLimits(_store: ItemStore, _body: Record<string, unknown>): Promise<object> {
+  return {
+    AccountMaxReadCapacityUnits: 80000,
+    AccountMaxWriteCapacityUnits: 80000,
+    TableMaxReadCapacityUnits: 40000,
+    TableMaxWriteCapacityUnits: 40000,
+  };
+}
+
 const HANDLERS: Record<string, Handler> = {
   CreateTable: handleCreateTable,
   PutItem: handlePutItem,
@@ -1189,6 +1206,8 @@ const HANDLERS: Record<string, Handler> = {
   ListGlobalTables: handleListGlobalTables,
   DescribeContinuousBackups: handleDescribeContinuousBackups,
   UpdateContinuousBackups: handleUpdateContinuousBackups,
+  DescribeEndpoints: handleDescribeEndpoints,
+  DescribeLimits: handleDescribeLimits,
 };
 
 export async function dispatch(store: ItemStore, target: string, body: Record<string, unknown>, capacityManagerOrCtx?: CapacityManager | DispatchContext): Promise<{ status: number; body: object }> {

@@ -2,7 +2,7 @@ import { Item, Key, ExpressionContext } from '../types';
 import { ItemStore } from '../store/ItemStore';
 import { evaluateCondition } from '../expressions/condition';
 import { applyUpdateExpression } from '../expressions/update';
-import { ConditionalCheckFailedException } from '../errors';
+import { ConditionalCheckFailedException, ValidationException } from '../errors';
 import { validateExpressionAttributeNames } from '../expressions/attribute-name-validator';
 import { checkItemCollectionSize } from './item-collection';
 
@@ -41,6 +41,14 @@ export function updateItem(store: ItemStore, input: UpdateItemInput): UpdateItem
   }
 
   const updated = applyUpdateExpression(updateExpression, base, ctx);
+
+  // E1: Item size validation (400KB limit) after applying update
+  const updatedSize = JSON.stringify(updated).length;
+  if (updatedSize > 400 * 1024) {
+    throw new ValidationException(
+      `Item size has exceeded the maximum allowed size of 400 KB`
+    );
+  }
 
   // Ensure key attributes are preserved
   const schema = store.getSchema(tableName);

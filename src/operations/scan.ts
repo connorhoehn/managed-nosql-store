@@ -100,11 +100,26 @@ export function scan(store: ItemStore, input: ScanInput): ScanOutput {
     candidates = candidates.slice(0, limit);
     limited = true;
   }
+
+  // DynamoDB 1MB response page limit: stop accumulating items once cumulative
+  // size exceeds 1MB. This applies to the scanned items before filtering.
+  const ONE_MB = 1024 * 1024;
+  let cumulativeBytes = 0;
+  let sizeLimited = false;
+  for (let i = 0; i < candidates.length; i++) {
+    cumulativeBytes += JSON.stringify(candidates[i]).length;
+    if (cumulativeBytes > ONE_MB) {
+      candidates = candidates.slice(0, i > 0 ? i : 1);
+      sizeLimited = true;
+      break;
+    }
+  }
+
   const scannedCount = candidates.length;
 
   let lastEvaluatedKey: Key | undefined;
   const hitLimit = limit !== undefined && limit > 0 && scannedCount === limit;
-  if (limited || hitLimit) {
+  if (limited || hitLimit || sizeLimited) {
     const last = candidates[candidates.length - 1];
     if (last) lastEvaluatedKey = store.extractKey(tableName, last);
   }
