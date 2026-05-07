@@ -5,3 +5,7 @@ dist/
 .DS_Store
 logs/
 data/
+
+# agent-hub shard transients (track *.db, ignore SQLite WAL/SHM)
+.agent-hub/*.db-wal
+.agent-hub/*.db-shm
