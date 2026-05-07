@@ -120,9 +120,23 @@ export function query(store: ItemStore, input: QueryInput): QueryOutput {
     candidates = candidates.filter(item => evaluateCondition(filterExpression, item, ctx));
   }
 
-  // Apply index projection if querying an index
-  // Note: For GSI queries, projection is already applied in the GSI store,
-  // but we still apply it here for consistency with the DynamoDB API contract
+  // Apply index projection if querying an index.
+  //
+  // DynamoDB semantics: a GSI/LSI query can ONLY return attributes that are
+  // physically projected onto the index. Querying an index never reaches the
+  // base item, so non-projected attributes are not retrievable through the
+  // index even if they exist on the base record.
+  //
+  // - GSI: projection is enforced primarily at WRITE time in
+  //   `ItemStore.put` via `projectForGSI` — only the projected subset is
+  //   stored in the GSI's KVStore, which mirrors what real DynamoDB does
+  //   internally and saves storage. We still re-apply the projection here as
+  //   a defense-in-depth filter so that any code path which inserts a
+  //   non-projected attribute into the GSI store (e.g. backfill bugs, future
+  //   adapters) cannot leak attributes onto the wire.
+  // - LSI: there is no separate LSI store (LSIs share the base table's
+  //   physical layout in DDB and in our store), so the projection MUST be
+  //   enforced at read time here.
   if (input.indexName) {
     if (isLSI) {
       const lsi = schema.lsis?.find(l => l.indexName === input.indexName);
@@ -136,9 +150,16 @@ export function query(store: ItemStore, input: QueryInput): QueryOutput {
         );
       }
     } else if (isGSI) {
-      // GSI projection is already applied in the GSI store via projectForGSI,
-      // so we don't need to re-apply it here. The items from queryGSI already
-      // have the correct projection.
+      const gsi = schema.gsis?.find(g => g.indexName === input.indexName);
+      if (gsi) {
+        const projectionParam =
+          gsi.projection.type === 'INCLUDE'
+            ? { INCLUDE: gsi.projection.nonKeyAttributes ?? [] }
+            : gsi.projection.type;
+        candidates = candidates.map(item =>
+          applyIndexProjection(item, projectionParam, schema, gsi.hashKey.name, gsi.sortKey?.name)
+        );
+      }
     }
   }
 
