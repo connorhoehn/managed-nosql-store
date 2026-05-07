@@ -17,6 +17,14 @@ import { deleteTable } from '../operations/delete-table';
 import { updateTable, GSIUpdate } from '../operations/update-table';
 import { listStreams, describeStream, getShardIterator, getRecords, updateTimeToLive } from '../operations/streams';
 import { tagResource, untagResource, listTagsOfResource } from '../operations/tags';
+import {
+  createBackup,
+  describeBackup,
+  deleteBackup,
+  listBackups,
+  restoreTableFromBackup,
+  restoreTableToPointInTime,
+} from '../operations/backup';
 import { Item, Key } from '../types';
 import { ConditionalCheckFailedException, ResourceNotFoundException, ResourceInUseException, ValidationException, TransactionCanceledException } from '../errors';
 import {
@@ -512,9 +520,6 @@ function handleGetRecords(store: ItemStore, body: Record<string, unknown>): obje
 }
 
 function handleTagResource(store: ItemStore, body: Record<string, unknown>): object {
-  // Body shape (`ResourceArn`, `Tags`) is validated inside `tagResource`
-  // including the per-tag length / count rules — we keep the dispatch entry
-  // a thin pass-through so the limits live in one place.
   return tagResource(store, body);
 }
 
@@ -524,6 +529,87 @@ function handleUntagResource(store: ItemStore, body: Record<string, unknown>): o
 
 function handleListTagsOfResource(store: ItemStore, body: Record<string, unknown>): object {
   return listTagsOfResource(store, body);
+}
+
+// ─── Backup / Restore handlers ──────────────────────────────────────────────
+// All six operations live in `src/operations/backup.ts` and run synchronously
+// against a per-store BackupRegistry. PITR replay uses
+// `WalManager.restoreToTimeSync` so dispatch stays sync.
+
+function handleCreateBackup(store: ItemStore, body: Record<string, unknown>): object {
+  const b = body as any;
+  validateTableName(b.TableName);
+  if (typeof b.BackupName !== 'string' || b.BackupName.length === 0) {
+    throw new ValidationException('BackupName must be a non-empty string');
+  }
+  return createBackup(store, { TableName: b.TableName, BackupName: b.BackupName });
+}
+
+function handleDescribeBackup(store: ItemStore, body: Record<string, unknown>): object {
+  const b = body as any;
+  if (typeof b.BackupArn !== 'string' || b.BackupArn.length === 0) {
+    throw new ValidationException('BackupArn must be a non-empty string');
+  }
+  return describeBackup(store, { BackupArn: b.BackupArn });
+}
+
+function handleDeleteBackup(store: ItemStore, body: Record<string, unknown>): object {
+  const b = body as any;
+  if (typeof b.BackupArn !== 'string' || b.BackupArn.length === 0) {
+    throw new ValidationException('BackupArn must be a non-empty string');
+  }
+  return deleteBackup(store, { BackupArn: b.BackupArn });
+}
+
+function handleListBackups(store: ItemStore, body: Record<string, unknown>): object {
+  const b = body as any;
+  if (b.TableName !== undefined) validateTableName(b.TableName);
+  validateLimit(b.Limit);
+  if (b.BackupType !== undefined) {
+    const allowed = new Set(['USER', 'SYSTEM', 'AWS_BACKUP', 'ALL']);
+    if (typeof b.BackupType !== 'string' || !allowed.has(b.BackupType)) {
+      throw new ValidationException(`BackupType must be one of USER|SYSTEM|AWS_BACKUP|ALL; got ${b.BackupType}`);
+    }
+  }
+  if (b.ExclusiveStartBackupArn !== undefined && typeof b.ExclusiveStartBackupArn !== 'string') {
+    throw new ValidationException('ExclusiveStartBackupArn must be a string');
+  }
+  return listBackups(store, {
+    TableName: b.TableName,
+    BackupType: b.BackupType,
+    Limit: b.Limit,
+    ExclusiveStartBackupArn: b.ExclusiveStartBackupArn,
+  });
+}
+
+function handleRestoreTableFromBackup(store: ItemStore, body: Record<string, unknown>): object {
+  const b = body as any;
+  validateTableName(b.TargetTableName);
+  if (typeof b.BackupArn !== 'string' || b.BackupArn.length === 0) {
+    throw new ValidationException('BackupArn must be a non-empty string');
+  }
+  return restoreTableFromBackup(store, { TargetTableName: b.TargetTableName, BackupArn: b.BackupArn });
+}
+
+function handleRestoreTableToPointInTime(store: ItemStore, body: Record<string, unknown>): object {
+  const b = body as any;
+  validateTableName(b.TargetTableName);
+  validateTableName(b.SourceTableName);
+  if (b.RestoreDateTime !== undefined && typeof b.RestoreDateTime !== 'number') {
+    throw new ValidationException('RestoreDateTime must be a number (epoch seconds)');
+  }
+  if (b.UseLatestRestorableTime !== undefined && typeof b.UseLatestRestorableTime !== 'boolean') {
+    throw new ValidationException('UseLatestRestorableTime must be a boolean');
+  }
+  if (b.RestoreDateTime === undefined && !b.UseLatestRestorableTime) {
+    throw new ValidationException('Either RestoreDateTime or UseLatestRestorableTime must be supplied');
+  }
+  return restoreTableToPointInTime(store, {
+    TargetTableName: b.TargetTableName,
+    SourceTableName: b.SourceTableName,
+    RestoreDateTime: b.RestoreDateTime,
+    UseLatestRestorableTime: b.UseLatestRestorableTime,
+  });
 }
 
 const HANDLERS: Record<string, Handler> = {
@@ -551,6 +637,13 @@ const HANDLERS: Record<string, Handler> = {
   TagResource: handleTagResource,
   UntagResource: handleUntagResource,
   ListTagsOfResource: handleListTagsOfResource,
+  // Backup / restore (DDB Backup family — see src/operations/backup.ts).
+  CreateBackup: handleCreateBackup,
+  DescribeBackup: handleDescribeBackup,
+  DeleteBackup: handleDeleteBackup,
+  ListBackups: handleListBackups,
+  RestoreTableFromBackup: handleRestoreTableFromBackup,
+  RestoreTableToPointInTime: handleRestoreTableToPointInTime,
 };
 
 export function dispatch(store: ItemStore, target: string, body: Record<string, unknown>): { status: number; body: object } {
