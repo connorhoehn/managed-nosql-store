@@ -4,6 +4,7 @@ import { evaluateCondition } from '../expressions/condition';
 import { applyUpdateExpression } from '../expressions/update';
 import { ConditionalCheckFailedException } from '../errors';
 import { validateExpressionAttributeNames } from '../expressions/attribute-name-validator';
+import { checkItemCollectionSize } from './item-collection';
 
 export interface UpdateItemInput {
   tableName: string;
@@ -47,6 +48,9 @@ export function updateItem(store: ItemStore, input: UpdateItemInput): UpdateItem
   if (schema.sortKey) updated[schema.sortKey.name] = key[schema.sortKey.name];
 
   store.put(tableName, updated);
+
+  // Check item collection size limit for tables with LSIs
+  checkItemCollectionSize(store, tableName, updated);
 
   switch (returnValues) {
     case 'ALL_OLD': return { attributes: existing };

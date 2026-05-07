@@ -393,6 +393,9 @@ export class DynamoStateMachine extends RaftStateMachineBase<DynamoCommand, Dyna
       ttlAttribute: schema.ttlAttribute,
       streamEnabled: schema.streamEnabled,
       streamViewType: schema.streamViewType,
+      billingMode: schema.billingMode,
+      provisionedThroughput: schema.provisionedThroughput,
+      createdAt: schema.createdAt,
     });
 
     // Re-insert items directly so GSIs are deterministically rebuilt.

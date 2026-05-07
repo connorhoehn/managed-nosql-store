@@ -53,6 +53,7 @@ export interface TableSchema {
   ttlAttribute?: string;
   billingMode?: BillingMode;
   provisionedThroughput?: ProvisionedThroughput;
+  createdAt?: number;
 }
 
 export type ReturnValues =

@@ -3,9 +3,9 @@ import { ItemStore } from '../store/ItemStore';
 import { evaluateCondition } from '../expressions/condition';
 import { ValidationException } from '../errors';
 import {
-  assertSafeExpressionName,
   validateExpressionAttributeNames,
 } from '../expressions/attribute-name-validator';
+import { projectItem } from '../expressions/projection';
 import {
   Select,
   ReturnConsumedCapacity,
@@ -140,27 +140,4 @@ export function scan(store: ItemStore, input: ScanInput): ScanOutput {
     lastEvaluatedKey,
     ...(consumedCapacity ? { consumedCapacity } : {}),
   };
-}
-
-function projectItem(item: Item, expr: string, ctx: ExpressionContext): Item {
-  // H-3: see get-item.ts.projectItem comment.
-  const result: Item = Object.create(null);
-  const paths = expr.split(',').map(p => p.trim());
-  for (const path of paths) {
-    let resolved: string;
-    if (path.startsWith('#')) {
-      const ean = ctx.expressionAttributeNames;
-      resolved =
-        ean && Object.prototype.hasOwnProperty.call(ean, path)
-          ? (ean as Record<string, string>)[path]
-          : path.slice(1);
-    } else {
-      resolved = path;
-    }
-    assertSafeExpressionName(resolved);
-    if (Object.prototype.hasOwnProperty.call(item, resolved)) {
-      result[resolved] = item[resolved];
-    }
-  }
-  return result;
 }

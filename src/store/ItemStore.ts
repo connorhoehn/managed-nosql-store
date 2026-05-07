@@ -129,16 +129,18 @@ export class ItemStore {
     if (this.tables.has(schema.tableName)) {
       throw new ResourceInUseException(schema.tableName);
     }
+    // Set createdAt timestamp
+    const schemaWithTimestamp: TableSchema = { ...schema, createdAt: schema.createdAt ?? Date.now() / 1000 };
     // One MemoryKVStore-backed sorted store per GSI for O(log n) range scans
     const gsiStores = new Map<string, SyncKV<Item>>();
-    for (const gsi of schema.gsis ?? []) {
+    for (const gsi of schemaWithTimestamp.gsis ?? []) {
       gsiStores.set(gsi.indexName, new SyncKV<Item>());
     }
-    this.tables.set(schema.tableName, { schema, items: new SyncKV<Item>(), gsiStores });
-    if (schema.streamEnabled) {
-      this.streams.enableStream(schema.tableName, schema);
+    this.tables.set(schemaWithTimestamp.tableName, { schema: schemaWithTimestamp, items: new SyncKV<Item>(), gsiStores });
+    if (schemaWithTimestamp.streamEnabled) {
+      this.streams.enableStream(schemaWithTimestamp.tableName, schemaWithTimestamp);
     }
-    for (const obs of this.writeObservers) obs.onTableCreated?.(schema);
+    for (const obs of this.writeObservers) obs.onTableCreated?.(schemaWithTimestamp);
   }
 
   describeTable(tableName: string): TableSchema {
@@ -209,6 +211,32 @@ export class ItemStore {
 
   getSchema(tableName: string): TableSchema {
     return this.getTable(tableName).schema;
+  }
+
+  /** Returns the number of items in the table. */
+  getItemCount(tableName: string): number {
+    return this.getTable(tableName).items.size();
+  }
+
+  /** Returns the approximate byte size of all items in the table. */
+  getTableSizeBytes(tableName: string): number {
+    const td = this.getTable(tableName);
+    let size = 0;
+    for (const item of td.items.values()) {
+      size += JSON.stringify(item).length;
+    }
+    return size;
+  }
+
+  /** Returns all items with a given hash key value (for item collection size checks). */
+  getItemsByHashKey(tableName: string, hashKeyValue: AttributeValue): Item[] {
+    const td = this.getTable(tableName);
+    const hashKeyName = td.schema.hashKey.name;
+    const results: Item[] = [];
+    for (const item of td.items.values()) {
+      if (attrEquals(item[hashKeyName], hashKeyValue)) results.push(item);
+    }
+    return results;
   }
 
   put(tableName: string, item: Item): Item | undefined {

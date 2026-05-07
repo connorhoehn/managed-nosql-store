@@ -47,6 +47,7 @@ import {
 } from './glue';
 import { assertJsonDepthAndKeys } from './validation';
 import { ValidationException } from '../errors';
+import { CapacityManager } from '../capacity';
 
 export interface HttpServerOptions {
   port?: number;
@@ -63,6 +64,12 @@ export interface HttpServerOptions {
    * env vars (MAX_REQUEST_BODY_BYTES, REQUEST_READ_TIMEOUT_MS).
    */
   bodyLimits?: Partial<BodyLimitsEnvConfig>;
+  /**
+   * Capacity manager for per-table RCU/WCU throttling. If not provided,
+   * a default instance is created (all tables default to PAY_PER_REQUEST
+   * until explicitly registered).
+   */
+  capacityManager?: CapacityManager;
 }
 
 // Map X-Amz-Target action names to OperationName enum values
@@ -99,10 +106,13 @@ export class HttpServer {
   /** Mirror counter for the `requestThrottle` getter (tests use it). */
   private readonly throttleMirror: RequestThrottle;
   private readonly throttleEnabled: boolean;
+  /** Capacity manager for per-table RCU/WCU throttling. */
+  readonly capacityManager: CapacityManager;
 
   constructor(store?: ItemStore, private options: HttpServerOptions = {}) {
     this.store = store ?? new ItemStore();
     this.metrics = new StoreMetrics();
+    this.capacityManager = options.capacityManager ?? new CapacityManager();
 
     const envCfg = loadThrottleConfigFromEnv();
     const cfg: RequestThrottleConfig = { ...envCfg, ...(options.throttle ?? {}) };
@@ -220,7 +230,7 @@ export class HttpServer {
     const t0 = Date.now();
     let dispatched: { status: number; body: object };
     try {
-      dispatched = await dispatch(this.store, target, body);
+      dispatched = await dispatch(this.store, target, body, this.capacityManager);
     } finally {
       releaseMirror();
     }

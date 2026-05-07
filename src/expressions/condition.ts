@@ -82,11 +82,73 @@ function attrType(v: AttributeValue): string {
   return Object.keys(v)[0];
 }
 
+/**
+ * Compare two decimal number strings without floating point.
+ * Handles signs, leading zeros, decimal points, up to 38 significant digits.
+ */
+function compareDecimalStrings(aStr: string, bStr: string): number {
+  const parseNum = (s: string) => {
+    s = s.trim();
+    let negative = false;
+    if (s.startsWith('-')) { negative = true; s = s.slice(1); }
+    else if (s.startsWith('+')) { s = s.slice(1); }
+    // Split on decimal point
+    let [intPart, fracPart] = s.split('.');
+    intPart = intPart || '0';
+    fracPart = fracPart || '';
+    // Remove leading zeros from integer part
+    intPart = intPart.replace(/^0+/, '') || '0';
+    // Remove trailing zeros from fractional part
+    fracPart = fracPart.replace(/0+$/, '');
+    return { negative, intPart, fracPart };
+  };
+
+  const a = parseNum(aStr);
+  const b = parseNum(bStr);
+
+  // Handle zeros: -0 == 0
+  const aIsZero = a.intPart === '0' && a.fracPart === '';
+  const bIsZero = b.intPart === '0' && b.fracPart === '';
+  if (aIsZero && bIsZero) return 0;
+
+  // Different signs
+  if (a.negative && !b.negative) return aIsZero ? 0 : -1;
+  if (!a.negative && b.negative) return bIsZero ? 0 : 1;
+
+  // Same sign — compare magnitudes
+  const cmpMag = (): number => {
+    // Compare integer part lengths (more digits = larger magnitude)
+    if (a.intPart.length !== b.intPart.length) {
+      return a.intPart.length < b.intPart.length ? -1 : 1;
+    }
+    // Same length integer parts — compare lexicographically
+    if (a.intPart !== b.intPart) {
+      return a.intPart < b.intPart ? -1 : 1;
+    }
+    // Integer parts equal — compare fractional parts digit by digit
+    const maxFrac = Math.max(a.fracPart.length, b.fracPart.length);
+    const af = a.fracPart.padEnd(maxFrac, '0');
+    const bf = b.fracPart.padEnd(maxFrac, '0');
+    if (af < bf) return -1;
+    if (af > bf) return 1;
+    return 0;
+  };
+
+  const mag = cmpMag();
+  // If both negative, flip the magnitude comparison
+  return a.negative ? -mag : mag;
+}
+
 function compareAttrs(a: AttributeValue, b: AttributeValue): number {
   const ta = attrType(a), tb = attrType(b);
   if (ta !== tb) throw new ValidationException('Type mismatch in comparison');
   if ('S' in a && 'S' in b) return a.S < b.S ? -1 : a.S > b.S ? 1 : 0;
-  if ('N' in a && 'N' in b) return parseFloat(a.N) < parseFloat(b.N) ? -1 : parseFloat(a.N) > parseFloat(b.N) ? 1 : 0;
+  if ('N' in a && 'N' in b) return compareDecimalStrings(a.N, b.N);
+  if ('B' in a && 'B' in b) {
+    const bufA = Buffer.from(a.B instanceof Uint8Array ? a.B : Buffer.from(a.B as unknown as string, 'base64'));
+    const bufB = Buffer.from(b.B instanceof Uint8Array ? b.B : Buffer.from(b.B as unknown as string, 'base64'));
+    return Buffer.compare(bufA, bufB);
+  }
   if ('BOOL' in a && 'BOOL' in b) return a.BOOL === b.BOOL ? 0 : (a.BOOL ? 1 : -1);
   if ('NULL' in a && 'NULL' in b) return 0; // Both NULL
   throw new ValidationException(`Cannot compare type ${ta}`);
@@ -296,10 +358,15 @@ class ConditionParser {
         const v = getAttrByPath(this.item, path, this.ctx);
         if (!v) return { N: '0' };
         if ('S' in v) return { N: String(v.S.length) };
+        if ('B' in v) {
+          const buf = v.B instanceof Uint8Array ? v.B : Buffer.from(v.B as unknown as string, 'base64');
+          return { N: String(buf.length) };
+        }
         if ('L' in v) return { N: String(v.L.length) };
         if ('M' in v) return { N: String(Object.keys(v.M).length) };
         if ('SS' in v) return { N: String(v.SS.length) };
         if ('NS' in v) return { N: String(v.NS.length) };
+        if ('BS' in v) return { N: String(v.BS.length) };
         return { N: '0' };
       }
       this.consume();

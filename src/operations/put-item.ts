@@ -1,11 +1,12 @@
 import { Item, Key, ExpressionContext, TableSchema } from '../types';
 import { ItemStore } from '../store/ItemStore';
 import { evaluateCondition } from '../expressions/condition';
-import { ConditionalCheckFailedException, ValidationException } from '../errors';
+import { ConditionalCheckFailedException, ValidationException, ItemCollectionSizeLimitExceededException } from '../errors';
 import {
   validateExpressionAttributeNames,
   validateItemAttributeNames,
 } from '../expressions/attribute-name-validator';
+import { checkItemCollectionSize } from './item-collection';
 
 export interface PutItemInput {
   tableName: string;
@@ -51,5 +52,9 @@ export function putItem(store: ItemStore, input: PutItemInput): PutItemOutput {
   }
 
   const old = store.put(tableName, item);
+
+  // Check item collection size limit for tables with LSIs
+  checkItemCollectionSize(store, tableName, item);
+
   return { attributes: returnValues === 'ALL_OLD' ? old : undefined };
 }

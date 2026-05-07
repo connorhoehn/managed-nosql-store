@@ -3,9 +3,9 @@ import { ItemStore } from '../store/ItemStore';
 import { evaluateCondition } from '../expressions/condition';
 import { parseKeyCondition, sortItems } from '../expressions/key-condition';
 import {
-  assertSafeExpressionName,
   validateExpressionAttributeNames,
 } from '../expressions/attribute-name-validator';
+import { projectItem } from '../expressions/projection';
 import {
   Select,
   ReturnConsumedCapacity,
@@ -203,29 +203,6 @@ function buildLastEvaluatedKey(
     }
   }
   return key;
-}
-
-function projectItem(item: Item, expr: string, ctx: ExpressionContext): Item {
-  // H-3: see get-item.ts.projectItem comment.
-  const result: Item = Object.create(null);
-  const paths = expr.split(',').map(p => p.trim());
-  for (const path of paths) {
-    let resolved: string;
-    if (path.startsWith('#')) {
-      const ean = ctx.expressionAttributeNames;
-      resolved =
-        ean && Object.prototype.hasOwnProperty.call(ean, path)
-          ? (ean as Record<string, string>)[path]
-          : path.slice(1);
-    } else {
-      resolved = path;
-    }
-    assertSafeExpressionName(resolved);
-    if (Object.prototype.hasOwnProperty.call(item, resolved)) {
-      result[resolved] = item[resolved];
-    }
-  }
-  return result;
 }
 
 function applyIndexProjection(

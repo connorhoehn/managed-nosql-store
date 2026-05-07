@@ -47,18 +47,140 @@ function isNumberAttr(v: AttributeValue | undefined): v is { N: string } {
   return !!v && typeof v === 'object' && 'N' in v;
 }
 
+/**
+ * String-based decimal arithmetic for DynamoDB number precision (38 significant digits).
+ * No floating point involved — avoids precision loss beyond 2^53.
+ */
+function parseDecimal(s: string): { negative: boolean; intPart: string; fracPart: string } {
+  s = s.trim();
+  let negative = false;
+  if (s.startsWith('-')) { negative = true; s = s.slice(1); }
+  else if (s.startsWith('+')) { s = s.slice(1); }
+  let [intPart, fracPart] = s.split('.');
+  intPart = (intPart || '0').replace(/^0+/, '') || '0';
+  fracPart = (fracPart || '').replace(/0+$/, '');
+  return { negative, intPart, fracPart };
+}
+
+function normalizeDecimalStr(negative: boolean, intPart: string, fracPart: string): string {
+  const isZero = intPart === '0' && fracPart === '';
+  const sign = negative && !isZero ? '-' : '';
+  return fracPart ? `${sign}${intPart}.${fracPart}` : `${sign}${intPart}`;
+}
+
+/**
+ * Add two non-negative decimal digit strings (without sign).
+ * Operands are already aligned to same fractional length.
+ */
+function addUnsigned(aInt: string, aFrac: string, bInt: string, bFrac: string): { intPart: string; fracPart: string } {
+  const fracLen = Math.max(aFrac.length, bFrac.length);
+  const af = aFrac.padEnd(fracLen, '0');
+  const bf = bFrac.padEnd(fracLen, '0');
+  const intLen = Math.max(aInt.length, bInt.length);
+  const ai = aInt.padStart(intLen, '0');
+  const bi = bInt.padStart(intLen, '0');
+  // Combine digits: integer + fractional as one string
+  const aDigits = ai + af;
+  const bDigits = bi + bf;
+  const result: number[] = [];
+  let carry = 0;
+  for (let i = aDigits.length - 1; i >= 0; i--) {
+    const sum = Number(aDigits[i]) + Number(bDigits[i]) + carry;
+    result.push(sum % 10);
+    carry = Math.floor(sum / 10);
+  }
+  if (carry) result.push(carry);
+  result.reverse();
+  const full = result.join('');
+  let intResult = full.slice(0, full.length - fracLen) || '0';
+  let fracResult = fracLen > 0 ? full.slice(full.length - fracLen) : '';
+  intResult = intResult.replace(/^0+/, '') || '0';
+  fracResult = fracResult.replace(/0+$/, '');
+  return { intPart: intResult, fracPart: fracResult };
+}
+
+/**
+ * Subtract b from a where a >= b (both non-negative).
+ */
+function subtractUnsigned(aInt: string, aFrac: string, bInt: string, bFrac: string): { intPart: string; fracPart: string } {
+  const fracLen = Math.max(aFrac.length, bFrac.length);
+  const af = aFrac.padEnd(fracLen, '0');
+  const bf = bFrac.padEnd(fracLen, '0');
+  const intLen = Math.max(aInt.length, bInt.length);
+  const ai = aInt.padStart(intLen, '0');
+  const bi = bInt.padStart(intLen, '0');
+  const aDigits = ai + af;
+  const bDigits = bi + bf;
+  const result: number[] = [];
+  let borrow = 0;
+  for (let i = aDigits.length - 1; i >= 0; i--) {
+    let diff = Number(aDigits[i]) - Number(bDigits[i]) - borrow;
+    if (diff < 0) { diff += 10; borrow = 1; } else { borrow = 0; }
+    result.push(diff);
+  }
+  result.reverse();
+  const full = result.join('');
+  let intResult = full.slice(0, full.length - fracLen) || '0';
+  let fracResult = fracLen > 0 ? full.slice(full.length - fracLen) : '';
+  intResult = intResult.replace(/^0+/, '') || '0';
+  fracResult = fracResult.replace(/0+$/, '');
+  return { intPart: intResult, fracPart: fracResult };
+}
+
+/**
+ * Compare magnitudes of two non-negative decimals. Returns -1, 0, or 1.
+ */
+function compareMagnitude(aInt: string, aFrac: string, bInt: string, bFrac: string): number {
+  if (aInt.length !== bInt.length) return aInt.length < bInt.length ? -1 : 1;
+  if (aInt !== bInt) return aInt < bInt ? -1 : 1;
+  const maxFrac = Math.max(aFrac.length, bFrac.length);
+  const af = aFrac.padEnd(maxFrac, '0');
+  const bf = bFrac.padEnd(maxFrac, '0');
+  if (af < bf) return -1;
+  if (af > bf) return 1;
+  return 0;
+}
+
+function decimalAdd(aStr: string, bStr: string): string {
+  const a = parseDecimal(aStr);
+  const b = parseDecimal(bStr);
+
+  if (a.negative === b.negative) {
+    // Same sign: add magnitudes, keep sign
+    const { intPart, fracPart } = addUnsigned(a.intPart, a.fracPart, b.intPart, b.fracPart);
+    return normalizeDecimalStr(a.negative, intPart, fracPart);
+  }
+  // Different signs: subtract smaller magnitude from larger
+  const cmp = compareMagnitude(a.intPart, a.fracPart, b.intPart, b.fracPart);
+  if (cmp === 0) return '0';
+  if (cmp > 0) {
+    // |a| > |b|, result has sign of a
+    const { intPart, fracPart } = subtractUnsigned(a.intPart, a.fracPart, b.intPart, b.fracPart);
+    return normalizeDecimalStr(a.negative, intPart, fracPart);
+  }
+  // |b| > |a|, result has sign of b
+  const { intPart, fracPart } = subtractUnsigned(b.intPart, b.fracPart, a.intPart, a.fracPart);
+  return normalizeDecimalStr(b.negative, intPart, fracPart);
+}
+
+function decimalSubtract(aStr: string, bStr: string): string {
+  // a - b = a + (-b)
+  const bNeg = bStr.trim().startsWith('-') ? bStr.trim().slice(1) : `-${bStr.trim()}`;
+  return decimalAdd(aStr, bNeg);
+}
+
 function addNumbers(a: AttributeValue, b: AttributeValue): AttributeValue {
   if (!isNumberAttr(a) || !isNumberAttr(b)) {
     throw new ValidationException('Arithmetic on non-numeric value');
   }
-  return { N: String(parseFloat(a.N) + parseFloat(b.N)) };
+  return { N: decimalAdd(a.N, b.N) };
 }
 
 function subtractNumbers(a: AttributeValue, b: AttributeValue): AttributeValue {
   if (!isNumberAttr(a) || !isNumberAttr(b)) {
     throw new ValidationException('Arithmetic on non-numeric value');
   }
-  return { N: String(parseFloat(a.N) - parseFloat(b.N)) };
+  return { N: decimalSubtract(a.N, b.N) };
 }
 
 /**
@@ -250,6 +372,13 @@ function applyDelete(body: string, item: Item, ctx: ExpressionContext): void {
       item[attrName] = { SS: existing.SS.filter(s => !delta.SS.includes(s)) };
     } else if ('NS' in existing && 'NS' in delta) {
       item[attrName] = { NS: existing.NS.filter(n => !delta.NS.includes(n)) };
+    } else if ('BS' in existing && 'BS' in delta) {
+      item[attrName] = {
+        BS: existing.BS.filter(existingBuf => {
+          const eBuf = Buffer.from(existingBuf);
+          return !delta.BS.some(delBuf => Buffer.from(delBuf).equals(eBuf));
+        }),
+      };
     } else throw new ValidationException('DELETE requires Set type');
   }
 }

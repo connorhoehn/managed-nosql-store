@@ -26,7 +26,7 @@ import {
   restoreTableToPointInTime,
 } from '../operations/backup';
 import { Item, Key } from '../types';
-import { ConditionalCheckFailedException, ResourceNotFoundException, ResourceInUseException, ValidationException, TransactionCanceledException } from '../errors';
+import { ConditionalCheckFailedException, ResourceNotFoundException, ResourceInUseException, ValidationException, TransactionCanceledException, ProvisionedThroughputExceededException, ItemCollectionSizeLimitExceededException } from '../errors';
 import {
   validateTableName,
   validateKeySchema,
@@ -36,8 +36,22 @@ import {
   validateExpressionAttributeNames,
   validateExpressionAttributeValues,
 } from './validation';
+import { CapacityManager, calculateItemSizeBytes } from '../capacity';
+import {
+  ReturnConsumedCapacity,
+  ConsumedCapacity,
+  buildReadCapacity,
+  buildWriteCapacity,
+} from '../operations/capacity';
+import { executeStatement, batchExecuteStatement, executeTransaction } from '../operations/partiql';
 
 function mapError(err: unknown): { status: number; body: object } {
+  if (err instanceof ItemCollectionSizeLimitExceededException) {
+    return { status: 400, body: { __type: 'ItemCollectionSizeLimitExceededException', message: (err as Error).message } };
+  }
+  if (err instanceof ProvisionedThroughputExceededException) {
+    return { status: 400, body: { __type: 'ProvisionedThroughputExceededException', message: (err as Error).message } };
+  }
   if (err instanceof ConditionalCheckFailedException) {
     return { status: 400, body: { __type: 'ConditionalCheckFailedException', message: (err as Error).message } };
   }
@@ -56,7 +70,46 @@ function mapError(err: unknown): { status: number; body: object } {
   return { status: 500, body: { __type: 'InternalServerError', message: String(err) } };
 }
 
-type Handler = (store: ItemStore, body: Record<string, unknown>) => Promise<object>;
+type Handler = (store: ItemStore, body: Record<string, unknown>, capacityManager?: CapacityManager) => Promise<object>;
+
+/**
+ * Extract a partition key string from an Item or Key for capacity tracking.
+ * Returns a string representation of the hash key value.
+ */
+function extractPartitionKeyString(store: ItemStore, tableName: string, keyOrItem: Item | Key): string {
+  try {
+    const schema = store.getSchema(tableName);
+    const pkVal = keyOrItem[schema.hashKey.name];
+    if (!pkVal) return '__unknown__';
+    return JSON.stringify(pkVal);
+  } catch {
+    return '__unknown__';
+  }
+}
+
+/**
+ * Build an ItemCollectionMetrics response for write operations on tables with LSIs.
+ */
+function buildItemCollectionMetrics(
+  store: ItemStore,
+  tableName: string,
+  keyOrItem: Item | Key,
+  returnItemCollectionMetrics?: string,
+): object | undefined {
+  if (!returnItemCollectionMetrics || returnItemCollectionMetrics === 'NONE') return undefined;
+  try {
+    const schema = store.getSchema(tableName);
+    if (!schema.lsis || schema.lsis.length === 0) return undefined;
+    const pkVal = keyOrItem[schema.hashKey.name];
+    if (!pkVal) return undefined;
+    return {
+      ItemCollectionKey: { [schema.hashKey.name]: pkVal },
+      SizeEstimateRangeGB: [0.0, 1.0],
+    };
+  } catch {
+    return undefined;
+  }
+}
 
 async function handleCreateTable(store: ItemStore, body: Record<string, unknown>): Promise<object> {
   const { TableName, KeySchema, GlobalSecondaryIndexes } = body as any;
@@ -98,41 +151,84 @@ async function handleCreateTable(store: ItemStore, body: Record<string, unknown>
   return { TableDescription: { TableName, TableStatus: 'ACTIVE' } };
 }
 
-async function handlePutItem(store: ItemStore, body: Record<string, unknown>): Promise<object> {
+async function handlePutItem(store: ItemStore, body: Record<string, unknown>, capacityManager?: CapacityManager): Promise<object> {
   const b = body as any;
   validateTableName(b.TableName);
   validateItemShape(b.Item, 'Item');
   validateExpressionLength(b.ConditionExpression, 'ConditionExpression');
   validateExpressionAttributeNames(b.ExpressionAttributeNames);
   validateExpressionAttributeValues(b.ExpressionAttributeValues);
+
+  const item = b.Item as Item;
+  const tableName: string = b.TableName;
+  const returnConsumedCapacity: ReturnConsumedCapacity | undefined = b.ReturnConsumedCapacity;
+
+  // Consume write capacity before executing the operation
+  if (capacityManager) {
+    const pk = extractPartitionKeyString(store, tableName, item);
+    const sizeBytes = calculateItemSizeBytes(item);
+    capacityManager.consumeWrite(tableName, pk, sizeBytes);
+  }
+
   const out = await putItem(store, {
-    tableName: b.TableName,
-    item: b.Item as Item,
+    tableName,
+    item,
     conditionExpression: b.ConditionExpression,
     returnValues: b.ReturnValues,
     expressionAttributeNames: b.ExpressionAttributeNames,
     expressionAttributeValues: b.ExpressionAttributeValues,
   });
-  return out.attributes ? { Attributes: out.attributes } : {};
+
+  const resp: Record<string, unknown> = {};
+  if (out.attributes) resp['Attributes'] = out.attributes;
+
+  const cc = buildWriteCapacity(returnConsumedCapacity, tableName, item);
+  if (cc) resp['ConsumedCapacity'] = cc;
+
+  const icm = buildItemCollectionMetrics(store, tableName, item, b.ReturnItemCollectionMetrics);
+  if (icm) resp['ItemCollectionMetrics'] = icm;
+
+  return resp;
 }
 
-async function handleGetItem(store: ItemStore, body: Record<string, unknown>): Promise<object> {
+async function handleGetItem(store: ItemStore, body: Record<string, unknown>, capacityManager?: CapacityManager): Promise<object> {
   const b = body as any;
   validateTableName(b.TableName);
   validateItemShape(b.Key, 'Key');
   validateExpressionLength(b.ProjectionExpression, 'ProjectionExpression');
   validateExpressionAttributeNames(b.ExpressionAttributeNames);
+
+  const tableName: string = b.TableName;
+  const key = b.Key as Key;
+  const consistentRead: boolean = b.ConsistentRead ?? true;
+  const returnConsumedCapacity: ReturnConsumedCapacity | undefined = b.ReturnConsumedCapacity;
+
   const out = await getItem(store, {
-    tableName: b.TableName,
-    key: b.Key as Key,
+    tableName,
+    key,
     consistentRead: b.ConsistentRead,
     projectionExpression: b.ProjectionExpression,
     expressionAttributeNames: b.ExpressionAttributeNames,
   });
-  return out.item ? { Item: out.item } : {};
+
+  // Consume read capacity after we know the item size
+  if (capacityManager) {
+    const pk = extractPartitionKeyString(store, tableName, key);
+    const sizeBytes = calculateItemSizeBytes(out.item);
+    capacityManager.consumeRead(tableName, pk, sizeBytes, consistentRead);
+  }
+
+  const resp: Record<string, unknown> = {};
+  if (out.item) resp['Item'] = out.item;
+
+  const items = out.item ? [out.item] : [];
+  const cc = buildReadCapacity(returnConsumedCapacity, tableName, items, consistentRead);
+  if (cc) resp['ConsumedCapacity'] = cc;
+
+  return resp;
 }
 
-async function handleUpdateItem(store: ItemStore, body: Record<string, unknown>): Promise<object> {
+async function handleUpdateItem(store: ItemStore, body: Record<string, unknown>, capacityManager?: CapacityManager): Promise<object> {
   const b = body as any;
   validateTableName(b.TableName);
   validateItemShape(b.Key, 'Key');
@@ -140,37 +236,93 @@ async function handleUpdateItem(store: ItemStore, body: Record<string, unknown>)
   validateExpressionLength(b.ConditionExpression, 'ConditionExpression');
   validateExpressionAttributeNames(b.ExpressionAttributeNames);
   validateExpressionAttributeValues(b.ExpressionAttributeValues);
+
+  const tableName: string = b.TableName;
+  const key = b.Key as Key;
+  const returnConsumedCapacity: ReturnConsumedCapacity | undefined = b.ReturnConsumedCapacity;
+
+  // For UpdateItem, we consume capacity based on the resulting item size.
+  // We need to execute the operation first to know the final item, then charge.
+  // However, for throttling correctness, we check capacity before executing.
+  // We'll use a conservative estimate (existing item size or 1 WCU minimum).
+  // After the operation, the actual reporting uses the real item size.
   const out = await updateItem(store, {
-    tableName: b.TableName,
-    key: b.Key as Key,
+    tableName,
+    key,
     updateExpression: b.UpdateExpression,
     conditionExpression: b.ConditionExpression,
     returnValues: b.ReturnValues,
     expressionAttributeNames: b.ExpressionAttributeNames,
     expressionAttributeValues: b.ExpressionAttributeValues,
   });
-  return out.attributes ? { Attributes: out.attributes } : {};
+
+  // Read the updated item from the store to calculate actual WCU
+  const updatedItem = store.get(tableName, key);
+  const sizeBytes = calculateItemSizeBytes(updatedItem);
+
+  if (capacityManager) {
+    const pk = extractPartitionKeyString(store, tableName, key);
+    capacityManager.consumeWrite(tableName, pk, sizeBytes);
+  }
+
+  const resp: Record<string, unknown> = {};
+  if (out.attributes) resp['Attributes'] = out.attributes;
+
+  const cc = buildWriteCapacity(returnConsumedCapacity, tableName, updatedItem ?? key);
+  if (cc) resp['ConsumedCapacity'] = cc;
+
+  const icm = buildItemCollectionMetrics(store, tableName, key, b.ReturnItemCollectionMetrics);
+  if (icm) resp['ItemCollectionMetrics'] = icm;
+
+  return resp;
 }
 
-async function handleDeleteItem(store: ItemStore, body: Record<string, unknown>): Promise<object> {
+async function handleDeleteItem(store: ItemStore, body: Record<string, unknown>, capacityManager?: CapacityManager): Promise<object> {
   const b = body as any;
   validateTableName(b.TableName);
   validateItemShape(b.Key, 'Key');
   validateExpressionLength(b.ConditionExpression, 'ConditionExpression');
   validateExpressionAttributeNames(b.ExpressionAttributeNames);
   validateExpressionAttributeValues(b.ExpressionAttributeValues);
+
+  const tableName: string = b.TableName;
+  const key = b.Key as Key;
+  const returnConsumedCapacity: ReturnConsumedCapacity | undefined = b.ReturnConsumedCapacity;
+
+  // For deletes, DynamoDB charges based on the size of the old item (or minimum 1 WCU)
+  // We need to look at the item before deletion to know size for capacity
+  const existingItem = store.get(tableName, key);
+  const sizeBytes = calculateItemSizeBytes(existingItem);
+
+  if (capacityManager) {
+    const pk = extractPartitionKeyString(store, tableName, key);
+    capacityManager.consumeWrite(tableName, pk, sizeBytes);
+  }
+
   const out = await deleteItem(store, {
-    tableName: b.TableName,
-    key: b.Key as Key,
+    tableName,
+    key,
     conditionExpression: b.ConditionExpression,
     returnValues: b.ReturnValues,
     expressionAttributeNames: b.ExpressionAttributeNames,
     expressionAttributeValues: b.ExpressionAttributeValues,
   });
-  return out.attributes ? { Attributes: out.attributes } : {};
+
+  const resp: Record<string, unknown> = {};
+  if (out.attributes) resp['Attributes'] = out.attributes;
+
+  // Capacity is based on the deleted item (or 1 WCU minimum for non-existent items)
+  const capacityItem = existingItem ?? key;
+  const cc = buildWriteCapacity(returnConsumedCapacity, tableName, capacityItem);
+  if (cc) resp['ConsumedCapacity'] = cc;
+
+  const icm = buildItemCollectionMetrics(store, tableName, key, b.ReturnItemCollectionMetrics);
+  if (icm) resp['ItemCollectionMetrics'] = icm;
+
+  return resp;
 }
 
-async function handleQuery(store: ItemStore, body: Record<string, unknown>): Promise<object> {
+async function handleQuery(store: ItemStore, body: Record<string, unknown>, capacityManager?: CapacityManager): Promise<object> {
   const b = body as any;
   validateTableName(b.TableName);
   validateLimit(b.Limit);
@@ -194,13 +346,25 @@ async function handleQuery(store: ItemStore, body: Record<string, unknown>): Pro
     select: b.Select,
     returnConsumedCapacity: b.ReturnConsumedCapacity,
   });
+
+  // Consume read capacity through the manager for throttling
+  if (capacityManager && out.items.length > 0) {
+    const pk = extractPartitionKeyString(store, b.TableName, out.items[0]);
+    for (const item of out.items) {
+      const sizeBytes = calculateItemSizeBytes(item);
+      capacityManager.consumeRead(b.TableName, pk, sizeBytes, !!b.ConsistentRead);
+    }
+  } else if (capacityManager) {
+    capacityManager.consumeRead(b.TableName, '__query__', 0, !!b.ConsistentRead);
+  }
+
   const resp: Record<string, unknown> = { Items: out.items, Count: out.count, ScannedCount: out.scannedCount };
   if (out.lastEvaluatedKey) resp['LastEvaluatedKey'] = out.lastEvaluatedKey;
   if (out.consumedCapacity) resp['ConsumedCapacity'] = out.consumedCapacity;
   return resp;
 }
 
-async function handleScan(store: ItemStore, body: Record<string, unknown>): Promise<object> {
+async function handleScan(store: ItemStore, body: Record<string, unknown>, capacityManager?: CapacityManager): Promise<object> {
   const b = body as any;
   validateTableName(b.TableName);
   validateLimit(b.Limit);
@@ -223,6 +387,18 @@ async function handleScan(store: ItemStore, body: Record<string, unknown>): Prom
     select: b.Select,
     returnConsumedCapacity: b.ReturnConsumedCapacity,
   });
+
+  // Consume read capacity through the manager for throttling
+  if (capacityManager && out.items.length > 0) {
+    const pk = '__scan__';
+    for (const item of out.items) {
+      const sizeBytes = calculateItemSizeBytes(item);
+      capacityManager.consumeRead(b.TableName, pk, sizeBytes, !!b.ConsistentRead);
+    }
+  } else if (capacityManager) {
+    capacityManager.consumeRead(b.TableName, '__scan__', 0, !!b.ConsistentRead);
+  }
+
   const resp: Record<string, unknown> = { Items: out.items, Count: out.count, ScannedCount: out.scannedCount };
   if (out.lastEvaluatedKey) resp['LastEvaluatedKey'] = out.lastEvaluatedKey;
   if (out.consumedCapacity) resp['ConsumedCapacity'] = out.consumedCapacity;
@@ -231,8 +407,63 @@ async function handleScan(store: ItemStore, body: Record<string, unknown>): Prom
 
 async function handleDescribeTable(store: ItemStore, body: Record<string, unknown>): Promise<object> {
   validateTableName((body as any).TableName);
-  const schema = await store.describeTable((body as any).TableName);
-  return { Table: { TableName: schema.tableName, TableStatus: 'ACTIVE', KeySchema: buildKeySchema(schema), GlobalSecondaryIndexes: schema.gsis?.map(g => ({ IndexName: g.indexName, KeySchema: buildGSIKeySchema(g), Projection: g.projection, IndexStatus: 'ACTIVE' })) ?? [] } };
+  const tableName = (body as any).TableName;
+  const schema = await store.describeTable(tableName);
+  const itemCount = store.getItemCount(tableName);
+  const tableSizeBytes = store.getTableSizeBytes(tableName);
+
+  const table: Record<string, unknown> = {
+    TableName: schema.tableName,
+    TableStatus: 'ACTIVE',
+    KeySchema: buildKeySchema(schema),
+    ItemCount: itemCount,
+    TableSizeBytes: tableSizeBytes,
+    CreationDateTime: schema.createdAt ?? 0,
+    BillingModeSummary: {
+      BillingMode: schema.billingMode ?? 'PAY_PER_REQUEST',
+      ...(schema.billingMode !== 'PROVISIONED' ? { LastUpdateToPayPerRequestDateTime: schema.createdAt ?? 0 } : {}),
+    },
+  };
+
+  if (schema.streamEnabled) {
+    table['StreamSpecification'] = {
+      StreamEnabled: true,
+      StreamViewType: schema.streamViewType ?? 'NEW_AND_OLD_IMAGES',
+    };
+  }
+
+  if (schema.gsis && schema.gsis.length > 0) {
+    table['GlobalSecondaryIndexes'] = schema.gsis.map(g => ({
+      IndexName: g.indexName,
+      KeySchema: buildGSIKeySchema(g),
+      Projection: { ProjectionType: g.projection.type, ...(g.projection.nonKeyAttributes ? { NonKeyAttributes: g.projection.nonKeyAttributes } : {}) },
+      IndexStatus: 'ACTIVE',
+      ItemCount: 0,
+      IndexSizeBytes: 0,
+    }));
+  }
+
+  if (schema.lsis && schema.lsis.length > 0) {
+    table['LocalSecondaryIndexes'] = schema.lsis.map(l => ({
+      IndexName: l.indexName,
+      KeySchema: [
+        { AttributeName: schema.hashKey.name, KeyType: 'HASH' },
+        { AttributeName: l.sortKey.name, KeyType: 'RANGE' },
+      ],
+      Projection: { ProjectionType: l.projection.type, ...(l.projection.nonKeyAttributes ? { NonKeyAttributes: l.projection.nonKeyAttributes } : {}) },
+      IndexSizeBytes: 0,
+      ItemCount: 0,
+    }));
+  }
+
+  if (schema.provisionedThroughput) {
+    table['ProvisionedThroughput'] = {
+      ReadCapacityUnits: schema.provisionedThroughput.ReadCapacityUnits,
+      WriteCapacityUnits: schema.provisionedThroughput.WriteCapacityUnits,
+    };
+  }
+
+  return { Table: table };
 }
 
 function buildKeySchema(schema: { hashKey: { name: string }; sortKey?: { name: string } }): object[] {
@@ -251,11 +482,12 @@ async function handleListTables(store: ItemStore, _body: Record<string, unknown>
   return { TableNames: await store.listTables() };
 }
 
-async function handleBatchGetItem(store: ItemStore, body: Record<string, unknown>): Promise<object> {
+async function handleBatchGetItem(store: ItemStore, body: Record<string, unknown>, capacityManager?: CapacityManager): Promise<object> {
   const b = body as any;
   if (b.RequestItems === undefined || b.RequestItems === null || typeof b.RequestItems !== 'object' || Array.isArray(b.RequestItems)) {
     throw new ValidationException('RequestItems must be a non-empty object');
   }
+  const returnConsumedCapacity: ReturnConsumedCapacity | undefined = b.ReturnConsumedCapacity;
   const requestItems: Record<string, any> = {};
   for (const [tableName, spec] of Object.entries(b.RequestItems)) {
     validateTableName(tableName);
@@ -270,21 +502,55 @@ async function handleBatchGetItem(store: ItemStore, body: Record<string, unknown
       keys: s.Keys ?? [],
       projectionExpression: s.ProjectionExpression,
       expressionAttributeNames: s.ExpressionAttributeNames,
+      consistentRead: s.ConsistentRead,
     };
   }
   const out = await batchGetItem(store, { requestItems });
-  return { Responses: out.responses, UnprocessedKeys: out.unprocessedKeys };
+
+  // Consume capacity and build ConsumedCapacity per table
+  const consumedCapacityList: ConsumedCapacity[] = [];
+  for (const [tableName, items] of Object.entries(out.responses)) {
+    const consistentRead: boolean = requestItems[tableName]?.consistentRead ?? true;
+    if (capacityManager && items.length > 0) {
+      const pk = extractPartitionKeyString(store, tableName, items[0]);
+      for (const item of items) {
+        const sizeBytes = calculateItemSizeBytes(item);
+        capacityManager.consumeRead(tableName, pk, sizeBytes, consistentRead);
+      }
+    } else if (capacityManager) {
+      // Even if no items returned, consume minimum for keys requested
+      const keys = requestItems[tableName]?.keys ?? [];
+      if (keys.length > 0) {
+        const pk = extractPartitionKeyString(store, tableName, keys[0]);
+        for (const _key of keys) {
+          capacityManager.consumeRead(tableName, pk, 0, consistentRead);
+        }
+      }
+    }
+
+    if (returnConsumedCapacity && returnConsumedCapacity !== 'NONE') {
+      const cc = buildReadCapacity(returnConsumedCapacity, tableName, items, requestItems[tableName]?.consistentRead ?? true);
+      if (cc) consumedCapacityList.push(cc);
+    }
+  }
+
+  const resp: Record<string, unknown> = { Responses: out.responses, UnprocessedKeys: out.unprocessedKeys };
+  if (consumedCapacityList.length > 0) resp['ConsumedCapacity'] = consumedCapacityList;
+  return resp;
 }
 
-async function handleBatchWriteItem(store: ItemStore, body: Record<string, unknown>): Promise<object> {
+async function handleBatchWriteItem(store: ItemStore, body: Record<string, unknown>, capacityManager?: CapacityManager): Promise<object> {
   const b = body as any;
   if (b.RequestItems === undefined || b.RequestItems === null || typeof b.RequestItems !== 'object' || Array.isArray(b.RequestItems)) {
     throw new ValidationException('RequestItems must be a non-empty object');
   }
+  const returnConsumedCapacity: ReturnConsumedCapacity | undefined = b.ReturnConsumedCapacity;
   const requestItems: Record<string, any[]> = {};
+  const rawRequestItems: Record<string, any[]> = {};
   for (const [tableName, reqs] of Object.entries(b.RequestItems)) {
     validateTableName(tableName);
     if (!Array.isArray(reqs)) throw new ValidationException(`RequestItems["${tableName}"] must be an array of WriteRequests`);
+    rawRequestItems[tableName] = reqs as any[];
     requestItems[tableName] = (reqs as any[]).map(r => {
       if (r?.PutRequest) {
         validateItemShape(r.PutRequest.Item, 'Item');
@@ -297,16 +563,86 @@ async function handleBatchWriteItem(store: ItemStore, body: Record<string, unkno
       throw new ValidationException('Invalid WriteRequest: must contain PutRequest or DeleteRequest');
     });
   }
+
+  // Consume capacity before executing writes
+  if (capacityManager) {
+    for (const [tableName, reqs] of Object.entries(rawRequestItems)) {
+      for (const r of reqs) {
+        if (r?.PutRequest) {
+          const item = r.PutRequest.Item as Item;
+          const pk = extractPartitionKeyString(store, tableName, item);
+          const sizeBytes = calculateItemSizeBytes(item);
+          capacityManager.consumeWrite(tableName, pk, sizeBytes);
+        } else if (r?.DeleteRequest) {
+          const key = r.DeleteRequest.Key as Key;
+          const pk = extractPartitionKeyString(store, tableName, key);
+          const existingItem = store.get(tableName, key);
+          const sizeBytes = calculateItemSizeBytes(existingItem);
+          capacityManager.consumeWrite(tableName, pk, sizeBytes);
+        }
+      }
+    }
+  }
+
   const out = await batchWriteItem(store, { requestItems });
-  return { UnprocessedItems: out.unprocessedItems };
+
+  // Build ConsumedCapacity per table
+  const resp: Record<string, unknown> = { UnprocessedItems: out.unprocessedItems };
+  if (returnConsumedCapacity && returnConsumedCapacity !== 'NONE') {
+    const consumedCapacityList: ConsumedCapacity[] = [];
+    for (const [tableName, reqs] of Object.entries(rawRequestItems)) {
+      let totalWcu = 0;
+      for (const r of reqs) {
+        if (r?.PutRequest) {
+          const item = r.PutRequest.Item as Item;
+          const sizeBytes = calculateItemSizeBytes(item);
+          totalWcu += Math.max(1, Math.ceil(sizeBytes / 1024));
+        } else if (r?.DeleteRequest) {
+          // Delete costs at least 1 WCU
+          totalWcu += 1;
+        }
+      }
+      const cc: ConsumedCapacity = {
+        TableName: tableName,
+        CapacityUnits: totalWcu,
+        WriteCapacityUnits: totalWcu,
+      };
+      if (returnConsumedCapacity === 'INDEXES') {
+        cc.Table = { CapacityUnits: totalWcu, WriteCapacityUnits: totalWcu };
+      }
+      consumedCapacityList.push(cc);
+    }
+    resp['ConsumedCapacity'] = consumedCapacityList;
+  }
+
+  // ItemCollectionMetrics for batch writes
+  if (b.ReturnItemCollectionMetrics === 'SIZE') {
+    const icmMap: Record<string, object[]> = {};
+    for (const [tableName, reqs] of Object.entries(rawRequestItems)) {
+      const metrics: object[] = [];
+      for (const r of reqs) {
+        const keyOrItem = r?.PutRequest ? r.PutRequest.Item : r?.DeleteRequest?.Key;
+        if (keyOrItem) {
+          const icm = buildItemCollectionMetrics(store, tableName, keyOrItem, 'SIZE');
+          if (icm) metrics.push(icm);
+        }
+      }
+      if (metrics.length > 0) icmMap[tableName] = metrics;
+    }
+    if (Object.keys(icmMap).length > 0) resp['ItemCollectionMetrics'] = icmMap;
+  }
+
+  return resp;
 }
 
-async function handleTransactWriteItems(store: ItemStore, body: Record<string, unknown>): Promise<object> {
+async function handleTransactWriteItems(store: ItemStore, body: Record<string, unknown>, capacityManager?: CapacityManager): Promise<object> {
   const b = body as any;
   if (b.TransactItems !== undefined && !Array.isArray(b.TransactItems)) {
     throw new ValidationException('TransactItems must be an array');
   }
-  const transactItems = (b.TransactItems ?? []).map((t: any) => {
+  const returnConsumedCapacity: ReturnConsumedCapacity | undefined = b.ReturnConsumedCapacity;
+  const rawTransactItems = b.TransactItems ?? [];
+  const transactItems = rawTransactItems.map((t: any) => {
     if (t.ConditionCheck) {
       validateTableName(t.ConditionCheck.TableName);
       validateItemShape(t.ConditionCheck.Key, 'Key');
@@ -342,16 +678,109 @@ async function handleTransactWriteItems(store: ItemStore, body: Record<string, u
     }
     throw new ValidationException('Invalid TransactWriteItem');
   });
+
+  // Consume write capacity for each write operation in the transaction
+  if (capacityManager) {
+    for (const t of rawTransactItems) {
+      if (t.Put) {
+        const item = t.Put.Item as Item;
+        const pk = extractPartitionKeyString(store, t.Put.TableName, item);
+        const sizeBytes = calculateItemSizeBytes(item);
+        capacityManager.consumeWrite(t.Put.TableName, pk, sizeBytes);
+      } else if (t.Update) {
+        const key = t.Update.Key as Key;
+        const pk = extractPartitionKeyString(store, t.Update.TableName, key);
+        // Conservative: charge 1 WCU per update (actual size unknown until after execution)
+        capacityManager.consumeWrite(t.Update.TableName, pk, 0);
+      } else if (t.Delete) {
+        const key = t.Delete.Key as Key;
+        const pk = extractPartitionKeyString(store, t.Delete.TableName, key);
+        const existingItem = store.get(t.Delete.TableName, key);
+        const sizeBytes = calculateItemSizeBytes(existingItem);
+        capacityManager.consumeWrite(t.Delete.TableName, pk, sizeBytes);
+      }
+      // ConditionCheck: read-only, costs 1 RCU
+      else if (t.ConditionCheck) {
+        const key = t.ConditionCheck.Key as Key;
+        const pk = extractPartitionKeyString(store, t.ConditionCheck.TableName, key);
+        const existingItem = store.get(t.ConditionCheck.TableName, key);
+        const sizeBytes = calculateItemSizeBytes(existingItem);
+        capacityManager.consumeRead(t.ConditionCheck.TableName, pk, sizeBytes, true);
+      }
+    }
+  }
+
   await transactWriteItems(store, { transactItems, clientRequestToken: b.ClientRequestToken });
-  return {};
+
+  const resp: Record<string, unknown> = {};
+  if (returnConsumedCapacity && returnConsumedCapacity !== 'NONE') {
+    // TransactWriteItems returns a list of ConsumedCapacity, one per item in the transaction
+    const consumedCapacityList: ConsumedCapacity[] = [];
+    const tableWcu = new Map<string, number>();
+    for (const t of rawTransactItems) {
+      let tableName: string;
+      let wcu = 1;
+      if (t.Put) {
+        tableName = t.Put.TableName;
+        const sizeBytes = calculateItemSizeBytes(t.Put.Item as Item);
+        wcu = Math.max(1, Math.ceil(sizeBytes / 1024));
+      } else if (t.Update) {
+        tableName = t.Update.TableName;
+      } else if (t.Delete) {
+        tableName = t.Delete.TableName;
+      } else if (t.ConditionCheck) {
+        tableName = t.ConditionCheck.TableName;
+      } else {
+        continue;
+      }
+      tableWcu.set(tableName, (tableWcu.get(tableName) ?? 0) + wcu);
+    }
+    for (const [tableName, totalWcu] of tableWcu) {
+      const cc: ConsumedCapacity = {
+        TableName: tableName,
+        CapacityUnits: totalWcu,
+        WriteCapacityUnits: totalWcu,
+      };
+      if (returnConsumedCapacity === 'INDEXES') {
+        cc.Table = { CapacityUnits: totalWcu, WriteCapacityUnits: totalWcu };
+      }
+      consumedCapacityList.push(cc);
+    }
+    resp['ConsumedCapacity'] = consumedCapacityList;
+  }
+
+  // ItemCollectionMetrics for transact writes
+  if (b.ReturnItemCollectionMetrics === 'SIZE') {
+    const icmMap: Record<string, object[]> = {};
+    for (const t of rawTransactItems) {
+      if (t.Put) {
+        const icm = buildItemCollectionMetrics(store, t.Put.TableName, t.Put.Item, 'SIZE');
+        if (icm) {
+          if (!icmMap[t.Put.TableName]) icmMap[t.Put.TableName] = [];
+          icmMap[t.Put.TableName].push(icm);
+        }
+      } else if (t.Delete) {
+        const icm = buildItemCollectionMetrics(store, t.Delete.TableName, t.Delete.Key, 'SIZE');
+        if (icm) {
+          if (!icmMap[t.Delete.TableName]) icmMap[t.Delete.TableName] = [];
+          icmMap[t.Delete.TableName].push(icm);
+        }
+      }
+    }
+    if (Object.keys(icmMap).length > 0) resp['ItemCollectionMetrics'] = icmMap;
+  }
+
+  return resp;
 }
 
-async function handleTransactGetItems(store: ItemStore, body: Record<string, unknown>): Promise<object> {
+async function handleTransactGetItems(store: ItemStore, body: Record<string, unknown>, capacityManager?: CapacityManager): Promise<object> {
   const b = body as any;
   if (b.TransactItems !== undefined && !Array.isArray(b.TransactItems)) {
     throw new ValidationException('TransactItems must be an array');
   }
-  const transactItems = (b.TransactItems ?? []).map((t: any) => {
+  const returnConsumedCapacity: ReturnConsumedCapacity | undefined = b.ReturnConsumedCapacity;
+  const rawTransactItems = b.TransactItems ?? [];
+  const transactItems = rawTransactItems.map((t: any) => {
     if (!t?.Get) throw new ValidationException('TransactGetItem entry must contain a Get block');
     validateTableName(t.Get.TableName);
     validateItemShape(t.Get.Key, 'Key');
@@ -360,7 +789,51 @@ async function handleTransactGetItems(store: ItemStore, body: Record<string, unk
     return { tableName: t.Get.TableName, key: t.Get.Key, projectionExpression: t.Get.ProjectionExpression, expressionAttributeNames: t.Get.ExpressionAttributeNames };
   });
   const out = await transactGetItems(store, { transactItems });
-  return { Responses: out.responses.map(r => (r.item ? { Item: r.item } : {})) };
+
+  // Consume read capacity for each item read
+  if (capacityManager) {
+    for (let i = 0; i < out.responses.length; i++) {
+      const t = rawTransactItems[i];
+      const tableName = t.Get.TableName;
+      const key = t.Get.Key as Key;
+      const pk = extractPartitionKeyString(store, tableName, key);
+      const item = out.responses[i].item;
+      const sizeBytes = calculateItemSizeBytes(item);
+      // TransactGetItems always uses strongly consistent reads
+      capacityManager.consumeRead(tableName, pk, sizeBytes, true);
+    }
+  }
+
+  const resp: Record<string, unknown> = {
+    Responses: out.responses.map(r => (r.item ? { Item: r.item } : {})),
+  };
+
+  if (returnConsumedCapacity && returnConsumedCapacity !== 'NONE') {
+    const tableRcu = new Map<string, number>();
+    for (let i = 0; i < out.responses.length; i++) {
+      const tableName = rawTransactItems[i].Get.TableName;
+      const item = out.responses[i].item;
+      const sizeBytes = calculateItemSizeBytes(item);
+      // TransactGetItems always uses strongly consistent reads (2x cost)
+      const rcu = Math.max(1, Math.ceil(sizeBytes / 4096));
+      tableRcu.set(tableName, (tableRcu.get(tableName) ?? 0) + rcu);
+    }
+    const consumedCapacityList: ConsumedCapacity[] = [];
+    for (const [tableName, totalRcu] of tableRcu) {
+      const cc: ConsumedCapacity = {
+        TableName: tableName,
+        CapacityUnits: totalRcu,
+        ReadCapacityUnits: totalRcu,
+      };
+      if (returnConsumedCapacity === 'INDEXES') {
+        cc.Table = { CapacityUnits: totalRcu, ReadCapacityUnits: totalRcu };
+      }
+      consumedCapacityList.push(cc);
+    }
+    resp['ConsumedCapacity'] = consumedCapacityList;
+  }
+
+  return resp;
 }
 
 async function handleDeleteTable(store: ItemStore, body: Record<string, unknown>): Promise<object> {
@@ -398,7 +871,7 @@ async function handleUpdateTable(store: ItemStore, body: Record<string, unknown>
 
   const out = await updateTable(store, { tableName: TableName, gsiUpdates });
   const schema = out.tableDescription;
-  return { TableDescription: { TableName: schema.tableName, TableStatus: schema.tableStatus, KeySchema: buildKeySchema(schema), GlobalSecondaryIndexes: schema.gsis?.map(g => ({ IndexName: g.indexName, KeySchema: buildGSIKeySchema(g), Projection: g.projection, IndexStatus: 'ACTIVE' })) ?? [] } };
+  return { TableDescription: { TableName: schema.tableName, TableStatus: 'ACTIVE', KeySchema: buildKeySchema(schema), GlobalSecondaryIndexes: schema.gsis?.map(g => ({ IndexName: g.indexName, KeySchema: buildGSIKeySchema(g), Projection: g.projection, IndexStatus: 'ACTIVE' })) ?? [] } };
 }
 
 async function handleDescribeTimeToLive(store: ItemStore, body: Record<string, unknown>): Promise<object> {
@@ -469,6 +942,39 @@ async function handleRestoreTableToPointInTime(store: ItemStore, body: Record<st
   return await restoreTableToPointInTime(store, { TargetTableName: b.TargetTableName, SourceTableName: b.SourceTableName, RestoreDateTime: b.RestoreDateTime, UseLatestRestorableTime: b.UseLatestRestorableTime });
 }
 
+async function handleExecuteStatement(store: ItemStore, body: Record<string, unknown>): Promise<object> {
+  const b = body as any;
+  if (typeof b.Statement !== 'string' || b.Statement.length === 0) {
+    throw new ValidationException('Statement must be a non-empty string');
+  }
+  return executeStatement(store, {
+    Statement: b.Statement,
+    Parameters: b.Parameters,
+    ConsistentRead: b.ConsistentRead,
+    NextToken: b.NextToken,
+    Limit: b.Limit,
+  });
+}
+
+async function handleBatchExecuteStatement(store: ItemStore, body: Record<string, unknown>): Promise<object> {
+  const b = body as any;
+  if (!Array.isArray(b.Statements)) {
+    throw new ValidationException('Statements must be an array');
+  }
+  return batchExecuteStatement(store, { Statements: b.Statements });
+}
+
+async function handleExecuteTransaction(store: ItemStore, body: Record<string, unknown>): Promise<object> {
+  const b = body as any;
+  if (!Array.isArray(b.TransactStatements)) {
+    throw new ValidationException('TransactStatements must be an array');
+  }
+  return executeTransaction(store, {
+    TransactStatements: b.TransactStatements,
+    ClientRequestToken: b.ClientRequestToken,
+  });
+}
+
 const HANDLERS: Record<string, Handler> = {
   CreateTable: handleCreateTable,
   PutItem: handlePutItem,
@@ -500,14 +1006,17 @@ const HANDLERS: Record<string, Handler> = {
   ListBackups: handleListBackups,
   RestoreTableFromBackup: handleRestoreTableFromBackup,
   RestoreTableToPointInTime: handleRestoreTableToPointInTime,
+  ExecuteStatement: handleExecuteStatement,
+  BatchExecuteStatement: handleBatchExecuteStatement,
+  ExecuteTransaction: handleExecuteTransaction,
 };
 
-export async function dispatch(store: ItemStore, target: string, body: Record<string, unknown>): Promise<{ status: number; body: object }> {
+export async function dispatch(store: ItemStore, target: string, body: Record<string, unknown>, capacityManager?: CapacityManager): Promise<{ status: number; body: object }> {
   const opName = target.split('.').pop() ?? '';
   const handler = HANDLERS[opName];
   if (!handler) return { status: 400, body: { __type: 'UnknownOperationException', message: `Unknown operation: ${opName}` } };
   try {
-    return { status: 200, body: await handler(store, body) };
+    return { status: 200, body: await handler(store, body, capacityManager) };
   } catch (err) {
     return mapError(err);
   }

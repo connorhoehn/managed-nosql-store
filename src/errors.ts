@@ -39,3 +39,12 @@ export class ProvisionedThroughputExceededException extends DynamoDBError {
     );
   }
 }
+
+export class ItemCollectionSizeLimitExceededException extends DynamoDBError {
+  constructor(message?: string) {
+    super(
+      'ItemCollectionSizeLimitExceededException',
+      message ?? 'Collection size limit exceeded. An item collection has exceeded the 10 GB size limit.',
+    );
+  }
+}
