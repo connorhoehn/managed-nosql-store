@@ -457,7 +457,7 @@ function buildGSIKey(gsi: GSISchema, item: Item, basePK: string): string | null 
  * - KEYS_ONLY: return only base table PK + GSI keys
  * - INCLUDE: return keys + specified nonKeyAttributes
  */
-function projectForGSI(schema: TableSchema, gsi: GSISchema, item: Item): Item {
+export function projectForGSI(schema: TableSchema, gsi: GSISchema, item: Item): Item {
   if (gsi.projection.type === 'ALL') {
     return { ...item };
   }

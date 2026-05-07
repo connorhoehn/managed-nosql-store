@@ -42,6 +42,7 @@ import {
   ConsumedCapacity,
   buildReadCapacity,
   buildWriteCapacity,
+  buildWriteCapacityWithGSIs,
 } from '../operations/capacity';
 import { executeStatement, batchExecuteStatement, executeTransaction } from '../operations/partiql';
 import { GlobalTableManager, GlobalTablesError } from '../cluster/GlobalTables';
@@ -195,7 +196,8 @@ async function handlePutItem(store: ItemStore, body: Record<string, unknown>, ca
   const resp: Record<string, unknown> = {};
   if (out.attributes) resp['Attributes'] = out.attributes;
 
-  const cc = buildWriteCapacity(returnConsumedCapacity, tableName, item);
+  const schema = store.getSchema(tableName);
+  const cc = buildWriteCapacityWithGSIs(returnConsumedCapacity, tableName, item, schema);
   if (cc) resp['ConsumedCapacity'] = cc;
 
   const icm = buildItemCollectionMetrics(store, tableName, item, b.ReturnItemCollectionMetrics);
@@ -284,7 +286,8 @@ async function handleUpdateItem(store: ItemStore, body: Record<string, unknown>,
   const resp: Record<string, unknown> = {};
   if (out.attributes) resp['Attributes'] = out.attributes;
 
-  const cc = buildWriteCapacity(returnConsumedCapacity, tableName, updatedItem ?? key);
+  const schema = store.getSchema(tableName);
+  const cc = buildWriteCapacityWithGSIs(returnConsumedCapacity, tableName, updatedItem ?? key, schema);
   if (cc) resp['ConsumedCapacity'] = cc;
 
   const icm = buildItemCollectionMetrics(store, tableName, key, b.ReturnItemCollectionMetrics);
@@ -329,7 +332,8 @@ async function handleDeleteItem(store: ItemStore, body: Record<string, unknown>,
 
   // Capacity is based on the deleted item (or 1 WCU minimum for non-existent items)
   const capacityItem = existingItem ?? key;
-  const cc = buildWriteCapacity(returnConsumedCapacity, tableName, capacityItem);
+  const schema = store.getSchema(tableName);
+  const cc = buildWriteCapacityWithGSIs(returnConsumedCapacity, tableName, capacityItem, schema);
   if (cc) resp['ConsumedCapacity'] = cc;
 
   const icm = buildItemCollectionMetrics(store, tableName, key, b.ReturnItemCollectionMetrics);
