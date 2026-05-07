@@ -6,6 +6,14 @@ import {
   assertSafeExpressionName,
   validateExpressionAttributeNames,
 } from '../expressions/attribute-name-validator';
+import {
+  Select,
+  ReturnConsumedCapacity,
+  ConsumedCapacity,
+  validateSelect,
+  validateConsistentReadOnIndex,
+  synthReadCapacity,
+} from './capacity';
 
 export interface ScanInput {
   tableName: string;
@@ -18,6 +26,12 @@ export interface ScanInput {
   projectionExpression?: string;
   expressionAttributeNames?: Record<string, string>;
   expressionAttributeValues?: Record<string, Item[string]>;
+  /** Single-process store: always strongly consistent. Accepted + validated. */
+  consistentRead?: boolean;
+  /** Optional GSI/LSI to scan instead of base table. */
+  indexName?: string;
+  select?: Select;
+  returnConsumedCapacity?: ReturnConsumedCapacity;
 }
 
 export interface ScanOutput {
@@ -25,6 +39,7 @@ export interface ScanOutput {
   count: number;
   scannedCount: number;
   lastEvaluatedKey?: Key;
+  consumedCapacity?: ConsumedCapacity;
 }
 
 export function scan(store: ItemStore, input: ScanInput): ScanOutput {
@@ -108,11 +123,28 @@ export function scan(store: ItemStore, input: ScanInput): ScanOutput {
     candidates = candidates.map(item => projectItem(item, input.projectionExpression!, ctx));
   }
 
+  // Select / ConsistentRead / ReturnConsumedCapacity
+  const schema = store.getSchema(tableName);
+  const isGSI = !!input.indexName && !!(schema.gsis ?? []).find(g => g.indexName === input.indexName);
+  validateConsistentReadOnIndex(input.consistentRead, isGSI);
+  validateSelect(input.select, input.projectionExpression, !!input.indexName);
+
+  const items = input.select === 'COUNT' ? [] : candidates;
+  const consumedCapacity = synthReadCapacity(
+    input.returnConsumedCapacity,
+    tableName,
+    scannedCount,
+    !!input.consistentRead,
+    input.indexName,
+    isGSI,
+  );
+
   return {
-    items: candidates,
+    items,
     count: candidates.length,
     scannedCount,
     lastEvaluatedKey,
+    ...(consumedCapacity ? { consumedCapacity } : {}),
   };
 }
 

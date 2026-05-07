@@ -181,9 +181,13 @@ function handleQuery(store: ItemStore, body: Record<string, unknown>): object {
     projectionExpression: b.ProjectionExpression,
     expressionAttributeNames: b.ExpressionAttributeNames,
     expressionAttributeValues: b.ExpressionAttributeValues,
+    consistentRead: b.ConsistentRead,
+    select: b.Select,
+    returnConsumedCapacity: b.ReturnConsumedCapacity,
   });
   const resp: Record<string, unknown> = { Items: out.items, Count: out.count, ScannedCount: out.scannedCount };
   if (out.lastEvaluatedKey) resp['LastEvaluatedKey'] = out.lastEvaluatedKey;
+  if (out.consumedCapacity) resp['ConsumedCapacity'] = out.consumedCapacity;
   return resp;
 }
 
@@ -205,9 +209,14 @@ function handleScan(store: ItemStore, body: Record<string, unknown>): object {
     projectionExpression: b.ProjectionExpression,
     expressionAttributeNames: b.ExpressionAttributeNames,
     expressionAttributeValues: b.ExpressionAttributeValues,
+    consistentRead: b.ConsistentRead,
+    indexName: b.IndexName,
+    select: b.Select,
+    returnConsumedCapacity: b.ReturnConsumedCapacity,
   });
   const resp: Record<string, unknown> = { Items: out.items, Count: out.count, ScannedCount: out.scannedCount };
   if (out.lastEvaluatedKey) resp['LastEvaluatedKey'] = out.lastEvaluatedKey;
+  if (out.consumedCapacity) resp['ConsumedCapacity'] = out.consumedCapacity;
   return resp;
 }
 

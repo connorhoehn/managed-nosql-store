@@ -6,6 +6,14 @@ import {
   assertSafeExpressionName,
   validateExpressionAttributeNames,
 } from '../expressions/attribute-name-validator';
+import {
+  Select,
+  ReturnConsumedCapacity,
+  ConsumedCapacity,
+  validateSelect,
+  validateConsistentReadOnIndex,
+  synthReadCapacity,
+} from './capacity';
 
 export interface QueryInput {
   tableName: string;
@@ -18,6 +26,10 @@ export interface QueryInput {
   projectionExpression?: string;
   expressionAttributeNames?: Record<string, string>;
   expressionAttributeValues?: Record<string, Item[string]>;
+  /** Strongly-consistent read on base/LSI; rejected on GSI. */
+  consistentRead?: boolean;
+  select?: Select;
+  returnConsumedCapacity?: ReturnConsumedCapacity;
 }
 
 export interface QueryOutput {
@@ -25,6 +37,7 @@ export interface QueryOutput {
   count: number;
   scannedCount: number;
   lastEvaluatedKey?: Key;
+  consumedCapacity?: ConsumedCapacity;
 }
 
 export function query(store: ItemStore, input: QueryInput): QueryOutput {
@@ -173,11 +186,26 @@ export function query(store: ItemStore, input: QueryInput): QueryOutput {
     candidates = candidates.map(item => projectItem(item, input.projectionExpression!, ctx));
   }
 
+  // Select / ConsistentRead / ReturnConsumedCapacity
+  validateConsistentReadOnIndex(input.consistentRead, isGSI);
+  validateSelect(input.select, input.projectionExpression, !!input.indexName);
+
+  const items = input.select === 'COUNT' ? [] : candidates;
+  const consumedCapacity = synthReadCapacity(
+    input.returnConsumedCapacity,
+    tableName,
+    scannedCount,
+    !!input.consistentRead,
+    input.indexName,
+    isGSI,
+  );
+
   return {
-    items: candidates,
+    items,
     count: candidates.length,
     scannedCount,
     lastEvaluatedKey,
+    ...(consumedCapacity ? { consumedCapacity } : {}),
   };
 }
 
