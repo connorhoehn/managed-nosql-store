@@ -1,0 +1,11 @@
+.git
+test
+bench
+docs
+logs
+test-data
+.claude
+*.md
+dist
+.env*
+.gitignore
