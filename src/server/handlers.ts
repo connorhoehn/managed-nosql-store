@@ -26,7 +26,7 @@ import {
   restoreTableToPointInTime,
 } from '../operations/backup';
 import { Item, Key } from '../types';
-import { ConditionalCheckFailedException, ResourceNotFoundException, ResourceInUseException, ValidationException, TransactionCanceledException, ProvisionedThroughputExceededException, ItemCollectionSizeLimitExceededException } from '../errors';
+import { ConditionalCheckFailedException, ResourceNotFoundException, ResourceInUseException, ValidationException, TransactionCanceledException, ProvisionedThroughputExceededException, ItemCollectionSizeLimitExceededException, TableAlreadyExistsException, TableNotFoundException, PointInTimeRecoveryUnavailableException } from '../errors';
 import {
   validateTableName,
   validateKeySchema,
@@ -97,6 +97,15 @@ function mapError(err: unknown): { status: number; body: object } {
   }
   if (err instanceof ResourceInUseException) {
     return { status: 400, body: { __type: 'ResourceInUseException', message: (err as Error).message } };
+  }
+  if (err instanceof TableAlreadyExistsException) {
+    return { status: 400, body: { __type: 'TableAlreadyExistsException', message: (err as Error).message } };
+  }
+  if (err instanceof TableNotFoundException) {
+    return { status: 400, body: { __type: 'TableNotFoundException', message: (err as Error).message } };
+  }
+  if (err instanceof PointInTimeRecoveryUnavailableException) {
+    return { status: 400, body: { __type: 'PointInTimeRecoveryUnavailableException', message: (err as Error).message } };
   }
   if (err instanceof ValidationException) {
     return { status: 400, body: { __type: 'ValidationException', message: (err as Error).message } };
@@ -1016,14 +1025,21 @@ async function handleRestoreTableFromBackup(store: ItemStore, body: Record<strin
   return await restoreTableFromBackup(store, { TargetTableName: b.TargetTableName, BackupArn: b.BackupArn });
 }
 
-async function handleRestoreTableToPointInTime(store: ItemStore, body: Record<string, unknown>): Promise<object> {
+async function handleRestoreTableToPointInTime(store: ItemStore, body: Record<string, unknown>, _capacityManager?: CapacityManager, ctx?: DispatchContext): Promise<object> {
   const b = body as any;
   validateTableName(b.TargetTableName);
   validateTableName(b.SourceTableName);
   if (b.RestoreDateTime !== undefined && typeof b.RestoreDateTime !== 'number') throw new ValidationException('RestoreDateTime must be a number (epoch seconds)');
   if (b.UseLatestRestorableTime !== undefined && typeof b.UseLatestRestorableTime !== 'boolean') throw new ValidationException('UseLatestRestorableTime must be a boolean');
   if (b.RestoreDateTime === undefined && !b.UseLatestRestorableTime) throw new ValidationException('Either RestoreDateTime or UseLatestRestorableTime must be supplied');
-  return await restoreTableToPointInTime(store, { TargetTableName: b.TargetTableName, SourceTableName: b.SourceTableName, RestoreDateTime: b.RestoreDateTime, UseLatestRestorableTime: b.UseLatestRestorableTime });
+  return await restoreTableToPointInTime(store, {
+    TargetTableName: b.TargetTableName,
+    SourceTableName: b.SourceTableName,
+    RestoreDateTime: b.RestoreDateTime,
+    UseLatestRestorableTime: b.UseLatestRestorableTime,
+    BillingModeOverride: b.BillingModeOverride,
+    GlobalSecondaryIndexOverride: b.GlobalSecondaryIndexOverride,
+  }, ctx?.continuousBackupsManager);
 }
 
 async function handleExecuteStatement(store: ItemStore, body: Record<string, unknown>): Promise<object> {

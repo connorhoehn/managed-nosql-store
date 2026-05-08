@@ -48,3 +48,17 @@ export class ItemCollectionSizeLimitExceededException extends DynamoDBError {
     );
   }
 }
+
+export class TableAlreadyExistsException extends DynamoDBError {
+  constructor(name: string) { super('TableAlreadyExistsException', `Table already exists: ${name}`); }
+}
+
+export class TableNotFoundException extends DynamoDBError {
+  constructor(name: string) { super('TableNotFoundException', `Table not found: ${name}`); }
+}
+
+export class PointInTimeRecoveryUnavailableException extends DynamoDBError {
+  constructor(name: string) {
+    super('PointInTimeRecoveryUnavailableException', `Point in time recovery is not enabled for table: ${name}`);
+  }
+}

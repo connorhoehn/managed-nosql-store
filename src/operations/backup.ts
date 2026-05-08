@@ -5,12 +5,13 @@ import os from 'os';
 import path from 'path';
 import { CheckpointFencer } from 'distributed-core';
 import { ItemStore } from '../store/ItemStore';
-import { ResourceInUseException, ResourceNotFoundException, ValidationException } from '../errors';
+import { ResourceInUseException, ResourceNotFoundException, ValidationException, TableAlreadyExistsException, TableNotFoundException, PointInTimeRecoveryUnavailableException } from '../errors';
 import { SnapshotManager, SnapshotMetadata } from '../backup/SnapshotManager';
 import { WalManager } from '../backup/WalManager';
 import { createTable } from './create-table';
 import { putItem } from './put-item';
-import { TableSchema } from '../types';
+import { TableSchema, BillingMode } from '../types';
+import { ContinuousBackupsManager } from 'distributed-core';
 
 const ARN_ACCOUNT = '000000000000';
 const ARN_REGION = 'local';
@@ -366,6 +367,8 @@ function restoreTableEntry(store: ItemStore, srcSchema: TableSchema, items: Reco
     ttlAttribute: srcSchema.ttlAttribute,
     streamEnabled: srcSchema.streamEnabled,
     streamViewType: srcSchema.streamViewType,
+    billingMode: srcSchema.billingMode,
+    provisionedThroughput: srcSchema.provisionedThroughput,
   });
   let count = 0;
   for (const item of items) {
@@ -419,6 +422,13 @@ export interface RestoreTableToPointInTimeInput {
   SourceTableName: string;
   RestoreDateTime?: number;
   UseLatestRestorableTime?: boolean;
+  BillingModeOverride?: BillingMode;
+  GlobalSecondaryIndexOverride?: Array<{
+    IndexName: string;
+    KeySchema: Array<{ AttributeName: string; KeyType: string }>;
+    Projection: { ProjectionType: string; NonKeyAttributes?: string[] };
+    ProvisionedThroughput?: { ReadCapacityUnits: number; WriteCapacityUnits: number };
+  }>;
 }
 
 export interface RestoreTableToPointInTimeOutput {
@@ -435,7 +445,7 @@ export interface RestoreTableToPointInTimeOutput {
   };
 }
 
-export function restoreTableToPointInTime(store: ItemStore, input: RestoreTableToPointInTimeInput): RestoreTableToPointInTimeOutput {
+export function restoreTableToPointInTime(store: ItemStore, input: RestoreTableToPointInTimeInput, continuousBackupsManager?: ContinuousBackupsManager): RestoreTableToPointInTimeOutput {
   if (typeof input.TargetTableName !== 'string' || input.TargetTableName.length === 0) {
     throw new ValidationException('TargetTableName must be a non-empty string');
   }
@@ -445,6 +455,84 @@ export function restoreTableToPointInTime(store: ItemStore, input: RestoreTableT
   if (!input.UseLatestRestorableTime && (input.RestoreDateTime === undefined || input.RestoreDateTime === null)) {
     throw new ValidationException('Either RestoreDateTime or UseLatestRestorableTime must be supplied');
   }
+
+  // Edge case 1: Target table already exists
+  const existingTables = store.listTables();
+  if (existingTables.includes(input.TargetTableName)) {
+    throw new TableAlreadyExistsException(input.TargetTableName);
+  }
+
+  // Edge case 2: Source table doesn't exist
+  try {
+    store.describeTable(input.SourceTableName);
+  } catch {
+    throw new TableNotFoundException(input.SourceTableName);
+  }
+
+  // Edge case 3: PITR not enabled on source
+  if (continuousBackupsManager) {
+    const pitrStatus = continuousBackupsManager.getStatus(input.SourceTableName);
+    if (!pitrStatus.enabled) {
+      throw new PointInTimeRecoveryUnavailableException(input.SourceTableName);
+    }
+
+    // Edge case 6: UseLatestRestorableTime=true ignores RestoreDateTime
+    const targetMs = input.UseLatestRestorableTime
+      ? Date.now()
+      : (input.RestoreDateTime ?? 0) * 1000;
+    const targetSeconds = Math.floor(targetMs / 1000);
+
+    if (!Number.isFinite(targetMs)) {
+      throw new ValidationException('RestoreDateTime must be a finite number (epoch seconds)');
+    }
+
+    // Edge case 4: RestoreDateTime in the future
+    if (!input.UseLatestRestorableTime && targetMs > Date.now()) {
+      throw new ValidationException('RestoreDateTime cannot be in the future');
+    }
+
+    // Edge case 5: RestoreDateTime before EarliestRestorableDateTime
+    if (!input.UseLatestRestorableTime && pitrStatus.earliestRestorableDateTime !== undefined && targetMs < pitrStatus.earliestRestorableDateTime) {
+      throw new ValidationException(
+        `RestoreDateTime is before the earliest restorable time for this table (${new Date(pitrStatus.earliestRestorableDateTime).toISOString()})`,
+      );
+    }
+
+    const reg = getRegistry(store);
+    const tempStore = reg.wal.restoreToTimeSync(targetMs, reg.snapshots);
+    const tempTables = tempStore.listTables();
+    if (!tempTables.includes(input.SourceTableName)) {
+      throw new TableNotFoundException(input.SourceTableName);
+    }
+    const srcSchema = tempStore.describeTable(input.SourceTableName);
+    const srcItems = tempStore.scan(input.SourceTableName);
+
+    // Apply overrides (edge cases 8 and 9)
+    const effectiveSchema = applyOverrides(srcSchema, input);
+
+    const { itemCount } = restoreTableEntry(store, effectiveSchema, srcItems as unknown as Record<string, unknown>[], input.TargetTableName);
+
+    const restoredSchema = store.describeTable(input.TargetTableName);
+    // Edge case 7: Restored table should have status CREATING initially
+    return {
+      TableDescription: {
+        TableName: input.TargetTableName,
+        TableStatus: 'CREATING',
+        KeySchema: [
+          { AttributeName: restoredSchema.hashKey.name, KeyType: 'HASH' },
+          ...(restoredSchema.sortKey ? [{ AttributeName: restoredSchema.sortKey.name, KeyType: 'RANGE' }] : []),
+        ],
+        ItemCount: itemCount,
+        RestoreSummary: {
+          SourceTableName: input.SourceTableName,
+          RestoreDateTime: targetSeconds,
+          RestoreInProgress: false,
+        },
+      },
+    };
+  }
+
+  // Fallback path: no ContinuousBackupsManager (legacy behavior)
   const reg = getRegistry(store);
   const targetMs = input.UseLatestRestorableTime
     ? Date.now()
@@ -457,17 +545,21 @@ export function restoreTableToPointInTime(store: ItemStore, input: RestoreTableT
   const tempStore = reg.wal.restoreToTimeSync(targetMs, reg.snapshots);
   const tempTables = tempStore.listTables();
   if (!tempTables.includes(input.SourceTableName)) {
-    throw new ResourceNotFoundException(`source table ${input.SourceTableName} not present at the requested point in time`);
+    throw new TableNotFoundException(input.SourceTableName);
   }
   const srcSchema = tempStore.describeTable(input.SourceTableName);
   const srcItems = tempStore.scan(input.SourceTableName);
-  const { itemCount } = restoreTableEntry(store, srcSchema, srcItems as unknown as Record<string, unknown>[], input.TargetTableName);
+
+  // Apply overrides (edge cases 8 and 9)
+  const effectiveSchema = applyOverrides(srcSchema, input);
+
+  const { itemCount } = restoreTableEntry(store, effectiveSchema, srcItems as unknown as Record<string, unknown>[], input.TargetTableName);
 
   const restoredSchema = store.describeTable(input.TargetTableName);
   return {
     TableDescription: {
       TableName: input.TargetTableName,
-      TableStatus: 'ACTIVE',
+      TableStatus: 'CREATING',
       KeySchema: [
         { AttributeName: restoredSchema.hashKey.name, KeyType: 'HASH' },
         ...(restoredSchema.sortKey ? [{ AttributeName: restoredSchema.sortKey.name, KeyType: 'RANGE' }] : []),
@@ -480,4 +572,35 @@ export function restoreTableToPointInTime(store: ItemStore, input: RestoreTableT
       },
     },
   };
+}
+
+/**
+ * Apply BillingModeOverride and GlobalSecondaryIndexOverride to the source schema.
+ */
+function applyOverrides(srcSchema: TableSchema, input: RestoreTableToPointInTimeInput): TableSchema {
+  const schema = { ...srcSchema };
+
+  // Edge case 8: BillingModeOverride
+  if (input.BillingModeOverride) {
+    schema.billingMode = input.BillingModeOverride;
+  }
+
+  // Edge case 9: GlobalSecondaryIndexOverride
+  if (input.GlobalSecondaryIndexOverride) {
+    schema.gsis = input.GlobalSecondaryIndexOverride.map(g => {
+      const hashKeyEntry = g.KeySchema.find(k => k.KeyType === 'HASH');
+      const sortKeyEntry = g.KeySchema.find(k => k.KeyType === 'RANGE');
+      return {
+        indexName: g.IndexName,
+        hashKey: { name: hashKeyEntry!.AttributeName, type: 'S' as const },
+        sortKey: sortKeyEntry ? { name: sortKeyEntry.AttributeName, type: 'S' as const } : undefined,
+        projection: {
+          type: g.Projection.ProjectionType as 'ALL' | 'KEYS_ONLY' | 'INCLUDE',
+          nonKeyAttributes: g.Projection.NonKeyAttributes,
+        },
+      };
+    });
+  }
+
+  return schema;
 }
