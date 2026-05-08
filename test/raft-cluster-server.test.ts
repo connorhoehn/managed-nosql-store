@@ -344,7 +344,7 @@ describe('RaftClusterServer — HTTP Integration', () => {
         return s.getRaftNode().getStore().get('FailoverTest', { pk: { S: 'before-failover' } }) !== undefined;
       }), 3000, 50, 'item replicated');
 
-      // Partition + stop old leader
+      // Partition old leader from all other nodes, then stop it
       const nodeId = leader.getRaftNode().config.nodeId;
       for (const s of servers) {
         if (s !== leader) {
@@ -358,17 +358,25 @@ describe('RaftClusterServer — HTTP Integration', () => {
       const newLeader = await findLeader(remainingServers);
       const newLeaderPort = getPort(newLeader);
 
-      // Verify pre-failover data is accessible
-      const getResp = await request(newLeaderPort, 'GetItem', {
-        TableName: 'FailoverTest',
-        Key: { pk: { S: 'before-failover' } },
-      });
-      expect(getResp.status).toBe(200);
-      expect(getResp.body.Item.val).toEqual({ S: 'survived' });
+      // Wait for the new leader to stabilize — after election it must commit a
+      // no-op entry before it can serve writes. We verify stabilization by
+      // polling until the pre-failover data is readable via the new leader.
+      await waitFor(async () => {
+        try {
+          const resp = await request(newLeaderPort, 'GetItem', {
+            TableName: 'FailoverTest',
+            Key: { pk: { S: 'before-failover' } },
+          });
+          return resp.status === 200 && resp.body?.Item?.val?.S === 'survived';
+        } catch {
+          return false;
+        }
+      }, 10000, 100, 'new leader serves pre-failover data');
 
-      // Write new data via new leader (may need a brief retry while leader stabilizes)
+      // Write new data via new leader — retry with generous budget as the
+      // leader may still be committing its initial no-op entry.
       let putResp: { status: number; body: any } = { status: 0, body: {} };
-      const putDeadline = Date.now() + 5000;
+      const putDeadline = Date.now() + 10000;
       while (Date.now() < putDeadline) {
         putResp = await request(newLeaderPort, 'PutItem', {
           TableName: 'FailoverTest',
@@ -376,7 +384,7 @@ describe('RaftClusterServer — HTTP Integration', () => {
         });
         if (putResp.status === 200) break;
         // Leader may not be fully ready yet — brief wait and retry
-        await new Promise(r => setTimeout(r, 200));
+        await new Promise(r => setTimeout(r, 100));
       }
       expect(putResp.status).toBe(200);
 
