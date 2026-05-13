@@ -56,7 +56,7 @@ import {
   type ColdStorageEnvConfig,
 } from './glue';
 import { extractTraceContext } from './trace';
-import { LRUBytesPolicy } from '../store/TieredKVStore';
+import { LRUBytesPolicy, FaultThresholdPolicy } from '../store/TieredKVStore';
 import { JsonColdStore } from '../store/JsonColdStore';
 import { DiskKVStore } from '../store/lsm/DiskKVStore';
 import type { ColdItemStore } from '../store/ItemStore';
@@ -220,8 +220,11 @@ export class HttpServer {
             void disk.start();
             const cold = new JsonColdStore(disk);
             const policy = new LRUBytesPolicy<string>(cfg.hotBudgetBytes);
+            const promotion = cfg.promotionThreshold > 0
+              ? new FaultThresholdPolicy<string>(cfg.promotionThreshold)
+              : undefined;
             this.coldStores.set(schema.tableName, cold);
-            this.store.enableColdStorage(schema.tableName, cold, policy);
+            this.store.enableColdStorage(schema.tableName, cold, policy, promotion);
           } catch (err) {
             process.stderr.write(
               `[ColdStorage] failed to enable for table '${schema.tableName}': ${

@@ -303,6 +303,7 @@ Reads stay synchronous-against-hot for `GetItem` / `Query` / `Scan` — the cold
 | `COLD_STORAGE_ENABLED` | `true` when dataDir set | Force off with `0` or `false` even if dataDir is set. |
 | `COLD_STORAGE_HOT_BUDGET_BYTES` | `134217728` | 128 MB hot-tier budget per table. LRU evicts to cold above this. |
 | `COLD_STORAGE_SWEEP_INTERVAL_MS` | `10000` | How often the eviction sweeper runs. |
+| `COLD_STORAGE_PROMOTION_THRESHOLD` | `0` | Promote a cold key back to hot after N faults. `0` (default) never promotes. Set to `2`-`3` for repeat-read workloads to amortize disk I/O. |
 
 ---
 

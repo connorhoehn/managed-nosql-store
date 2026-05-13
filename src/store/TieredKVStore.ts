@@ -64,6 +64,57 @@ export interface EvictionPolicy<K> {
 }
 
 /**
+ * Strategy interface for promotion-on-read decisions. Called on every
+ * cold-tier fault; returns true if the key should be moved back into the
+ * hot tier. The default behavior (no policy registered) is to never
+ * promote — appropriate for read-once-scan-all workloads where promoting
+ * just churns the hot budget.
+ *
+ * Threshold-based promotion (`FaultThresholdPolicy`) is the common
+ * choice for repeat-read workloads: once a key has faulted N times, the
+ * cost of promoting (one hot write) is amortized across the future hot
+ * hits we save.
+ */
+export interface PromotionPolicy<K> {
+  /** Called on every cold-tier fault. Return true to promote the key. */
+  onFault(key: K): boolean;
+  /**
+   * Optional: clear bookkeeping for a key. Called when the key is
+   * evicted from hot (eviction policy `onDelete`) so we don't leak
+   * fault counters for keys that have since left the system.
+   */
+  forget?(key: K): void;
+}
+
+/**
+ * Promote after `threshold` faults. Stateless re-reads at threshold=1
+ * effectively always-promote (one fault is enough); threshold=3 promotes
+ * the third re-read. Tune based on observed `coldFaultsTotal` and the
+ * hot-tier write cost.
+ *
+ * Fault counters reset on promotion (the key is now hot; new faults
+ * would imply a future eviction and re-fault, which restarts the cycle).
+ */
+export class FaultThresholdPolicy<K> implements PromotionPolicy<K> {
+  private counts = new Map<K, number>();
+  constructor(private readonly threshold: number) {
+    if (threshold < 1) throw new RangeError(`Promotion threshold must be >= 1, got ${threshold}`);
+  }
+  onFault(key: K): boolean {
+    const next = (this.counts.get(key) ?? 0) + 1;
+    if (next >= this.threshold) {
+      this.counts.delete(key);
+      return true;
+    }
+    this.counts.set(key, next);
+    return false;
+  }
+  forget(key: K): void {
+    this.counts.delete(key);
+  }
+}
+
+/**
  * A no-op eviction policy that never evicts anything. Useful for tests and
  * for the default behavior when cold storage is disabled — the tiered
  * store still works (cold tier just stays empty).

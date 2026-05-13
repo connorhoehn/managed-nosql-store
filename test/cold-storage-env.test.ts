@@ -69,4 +69,28 @@ describe('loadColdStorageConfigFromEnv', () => {
     expect(cfg.hotBudgetBytes).toBe(DEFAULT_COLD_HOT_BUDGET_BYTES);
     expect(cfg.sweepIntervalMs).toBe(DEFAULT_COLD_SWEEP_INTERVAL_MS);
   });
+
+  it('promotionThreshold defaults to 0 (no promotion)', () => {
+    const cfg = loadColdStorageConfigFromEnv({ COLD_STORAGE_DATA_DIR: '/tmp/cold' });
+    expect(cfg.promotionThreshold).toBe(0);
+  });
+
+  it('parses COLD_STORAGE_PROMOTION_THRESHOLD', () => {
+    const cfg = loadColdStorageConfigFromEnv({
+      COLD_STORAGE_DATA_DIR: '/tmp/cold',
+      COLD_STORAGE_PROMOTION_THRESHOLD: '3',
+    });
+    expect(cfg.promotionThreshold).toBe(3);
+  });
+
+  it('promotion threshold accepts 0 (disabled) but rejects negatives', () => {
+    expect(loadColdStorageConfigFromEnv({
+      COLD_STORAGE_DATA_DIR: '/tmp/cold',
+      COLD_STORAGE_PROMOTION_THRESHOLD: '0',
+    }).promotionThreshold).toBe(0);
+    expect(loadColdStorageConfigFromEnv({
+      COLD_STORAGE_DATA_DIR: '/tmp/cold',
+      COLD_STORAGE_PROMOTION_THRESHOLD: '-1',
+    }).promotionThreshold).toBe(0);  // falls back to default
+  });
 });

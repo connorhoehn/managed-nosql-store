@@ -101,6 +101,13 @@ export interface ColdStorageEnvConfig {
   hotBudgetBytes: number;
   /** Sweep interval for the eviction sweeper, in ms. */
   sweepIntervalMs: number;
+  /**
+   * Promotion threshold — when a single key is faulted from cold this
+   * many times, promote it back to hot. 0 (default) disables promotion.
+   * Tune up from observed `coldFaultsTotal`: if a workload re-reads
+   * cold keys frequently, threshold=2 or 3 amortizes the disk reads.
+   */
+  promotionThreshold: number;
 }
 
 export const DEFAULT_COLD_HOT_BUDGET_BYTES = 128 * 1024 * 1024;  // 128 MB
@@ -133,7 +140,16 @@ export function loadColdStorageConfigFromEnv(
     dataDir,
     hotBudgetBytes: parsePositive(env.COLD_STORAGE_HOT_BUDGET_BYTES, DEFAULT_COLD_HOT_BUDGET_BYTES),
     sweepIntervalMs: parsePositive(env.COLD_STORAGE_SWEEP_INTERVAL_MS, DEFAULT_COLD_SWEEP_INTERVAL_MS),
+    // Default: 0 (no promotion). Operators with repeat-read workloads
+    // enable by setting `COLD_STORAGE_PROMOTION_THRESHOLD=N` (typically 2-3).
+    promotionThreshold: parseNonNegative(env.COLD_STORAGE_PROMOTION_THRESHOLD, 0),
   };
+}
+
+function parseNonNegative(s: string | undefined, fallback: number): number {
+  if (!s) return fallback;
+  const n = Number.parseInt(s, 10);
+  return Number.isFinite(n) && n >= 0 ? n : fallback;
 }
 
 // ─── DDB error envelope ─────────────────────────────────────────────────────

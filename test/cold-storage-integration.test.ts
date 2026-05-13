@@ -11,7 +11,7 @@
  */
 import { describe, it, expect, beforeEach } from 'vitest';
 import { ItemStore, ColdItemStore } from '../src/store/ItemStore';
-import { LRUBytesPolicy } from '../src/store/TieredKVStore';
+import { LRUBytesPolicy, FaultThresholdPolicy } from '../src/store/TieredKVStore';
 import { createTable } from '../src/operations/create-table';
 import { putItem } from '../src/operations/put-item';
 import { transactGetItems } from '../src/operations/transact';
@@ -255,6 +255,121 @@ describe('Scan returns both hot AND cold items', () => {
     const items = await store.scanAllTiers('cold-test');
     expect(items).toHaveLength(1);
     expect((items[0].v as { S: string }).S).toBe('new');
+  });
+});
+
+describe('FaultThresholdPolicy', () => {
+  it('threshold=1 promotes on every fault', () => {
+    const p = new FaultThresholdPolicy<string>(1);
+    expect(p.onFault('a')).toBe(true);
+    expect(p.onFault('a')).toBe(true);  // counter reset, re-promote on next fault
+  });
+
+  it('threshold=3 only promotes on the 3rd fault', () => {
+    const p = new FaultThresholdPolicy<string>(3);
+    expect(p.onFault('a')).toBe(false);
+    expect(p.onFault('a')).toBe(false);
+    expect(p.onFault('a')).toBe(true);
+    // Counter reset after promotion.
+    expect(p.onFault('a')).toBe(false);
+  });
+
+  it('counts are isolated per key', () => {
+    const p = new FaultThresholdPolicy<string>(2);
+    expect(p.onFault('a')).toBe(false);
+    expect(p.onFault('b')).toBe(false);
+    expect(p.onFault('a')).toBe(true);
+    expect(p.onFault('b')).toBe(true);
+  });
+
+  it('forget() clears the count', () => {
+    const p = new FaultThresholdPolicy<string>(2);
+    p.onFault('a');
+    p.forget('a');
+    expect(p.onFault('a')).toBe(false);  // back to 1, not 2
+  });
+
+  it('rejects threshold < 1', () => {
+    expect(() => new FaultThresholdPolicy<string>(0)).toThrow(/>= 1/);
+    expect(() => new FaultThresholdPolicy<string>(-1)).toThrow(/>= 1/);
+  });
+});
+
+describe('Promotion-on-read', () => {
+  it('without a promotion policy, cold-faulted items stay cold', async () => {
+    store.enableColdStorage('cold-test', cold, policy);  // no promotion
+    await cold.put('[{"S":"x"}]', { pk: { S: 'x' }, v: { S: 'cold' } });
+
+    // Two cold faults — never promoted.
+    await store.getAllTiers('cold-test', { pk: { S: 'x' } });
+    await store.getAllTiers('cold-test', { pk: { S: 'x' } });
+
+    // Hot still empty for this key.
+    expect(store.get('cold-test', { pk: { S: 'x' } })).toBeUndefined();
+  });
+
+  it('threshold=2 promotes on the 2nd fault', async () => {
+    const promotion = new FaultThresholdPolicy<string>(2);
+    store.enableColdStorage('cold-test', cold, policy, promotion);
+    await cold.put('[{"S":"y"}]', { pk: { S: 'y' }, v: { S: 'V' } });
+
+    // First fault — counter=1, no promotion.
+    await store.getAllTiers('cold-test', { pk: { S: 'y' } });
+    expect(store.get('cold-test', { pk: { S: 'y' } })).toBeUndefined();
+
+    // Second fault — counter reaches threshold, promote.
+    await store.getAllTiers('cold-test', { pk: { S: 'y' } });
+    // Hot now has it.
+    expect(store.get('cold-test', { pk: { S: 'y' } })).toBeDefined();
+    // Drain the fire-and-forget cold delete.
+    await new Promise(r => setImmediate(r));
+    expect(await cold.get('[{"S":"y"}]')).toBeUndefined();
+  });
+
+  it('promotion via prefetch path (multi-key TransactGetItems-style fault)', async () => {
+    const promotion = new FaultThresholdPolicy<string>(1);
+    store.enableColdStorage('cold-test', cold, policy, promotion);
+    await cold.put('[{"S":"a"}]', { pk: { S: 'a' }, v: { S: 'A' } });
+    await cold.put('[{"S":"b"}]', { pk: { S: 'b' }, v: { S: 'B' } });
+
+    await store.prefetch([
+      { tableName: 'cold-test', key: { pk: { S: 'a' } } },
+      { tableName: 'cold-test', key: { pk: { S: 'b' } } },
+    ]);
+
+    // Both promoted on the first (immediate-threshold) fault.
+    expect(store.get('cold-test', { pk: { S: 'a' } })).toBeDefined();
+    expect(store.get('cold-test', { pk: { S: 'b' } })).toBeDefined();
+  });
+
+  it('promotion respects budget (eviction kicks a different colder key)', async () => {
+    const scannableCold: ColdItemStore & { data: Map<string, Item> } = {
+      data: new Map<string, Item>(),
+      async get(k: string) { return this.data.get(k); },
+      async put(k: string, v: Item) { this.data.set(k, { ...v }); },
+      async delete(k: string) { this.data.delete(k); },
+      scan(): AsyncIterable<{ key: string; item: Item }> {
+        const entries = Array.from(this.data.entries());
+        return (async function* () {
+          for (const [key, item] of entries) yield { key, item: { ...item } };
+        })();
+      },
+    };
+    const tightBudget = new LRUBytesPolicy<string>(40);  // ~1 item
+    const promotion = new FaultThresholdPolicy<string>(1);
+    store.enableColdStorage('cold-test', scannableCold, tightBudget, promotion);
+
+    // Fill hot with one item, then over-budget eviction puts another to cold.
+    await putItem(store, { tableName: 'cold-test', item: { pk: { S: 'old' }, v: { S: 'X'.repeat(20) } } });
+    await scannableCold.put('[{"S":"hot-target"}]', { pk: { S: 'hot-target' }, v: { S: 'V'.repeat(20) } });
+
+    // Read the cold key — it promotes to hot. Promotion's onPut triggers
+    // over-budget, which schedules reactive eviction of the colder `old`.
+    await store.getAllTiers('cold-test', { pk: { S: 'hot-target' } });
+    await new Promise(r => setImmediate(r));
+
+    // Promoted key is in hot.
+    expect(store.get('cold-test', { pk: { S: 'hot-target' } })).toBeDefined();
   });
 });
 

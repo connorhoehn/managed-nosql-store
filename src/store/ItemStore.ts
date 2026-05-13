@@ -96,6 +96,14 @@ interface TableData {
    */
   coldEviction?: EvictionPolicy<string>;
   /**
+   * Optional promotion policy. When a cold fault happens, the policy
+   * decides whether to write the item back to hot. Default (undefined)
+   * never promotes — appropriate for write-once-read-once workloads.
+   * `FaultThresholdPolicy(N)` promotes after N faults — appropriate
+   * for repeat-read workloads where the hot budget is too small.
+   */
+  coldPromotion?: PromotionPolicy<string>;
+  /**
    * Cumulative cold-tier read count — bumped every time `prefetch`,
    * `getAllTiers`, `scanAllTiers`, or `queryByHashKeyAllTiers` actually
    * faults an item in from the cold store. Surfaced on the dashboard as
@@ -149,7 +157,7 @@ export interface WriteObserver {
   onTableUpdated?(schema: TableSchema): void;
 }
 
-import type { EvictionPolicy } from './TieredKVStore';
+import type { EvictionPolicy, PromotionPolicy } from './TieredKVStore';
 
 /**
  * Result of an `evictColdTier` call. `evicted` is the count of items
@@ -488,11 +496,33 @@ export class ItemStore {
     if (!td.coldStore) return undefined;
     try {
       const v = await td.coldStore.get(ks);
-      if (v !== undefined) td.coldFaultsTotal++;
+      if (v !== undefined) {
+        td.coldFaultsTotal++;
+        this.maybePromote(td, ks, v);
+      }
       return v;
     } catch {
       return undefined;
     }
+  }
+
+  /**
+   * If the table has a promotion policy that says "yes" for this key,
+   * write the item back to the hot tier. Used by single-key cold faults
+   * (`getAllTiers`, `prefetch`) — NOT used by bulk scans (`scanAllTiers`,
+   * `queryByHashKeyAllTiers`) where wholesale promotion would defeat
+   * eviction.
+   */
+  private maybePromote(td: TableData, keyStr: string, item: Item): void {
+    if (!td.coldPromotion?.onFault(keyStr)) return;
+    // Write through to hot. Track in the eviction policy so the next
+    // sweep can pick a different victim if budget is tight.
+    td.items.put(keyStr, { ...item });
+    td.coldEviction?.onPut(keyStr, JSON.stringify(item).length);
+    // Best-effort: drop the cold copy. Failures don't break correctness
+    // (the hot copy now authoritatively shadows it) — just leaves a
+    // tombstone that the next eviction or delete will overwrite.
+    void td.coldStore!.delete(keyStr).catch(() => { /* harmless */ });
   }
 
   /**
@@ -549,6 +579,7 @@ export class ItemStore {
         if (f.value) {
           captured.set(f.miss.viewKey, f.value);
           f.miss.td.coldFaultsTotal++;
+          this.maybePromote(f.miss.td, f.miss.ks, f.value);
         }
       }
     }
@@ -581,15 +612,18 @@ export class ItemStore {
     tableName: string,
     coldStore: ColdItemStore | null,
     eviction?: EvictionPolicy<string>,
+    promotion?: PromotionPolicy<string>,
   ): void {
     const td = this.getTable(tableName);
     if (coldStore === null) {
       td.coldStore = undefined;
       td.coldEviction = undefined;
+      td.coldPromotion = undefined;
       return;
     }
     td.coldStore = coldStore;
     td.coldEviction = eviction;
+    td.coldPromotion = promotion;
   }
 
   /** True iff the table has a cold tier wired. */

@@ -84,6 +84,7 @@ The hard ceiling today: every item lives in `MemoryKVStore`. WAL + snapshots sur
 
 ### Tiered / disk-backed cold storage
 - **Status: Weeks 1–4 shipped.** Operators set `COLD_STORAGE_DATA_DIR` and every new table automatically gets an LSM-backed cold tier (`src/store/lsm/DiskKVStore.ts` wrapped by `JsonColdStore` for Item↔Buffer codec) with an LRU bytes-bounded hot budget. A 10s sweeper evicts overflow hot items to disk; `TransactGetItems` faults cold items in via the prefetch boundary so the snapshot-isolation contract is preserved across the async tier. Dashboard exposes `coldStorage: { evictionsTotal, perTable: { <name>: { enabled } } }`.
+- **Promotion-on-read shipped.** `FaultThresholdPolicy<K>` in `TieredKVStore.ts` — a key faulted N times from cold gets promoted back to hot, reset counter. Wired into `getAllTiers` (single-key) and `prefetch` (multi-key TransactGetItems) paths; bulk scans/queries don't promote (would defeat eviction). Operator opts in via `COLD_STORAGE_PROMOTION_THRESHOLD=N` (typical: 2-3). Default 0 = never promote.
 - **Distributed-core sync path kept clean:**
   - `TieredKVStore<K,V>` (src/store/TieredKVStore.ts) implements upstream's `KVStore<K,V>` interface. When distributed-core ships its own tiered KV, ours becomes a drop-in alternative.
   - `EvictionPolicy<K>` strategy interface (NeverEvictPolicy / LRUBytesPolicy) — pluggable for the day upstream ships an `LRUCache`.
