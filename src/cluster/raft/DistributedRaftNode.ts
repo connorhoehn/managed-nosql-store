@@ -208,6 +208,25 @@ export class DistributedRaftNode {
   }
 
   /**
+   * Dump the cluster membership table (SWIM view). Diagnostic-only: used by
+   * the cluster-status endpoint to surface DEAD/ALIVE/SUSPECT transitions
+   * when investigating rejoin issues. Returns an empty array if the cluster
+   * facade isn't ready yet.
+   */
+  getMembership(): Array<{ id: string; status: string; version: number; lastUpdated: number }> {
+    if (!this.cluster) return [];
+    const cm = (this.cluster as any).clusterManager;
+    if (!cm || typeof cm.getMembership !== 'function') return [];
+    const map = cm.getMembership() as Map<string, { status?: unknown; version?: unknown; lastUpdated?: unknown }>;
+    return Array.from(map.entries()).map(([id, entry]) => ({
+      id,
+      status: String(entry.status ?? 'UNKNOWN'),
+      version: typeof entry.version === 'number' ? entry.version : 0,
+      lastUpdated: typeof entry.lastUpdated === 'number' ? entry.lastUpdated : 0,
+    }));
+  }
+
+  /**
    * Get the local ItemStore backing this node's state machine.
    */
   getStore(): ItemStore {

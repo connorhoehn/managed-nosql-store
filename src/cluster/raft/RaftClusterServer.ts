@@ -303,6 +303,14 @@ export class RaftClusterServer {
       return;
     }
 
+    // Diagnostic: SWIM membership view (status/version per peer). Used by
+    // chaos tests to investigate rejoin scenarios where a restarted peer
+    // stays DEAD in survivors' membership tables.
+    if (req.method === 'GET' && req.url === '/cluster/members') {
+      res.json(200, { members: this.raftNode.getMembership() });
+      return;
+    }
+
     // Drain guard: once `drain()` has been called, reject new writes/reads
     // with 503 so the in-flight queue can empty. Without this, SIGTERM
     // aborts proposals mid-replication.

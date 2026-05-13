@@ -550,6 +550,28 @@ describe.skipIf(!STRESS)('SIGKILL leader — fsync / drain bypass stress', () =>
         } catch (e) {
           console.error(`[sigkill]   survivor ${c}: status fetch failed: ${e instanceof Error ? e.message : e}`);
         }
+        // SWIM membership view per survivor: shows the actual DEAD/ALIVE
+        // state of the restarted peer in this survivor's gossip table.
+        try {
+          const raw = execSync(
+            `curl -sS --max-time 3 http://127.0.0.1:${port}/cluster/members`,
+            { encoding: 'utf8' }
+          );
+          console.error(`[sigkill]   survivor ${c} members: ${raw.trim().slice(0, 600)}`);
+        } catch (e) {
+          console.error(`[sigkill]   survivor ${c} members fetch failed: ${e instanceof Error ? e.message : e}`);
+        }
+      }
+      // Also dump the rejoined node's own membership view — useful to see
+      // if it gossiped any peers in or if it's totally isolated.
+      try {
+        const raw = execSync(
+          `curl -sS --max-time 3 http://127.0.0.1:${restartedPort}/cluster/members`,
+          { encoding: 'utf8' }
+        );
+        console.error(`[sigkill]   rejoined ${killedContainer} members: ${raw.trim().slice(0, 600)}`);
+      } catch (e) {
+        console.error(`[sigkill]   rejoined ${killedContainer} members fetch failed: ${e instanceof Error ? e.message : e}`);
       }
       // Network attachment check: is the rejoined container on the cluster
       // network? If not, this is a docker / compose problem, not Raft.
@@ -594,12 +616,6 @@ describe.skipIf(!STRESS)('SIGKILL leader — fsync / drain bypass stress', () =>
       sample.push(allKeys[idx]);
     }
 
-    // Wait for replication to catch up on the rejoined node. Reads against
-    // a follower reflect that follower's local applied state, so a missing
-    // key just means "log entry not yet applied here." Poll the rejoined
-    // node per-key with a generous deadline (60s) before declaring real
-    // divergence — same convergence pattern as the partition test.
-    const REJOIN_CATCHUP_DEADLINE_MS = 60_000;
     const readOnce = async (port: number, key: string): Promise<string | undefined> => {
       try {
         const r = await ddbPost(port, 'GetItem', {
@@ -610,24 +626,41 @@ describe.skipIf(!STRESS)('SIGKILL leader — fsync / drain bypass stress', () =>
       } catch { /* transient */ }
       return undefined;
     };
-    const readWithCatchupRetry = async (port: number, key: string): Promise<string | undefined> => {
-      const deadline = Date.now() + REJOIN_CATCHUP_DEADLINE_MS;
-      let val: string | undefined;
-      while (Date.now() < deadline) {
-        val = await readOnce(port, key);
-        if (val !== undefined) return val;
-        await new Promise(r => setTimeout(r, 300));
-      }
-      return val;
-    };
+
+    // Convergence proxy (sentinel pattern, same as partition test): write a
+    // fresh key through the current leader, then poll the rejoined node
+    // until that key appears. Raft log replication is prefix-ordered, so
+    // once the sentinel is applied locally every prior log entry must
+    // already be applied too — meaning all sampled keys (written before
+    // the sentinel) should be readable single-shot.
+    const sentinelKey = `sentinel-${Date.now()}`;
+    const sentinelVal = `sv-${Date.now()}`;
+    const leaderForSentinel = await findLeaderPort();
+    if (leaderForSentinel === null) throw new Error('no leader to write sentinel through');
+    const sw = await writeWithLeaderRedirect(leaderForSentinel, 'PutItem', {
+      TableName: 'sigkill',
+      Item: { pk: { S: sentinelKey }, value: { S: sentinelVal } },
+    });
+    expect(sw.status, `sentinel write failed: ${JSON.stringify(sw)}`).toBe(200);
+
+    const SENTINEL_DEADLINE_MS = 90_000;
+    const sentinelDeadline = Date.now() + SENTINEL_DEADLINE_MS;
+    let sentinelArrived = false;
+    while (Date.now() < sentinelDeadline) {
+      const v = await readOnce(restartedPort, sentinelKey);
+      if (v === sentinelVal) { sentinelArrived = true; break; }
+      await new Promise(r => setTimeout(r, 300));
+    }
+    console.log(`[sigkill] Sentinel ${sentinelKey} arrived on ${killedContainer}: ${sentinelArrived}`);
+    expect(sentinelArrived, `sentinel ${sentinelKey} never reached rejoined node — replication catchup stalled`).toBe(true);
 
     const divergent: string[] = [];
     for (const key of sample) {
       const expectedVal = ackedWrites.get(key);
-      const restartedVal = await readWithCatchupRetry(restartedPort, key);
+      const restartedVal = await readOnce(restartedPort, key);
 
-      // Read from a survivor (no retry — survivors are known-current; if
-      // the value is missing on a survivor we want to know fast).
+      // Read from a survivor (survivors are known-current; if value is
+      // missing there too, that's a real safety issue).
       let survivorVal: string | undefined;
       for (const sport of survivorPorts) {
         const v = await readOnce(sport, key);
