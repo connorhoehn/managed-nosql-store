@@ -88,8 +88,11 @@ The hard ceiling today: every item lives in `MemoryKVStore`. WAL + snapshots sur
 - **Caveat:** if `get` becomes async (likely with disk I/O), the TransactGetItems snapshot-isolation invariant (`test/transact-snapshot-isolation.test.ts`) breaks. Must add an explicit read snapshot or MVCC before swapping the store.
 
 ### Partition splitting / adaptive capacity
-- DDB auto-splits hot partitions. We don't.
-- Initial step: surface per-partition load in the dashboard so operators can spot hot keys. Splitting comes after the disk-backed store lands (splitting an in-memory partition is a different problem).
+- **Status (Phase A): partial.** `CapacityManager.runAdaptiveCapacity()` was implemented but never invoked — the periodic sweeper that re-balances WCU/RCU across hot/cold partitions on PROVISIONED tables now runs every 30s from `HttpServer.start()`. `DashboardSnapshot.hotPartitions` surfaces the top-10 partitions by `max(read,write)` utilisation, filtering out partitions below 10% on both axes. 4 wire-level tests in `test/hot-partitions-dashboard.test.ts`.
+- **Still open:**
+  1. **Cardinality cap on `getOrCreatePartition`.** Today one `PartitionState` is allocated per unique hash-key string — unbounded. Should bucket via hash-prefix (e.g. 256 buckets) so the partition map is finite. Needs a coordinated update to `test/capacity-manager.test.ts` (some tests assume per-key isolation across distinct keys).
+  2. **Cross-node split (Phase B) and tiered split (Phase C).** Both blocked on the tiered-storage roadmap item — splitting an in-memory partition buys zero scalability today because every node has the full state. ROADMAP order: tiered → split.
+  3. **`PartitionMergeAutoTrigger`** ships but has no symmetric split partner, so it has nothing to merge. Either feature-flag (`CLUSTER_PARTITION_MAP_ENABLED`) or delete pending Phase B.
 
 ### Per-table backpressure
 - **Status: shipped for both `HttpServer` and `RaftClusterServer`.** `src/server/PerTableThrottle.ts` implements a post-parse per-table in-flight ceiling. Saturating one table no longer blocks any other. Over-quota returns HTTP 429 `ProvisionedThroughputExceededException` (matches DDB; AWS SDKs auto-retry).

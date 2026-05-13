@@ -34,7 +34,7 @@ import {
 import { ItemStore } from '../store/ItemStore';
 import { TTLSweeper } from '../ttl/TTLSweeper';
 import { dispatch, DispatchContext } from './handlers';
-import { StoreMetrics, OperationName } from '../metrics/StoreMetrics';
+import { StoreMetrics, OperationName, HotPartition } from '../metrics/StoreMetrics';
 import {
   RequestThrottle,
   RequestThrottleConfig,
@@ -126,10 +126,16 @@ export const DASHBOARD_CANDIDATES: readonly string[] = Object.freeze([
   path.resolve(__dirname, '../../../ops/dashboard.html'),
 ]);
 
+/** How often the adaptive-capacity sweeper runs. */
+const ADAPTIVE_CAPACITY_SWEEP_INTERVAL_MS = 30_000;
+/** How many partitions to surface in `dashboardSnapshot.hotPartitions`. */
+const HOT_PARTITION_TOP_K = 10;
+
 export class HttpServer {
   private readonly admission: AdmissionHttpServer;
   private store: ItemStore;
   private ttlSweeper: TTLSweeper | undefined;
+  private adaptiveCapacityTimer: NodeJS.Timeout | undefined;
   readonly metrics: StoreMetrics;
   /** Mirror counter for the `requestThrottle` getter (tests use it). */
   private readonly throttleMirror: RequestThrottle;
@@ -192,6 +198,7 @@ export class HttpServer {
 
     this.metrics.setBackpressureProvider(() => this.throttleMirror.stats());
     this.metrics.setPerTableBackpressureProvider(() => this.perTableThrottle.stats());
+    this.metrics.setHotPartitionProvider(() => this.collectHotPartitions());
 
     this.admission = new AdmissionHttpServer({
       port: options.port ?? 8000,
@@ -224,12 +231,50 @@ export class HttpServer {
       this.ttlSweeper = new TTLSweeper(this.store, { sweepIntervalMs: sweepInterval });
       this.ttlSweeper.start();
     }
+    // Adaptive capacity sweeper: re-balance per-partition WCU/RCU budgets every
+    // 30s by reallocating headroom from cold partitions to hot ones (only
+    // affects PROVISIONED tables). Without this, `CapacityManager.runAdaptiveCapacity`
+    // is dead code — it exists but is never invoked, so partition-level
+    // throttling stays at the static even-split.
+    this.adaptiveCapacityTimer = setInterval(() => {
+      for (const tableName of this.capacityManager.listTables()) {
+        try {
+          this.capacityManager.runAdaptiveCapacity(tableName);
+        } catch {
+          // Defensive: a misconfigured table shouldn't kill the sweeper.
+        }
+      }
+    }, ADAPTIVE_CAPACITY_SWEEP_INTERVAL_MS);
+    this.adaptiveCapacityTimer.unref?.();
     return this.admission.start();
   }
 
   stop(): Promise<void> {
     if (this.ttlSweeper) { this.ttlSweeper.stop(); this.ttlSweeper = undefined; }
+    if (this.adaptiveCapacityTimer) {
+      clearInterval(this.adaptiveCapacityTimer);
+      this.adaptiveCapacityTimer = undefined;
+    }
     return this.admission.stop();
+  }
+
+  /**
+   * Build the top-K hot-partition list across every registered table. Used by
+   * the dashboard provider. Returns at most `HOT_PARTITION_TOP_K` entries
+   * ordered by `max(readUtil, writeUtil)` descending; filters out partitions
+   * below 10% utilization on both axes so the list isn't dominated by noise.
+   */
+  private collectHotPartitions(): HotPartition[] {
+    const all: HotPartition[] = [];
+    for (const tableName of this.capacityManager.listTables()) {
+      const stats = this.capacityManager.getPartitionStats(tableName);
+      for (const [partition, { readUtil, writeUtil }] of stats) {
+        if (readUtil < 0.1 && writeUtil < 0.1) continue;
+        all.push({ table: tableName, partition, readUtil, writeUtil });
+      }
+    }
+    all.sort((a, b) => Math.max(b.readUtil, b.writeUtil) - Math.max(a.readUtil, a.writeUtil));
+    return all.slice(0, HOT_PARTITION_TOP_K);
   }
 
   /** Whether the server is currently draining (rejecting new requests). */

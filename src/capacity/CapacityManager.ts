@@ -543,6 +543,11 @@ export class CapacityManager {
     }
   }
 
+  /** Enumerate every registered table name (used by the periodic adaptive-capacity sweeper). */
+  listTables(): string[] {
+    return Array.from(this.tables.keys());
+  }
+
   /** Get partition load info (for diagnostics). */
   getPartitionStats(tableName: string): Map<string, { readUtil: number; writeUtil: number }> {
     const state = this.tables.get(tableName);

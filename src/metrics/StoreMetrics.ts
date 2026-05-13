@@ -68,6 +68,19 @@ export interface DashboardSnapshot {
   backpressure?: BackpressureSnapshot;
   /** Live per-table throttle stats. Present when a provider is registered. */
   perTableBackpressure?: PerTableBackpressureSnapshot;
+  /**
+   * Top-K hottest partitions across all tables, ordered by max(read,write)
+   * utilization. Empty array when no PROVISIONED tables have observable
+   * load. Use this to spot noisy partitions before they get throttled.
+   */
+  hotPartitions?: HotPartition[];
+}
+
+export interface HotPartition {
+  table: string;
+  partition: string;
+  readUtil: number;
+  writeUtil: number;
 }
 
 export interface PerTableBackpressureSnapshot {
@@ -173,6 +186,7 @@ export class StoreMetrics {
   // Live backpressure stats (registered by HttpServer)
   private backpressureProvider: (() => BackpressureSnapshot) | null = null;
   private perTableBackpressureProvider: (() => PerTableBackpressureSnapshot) | null = null;
+  private hotPartitionProvider: (() => HotPartition[]) | null = null;
 
   constructor(nodeId = 'managed-nosql-store') {
     this.registry = new MetricsRegistry(nodeId, {
@@ -406,6 +420,11 @@ export class StoreMetrics {
     this.perTableBackpressureProvider = provider;
   }
 
+  /** Register a callback returning the top-K hottest partitions. */
+  setHotPartitionProvider(provider: (() => HotPartition[]) | null): void {
+    this.hotPartitionProvider = provider;
+  }
+
   // Per-table metrics
   setTableItemCount(tableName: string, count: number): void {
     if (!this.tableItemCount.has(tableName)) {
@@ -535,6 +554,10 @@ export class StoreMetrics {
     }
     if (this.perTableBackpressureProvider) {
       out.perTableBackpressure = this.perTableBackpressureProvider();
+    }
+    if (this.hotPartitionProvider) {
+      const hots = this.hotPartitionProvider();
+      if (hots.length > 0) out.hotPartitions = hots;
     }
     return out;
   }
