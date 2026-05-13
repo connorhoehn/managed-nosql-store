@@ -266,15 +266,19 @@ All configuration is via environment variables.
 
 ### Admission control & limits
 
+Two layers of throttling: a global in-flight ceiling that runs pre-parse (DoS protection) and a per-table ceiling that runs post-parse (noisy-neighbor isolation). Both return `HTTP 429` + `ProvisionedThroughputExceededException` — the AWS SDK retries automatically.
+
 | Var | Default | Notes |
 |-----|---------|-------|
-| `BACKPRESSURE_ENABLED` | `true` | Set `0` or `false` to disable |
-| `BACKPRESSURE_MAX_INFLIGHT` | (server default) | Max concurrent in-flight requests |
+| `BACKPRESSURE_ENABLED` | `true` | Global admission. Set `0` or `false` to disable |
+| `BACKPRESSURE_MAX_INFLIGHT` | (server default) | Max concurrent in-flight requests globally |
 | `BACKPRESSURE_MAX_QUEUE` | = max-inflight | Admission queue cap |
+| `BACKPRESSURE_PER_TABLE_ENABLED` | `true` | Per-table throttle. Set `0` or `false` to disable |
+| `BACKPRESSURE_TABLE_DEFAULT` | `256` | Per-table in-flight ceiling for tables without an explicit quota |
+| `BACKPRESSURE_TABLE_UNKNOWN` | `64` | Ceiling for table-less ops (`ListTables`) and unparseable bodies |
+| `BACKPRESSURE_TABLE_<NAME>` | — | Explicit override per table, e.g. `BACKPRESSURE_TABLE_users=128` |
 | `MAX_REQUEST_BODY_BYTES` | `16777216` | 16 MB cap on request body |
 | `REQUEST_READ_TIMEOUT_MS` | `30000` | Slow-loris guard |
-
-When admission rejects a request, the server returns `HTTP 429` with `ProvisionedThroughputExceededException` — the AWS SDK retries it automatically.
 
 ---
 

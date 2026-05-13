@@ -95,9 +95,19 @@ export function resolveReplicationConfig(
 }
 
 /**
- * Build replication config from environment variables.
+ * Library-helper to build a `ReplicationConfig` from environment variables.
  *
- * Env vars:
+ * **Important:** this is a programmatic helper for callers constructing a
+ * `QuorumReplicationLayer` manually (see `QuorumIntegration.ts`). It is NOT
+ * wired into `main.ts` / `HttpServer` / `RaftClusterServer` — the runtime
+ * server entry points always start in Raft mode. Setting `REPLICATION_MODE=quorum`
+ * via env var does not change the running server's behavior.
+ *
+ * If quorum mode is ever surfaced as an operator-facing deployment mode,
+ * `main.ts` will need a branch to instantiate `QuorumReplicationLayer` and
+ * route HTTP through it — at that point this loader becomes load-bearing.
+ *
+ * Env vars consulted:
  *   REPLICATION_MODE          — "raft" | "quorum" (default: "raft")
  *   QUORUM_RF                 — replication factor (default: 3)
  *   QUORUM_W                  — write quorum (default: 2)

@@ -40,9 +40,15 @@ import {
   RequestThrottleConfig,
 } from './RequestThrottle';
 import {
+  PerTableThrottle,
+  PerTableThrottleConfig,
+  loadPerTableThrottleConfigFromEnv,
+} from './PerTableThrottle';
+import {
   loadThrottleConfigFromEnv,
   loadBodyLimitsFromEnv,
   ddbErrorEnvelope,
+  buildThrottleErrorBody,
   type BodyLimitsEnvConfig,
 } from './glue';
 import { assertJsonDepthAndKeys } from './validation';
@@ -61,6 +67,12 @@ export interface HttpServerOptions {
    * from env vars (BACKPRESSURE_*). Pass `{ enabled: false }` to disable.
    */
   throttle?: Partial<RequestThrottleConfig>;
+  /**
+   * Override per-table backpressure settings. Defaults are read from env
+   * vars (BACKPRESSURE_PER_TABLE_ENABLED, BACKPRESSURE_TABLE_DEFAULT,
+   * BACKPRESSURE_TABLE_UNKNOWN, BACKPRESSURE_TABLE_<NAME>).
+   */
+  perTableThrottle?: Partial<PerTableThrottleConfig>;
   /**
    * Override request body-size + read-timeout limits. Defaults are read from
    * env vars (MAX_REQUEST_BODY_BYTES, REQUEST_READ_TIMEOUT_MS).
@@ -122,6 +134,8 @@ export class HttpServer {
   /** Mirror counter for the `requestThrottle` getter (tests use it). */
   private readonly throttleMirror: RequestThrottle;
   private readonly throttleEnabled: boolean;
+  /** Per-table in-flight ceiling — applied post-parse, before dispatch. */
+  private readonly perTableThrottle: PerTableThrottle;
   /** Capacity manager for per-table RCU/WCU throttling. */
   readonly capacityManager: CapacityManager;
   /** Full dispatch context for extended operations. */
@@ -143,6 +157,12 @@ export class HttpServer {
     const cfg: RequestThrottleConfig = { ...envCfg, ...(options.throttle ?? {}) };
     this.throttleEnabled = cfg.enabled !== false;
     this.throttleMirror = new RequestThrottle(cfg);
+
+    const envPerTableCfg = loadPerTableThrottleConfigFromEnv();
+    this.perTableThrottle = new PerTableThrottle({
+      ...envPerTableCfg,
+      ...(options.perTableThrottle ?? {}),
+    });
 
     const envLimits = loadBodyLimitsFromEnv();
     const limits = { ...envLimits, ...(options.bodyLimits ?? {}) };
@@ -169,6 +189,8 @@ export class HttpServer {
   get itemStore(): ItemStore { return this.store; }
   /** Exposed for tests + diagnostics. */
   get requestThrottle(): RequestThrottle { return this.throttleMirror; }
+  /** Exposed for tests + admin overrides (`setQuota` / `removeQuota`). */
+  get perTableBackpressure(): PerTableThrottle { return this.perTableThrottle; }
   /** Underlying Node HTTP server (kept for back-compat with tests reading `.server.address()`). */
   get server(): http.Server { return this.admission.nodeServer; }
 
@@ -290,11 +312,33 @@ export class HttpServer {
       }
     };
 
+    // Per-table backpressure. Runs *after* parse so we know which table(s)
+    // the request touches. Over-quota returns 429 ProvisionedThroughput-
+    // ExceededException — the same envelope the global throttle uses, so
+    // AWS SDKs retry it identically.
+    const tableNames = extractTableNames(body);
+    const perTable = tableNames.length === 0
+      ? this.perTableThrottle.tryAcquire(null)
+      : tableNames.length === 1
+        ? this.perTableThrottle.tryAcquire(tableNames[0])
+        : this.perTableThrottle.tryAcquireMulti(tableNames);
+    if (!perTable.admitted) {
+      this.metrics.recordThrottled();
+      releaseMirror();
+      res.json(429, buildThrottleErrorBody(
+        tableNames.length === 0
+          ? 'Server is at capacity for unattributed requests.'
+          : `Rate of requests exceeds the allowed throughput for table(s): ${tableNames.join(', ')}`,
+      ), { 'Content-Type': DDB_CT });
+      return;
+    }
+
     const t0 = Date.now();
     let dispatched: { status: number; body: object };
     try {
       dispatched = await dispatch(this.store, target, body, this.dispatchCtx);
     } finally {
+      perTable.release();
       releaseMirror();
     }
     const latencyMs = Date.now() - t0;
@@ -349,4 +393,49 @@ export class HttpServer {
     const snap = this.metrics.dashboardSnapshot();
     res.json(200, snap, { 'Access-Control-Allow-Origin': '*' });
   }
+}
+
+/**
+ * Extract every table name a request body touches, in deterministic order.
+ *
+ * - Single-table ops have `TableName` at the top level (`PutItem`,
+ *   `GetItem`, `Query`, `Scan`, `CreateTable`, etc.).
+ * - Multi-table ops use `RequestItems: { [tableName]: ... }` for Batch*,
+ *   `TransactItems: [{ Put|Update|Delete|Get: { TableName, ... } }]` for
+ *   Transact*.
+ *
+ * Returns an empty array for table-less ops (`ListTables`,
+ * `DescribeEndpoints`, etc.) — the dispatcher will treat those as the
+ * shared "unknown" bucket.
+ *
+ * Defensive: every field is type-checked before use; a malformed body
+ * just yields an empty list rather than throwing (the dispatch path will
+ * surface the validation error with proper DDB error shaping).
+ */
+function extractTableNames(body: Record<string, unknown>): string[] {
+  const out = new Set<string>();
+  if (typeof body.TableName === 'string') out.add(body.TableName);
+
+  // BatchGetItem / BatchWriteItem: RequestItems is { [table]: ... }
+  const requestItems = body.RequestItems;
+  if (requestItems && typeof requestItems === 'object' && !Array.isArray(requestItems)) {
+    for (const k of Object.keys(requestItems)) {
+      if (k.length > 0) out.add(k);
+    }
+  }
+
+  // TransactWriteItems: TransactItems is [{ Put|Update|Delete|ConditionCheck: { TableName } }]
+  // TransactGetItems:   TransactItems is [{ Get: { TableName } }]
+  const txn = body.TransactItems;
+  if (Array.isArray(txn)) {
+    for (const op of txn) {
+      if (!op || typeof op !== 'object') continue;
+      const inner = (Object.values(op) as unknown[]).find(
+        v => v && typeof v === 'object' && typeof (v as { TableName?: unknown }).TableName === 'string',
+      ) as { TableName: string } | undefined;
+      if (inner) out.add(inner.TableName);
+    }
+  }
+
+  return Array.from(out);
 }

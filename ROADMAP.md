@@ -79,9 +79,10 @@ Two acceptable outcomes:
 
 Pick one — the current "aspirational/experimental" middle ground is a paper-tiger feature.
 
-#### Quorum-mode replication (optional)
-- **Today:** `ReplicationConfig.ts` still reads `QUORUM_*` env vars, but `QuorumIntegration.ts` was deleted as dead code. Raft is the only working path.
-- **Should:** either re-add a sloppy-quorum + hinted-handoff implementation for write-heavy workloads, **or** strip `REPLICATION_MODE=quorum` and the unused env vars so the config surface tells the truth.
+#### Quorum-mode replication surface mismatch
+- **Today:** `QuorumReplicationLayer` (`src/cluster/QuorumIntegration.ts`) is a real, tested library construct (43 passing tests across `quorum-replication.test.ts` + `read-repair.test.ts`). But **nothing in `main.ts` instantiates it** — the runtime always starts in Raft mode. `REPLICATION_MODE=quorum` as an env var is a silent no-op for operators.
+- **`replicationConfigFromEnv()` now carries a docstring** that flags it as library-only; not yet a runtime knob. Pinning the surface as honest.
+- **Should:** either wire `main.ts` to instantiate `QuorumReplicationLayer` when `REPLICATION_MODE=quorum` (~2-3 days, includes routing HTTP through the quorum layer instead of `ItemStore`) and document it in the README, **or** drop the env-var loader entirely. Pick when there's a concrete deployment that wants eventual consistency.
 
 ---
 
@@ -99,10 +100,14 @@ The hard ceiling today: every item lives in `MemoryKVStore`. WAL + snapshots sur
 - Initial step: surface per-partition load in the dashboard so operators can spot hot keys. Splitting comes after the disk-backed store lands (splitting an in-memory partition is a different problem).
 
 ### Per-table backpressure
-- **Today:** `RequestThrottle` is a single global in-flight ceiling. A hot loop against one table starves every other table.
-- **Design (from agent research pass):** Two-tier — keep global admission for pre-parse DoS protection, add a per-table soft throttle *after* body parse and *before* dispatch. Over-quota returns `ProvisionedThroughputExceededException` + HTTP 429. Per-table quotas configured via `BACKPRESSURE_TABLE_<NAME>` env vars in v1; CreateTable-derived ceilings + Admin API later.
-- **Insertion points:** new `src/server/PerTableThrottle.ts` sibling to `RequestThrottle.ts`; called from `HttpServer.dispatchRequest` and `RaftClusterServer.dispatchRequest` post-parse. On followers, only `READ_OPERATIONS` consult the throttle (writes always bounce to leader, no point throttling).
-- **Effort:** ~3 days. Order: throttle class + unit tests → env loader → wire into `HttpServer` → wire into `RaftClusterServer` (role-aware) → starvation test → CreateTable-derived ceilings.
+- **Status: shipped for the standalone HttpServer.** `src/server/PerTableThrottle.ts` implements a post-parse per-table in-flight ceiling. Saturating one table no longer blocks any other. Over-quota returns HTTP 429 `ProvisionedThroughputExceededException` (matches DDB; AWS SDKs auto-retry).
+- **Configuration:** `BACKPRESSURE_PER_TABLE_ENABLED`, `BACKPRESSURE_TABLE_DEFAULT`, `BACKPRESSURE_TABLE_UNKNOWN`, `BACKPRESSURE_TABLE_<NAME>` env vars. Programmatic API via `HttpServer.perTableBackpressure.setQuota` / `removeQuota`.
+- **Tests:** 14 unit tests in `test/per-table-throttle.test.ts`, 4 wire-level integration tests in `test/per-table-throttle-integration.test.ts` (incl. the headline starvation property + Batch/Transact multi-acquire roll-back).
+- **Still open:**
+  1. Wire into `RaftClusterServer.dispatchRequest` (only `READ_OPERATIONS` on followers).
+  2. Derive ceilings from `CreateTable` / `UpdateTable` `ProvisionedThroughput` automatically.
+  3. Admin API for runtime quota changes (`PUT /admin/quota/:table`), Raft-replicated on cluster mode.
+  4. Per-table stats in `dashboardSnapshot` (currently exposed only via the programmatic getter).
 
 ---
 
