@@ -113,17 +113,24 @@ describe('evictColdTier moves overflow to cold', () => {
   it('writes a victim to cold and removes from hot', async () => {
     store.enableColdStorage('cold-test', cold, policy);
     // Push three items past the budget. Items are ~30 bytes each by
-    // JSON.stringify, so two fit and the third overflows.
+    // JSON.stringify, so two fit and the third overflows. Reactive
+    // eviction (triggered by the over-budget put) handles the spill
+    // automatically — we just need to wait for the microtask + cold-
+    // store I/O to drain.
     await putItem(store, { tableName: 'cold-test', item: { pk: { S: 'a' }, v: { S: 'AAAAAAAA' } } });
     await putItem(store, { tableName: 'cold-test', item: { pk: { S: 'b' }, v: { S: 'BBBBBBBB' } } });
     await putItem(store, { tableName: 'cold-test', item: { pk: { S: 'c' }, v: { S: 'CCCCCCCC' } } });
+    await new Promise(r => setImmediate(r));
 
-    const result = await store.evictColdTier('cold-test');
-    expect(result.evicted).toBeGreaterThan(0);
-    expect(result.failures).toBe(0);
+    // The reactive eviction has spilled at least one item to cold.
     expect(cold.size()).toBeGreaterThan(0);
 
-    // The evicted item still resolves via prefetch (cold fault).
+    // An explicit eviction call now picks up any remaining slack (often
+    // a no-op when reactive already drained the budget).
+    const result = await store.evictColdTier('cold-test');
+    expect(result.failures).toBe(0);
+
+    // The spilled item still resolves via prefetch (cold fault).
     const view = await store.prefetch([
       { tableName: 'cold-test', key: { pk: { S: 'a' } } },
     ]);
@@ -213,8 +220,10 @@ describe('Scan returns both hot AND cold items', () => {
     await putItem(store, { tableName: 'cold-test', item: { pk: { S: 'h1' }, v: { S: 'H'.repeat(100) } } });
     await putItem(store, { tableName: 'cold-test', item: { pk: { S: 'h2' }, v: { S: 'H'.repeat(100) } } });
     await putItem(store, { tableName: 'cold-test', item: { pk: { S: 'h3' }, v: { S: 'H'.repeat(100) } } });
-    const evictResult = await store.evictColdTier('cold-test');
-    expect(evictResult.evicted).toBeGreaterThan(0);
+    // Reactive eviction may have already drained the overflow; await
+    // microtask + I/O before scanning.
+    await new Promise(r => setImmediate(r));
+    await store.evictColdTier('cold-test');
 
     const items = await store.scanAllTiers('cold-test');
     // Every put should be visible regardless of which tier it currently lives in.
@@ -246,6 +255,67 @@ describe('Scan returns both hot AND cold items', () => {
     const items = await store.scanAllTiers('cold-test');
     expect(items).toHaveLength(1);
     expect((items[0].v as { S: string }).S).toBe('new');
+  });
+});
+
+describe('Reactive eviction (threshold-triggered)', () => {
+  it('a single over-budget put schedules eviction without waiting for the timer', async () => {
+    // Tight budget so one big put trips it. Use a scannable cold so we can
+    // observe the eviction landing.
+    const scannableCold: ColdItemStore & { data: Map<string, Item> } = {
+      data: new Map<string, Item>(),
+      async get(k: string) { return this.data.get(k); },
+      async put(k: string, v: Item) { this.data.set(k, { ...v }); },
+      async delete(k: string) { this.data.delete(k); },
+      scan(): AsyncIterable<{ key: string; item: Item }> {
+        const entries = Array.from(this.data.entries());
+        return (async function* () {
+          for (const [key, item] of entries) yield { key, item: { ...item } };
+        })();
+      },
+    };
+    store.enableColdStorage('cold-test', scannableCold, new LRUBytesPolicy<string>(50));
+
+    // First put: ~30 bytes JSON. Second put: triggers over-budget.
+    await putItem(store, { tableName: 'cold-test', item: { pk: { S: 'a' }, v: { S: 'A'.repeat(20) } } });
+    expect(scannableCold.data.size).toBe(0);  // no eviction yet
+    await putItem(store, { tableName: 'cold-test', item: { pk: { S: 'b' }, v: { S: 'B'.repeat(20) } } });
+
+    // The scheduled eviction is microtask-deferred; await a microtask + I/O
+    // drain so it can land.
+    await new Promise(r => setImmediate(r));
+
+    // At least one item evicted to cold without the periodic sweeper firing.
+    expect(scannableCold.data.size).toBeGreaterThan(0);
+  });
+
+  it('overlapping reactive triggers do not stack concurrent evictions', async () => {
+    // Track in-flight concurrency.
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const flakyCold: ColdItemStore = {
+      async get() { return undefined; },
+      async put() {
+        inFlight++;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        // Simulate slow disk.
+        await new Promise(r => setTimeout(r, 20));
+        inFlight--;
+      },
+      async delete() { /* no-op */ },
+    };
+    store.enableColdStorage('cold-test', flakyCold, new LRUBytesPolicy<string>(20));
+
+    // Rapid-fire puts. Each one tries to schedule eviction.
+    for (let i = 0; i < 10; i++) {
+      await putItem(store, { tableName: 'cold-test', item: { pk: { S: `k${i}` }, v: { S: 'X'.repeat(20) } } });
+    }
+    // Wait for evictions to drain.
+    await new Promise(r => setTimeout(r, 200));
+
+    // The bounded-concurrency guard means at most ONE eviction sweep is
+    // active per table at any time.
+    expect(maxInFlight).toBeLessThanOrEqual(1);
   });
 });
 

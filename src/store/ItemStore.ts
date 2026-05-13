@@ -203,6 +203,15 @@ export class ItemStore {
   private tables = new Map<string, TableData>();
   private writeObservers: WriteObserver[] = [];
   /**
+   * Tables with an in-flight eviction sweep. Used to dedupe overlapping
+   * eviction triggers — both the periodic sweeper and the reactive
+   * (over-budget-on-put) trigger consult this set so we never start a
+   * second eviction on the same table while one is still draining to
+   * disk. Without this, a burst of large writes could stack evictions
+   * and spike write tail latency.
+   */
+  private readonly evictionInProgress = new Set<string>();
+  /**
    * Per-table user tag storage (DDB TagResource / UntagResource / ListTagsOfResource).
    * Outer key is the table name; inner map is tag-key -> tag-value. Lazily
    * populated — a table with no tags has no entry. Cleared on `deleteTable`.
@@ -405,9 +414,45 @@ export class ItemStore {
     // of JSON.stringify overhead.
     if (td.coldEviction) {
       td.coldEviction.onPut(k, JSON.stringify(item).length);
+      // Reactive eviction: if a single put pushes us over the hot budget,
+      // schedule eviction immediately rather than waiting up to
+      // COLD_STORAGE_SWEEP_INTERVAL_MS for the timer to fire. Dedup via
+      // `evictionInProgress` so a tight write loop doesn't queue N
+      // overlapping evictions. Microtask-deferred so the sync put path
+      // stays fast.
+      if (
+        td.coldStore &&
+        td.coldEviction.isOverBudget?.() &&
+        !this.evictionInProgress.has(tableName)
+      ) {
+        void this.scheduleEviction(tableName);
+      }
     }
     for (const obs of this.writeObservers) obs.onPut?.(tableName, k, item, old);
     return old;
+  }
+
+  /**
+   * Microtask-deferred wrapper around `evictColdTier` used by the reactive
+   * (over-budget-on-put) eviction trigger. Just yields once and calls
+   * `evictColdTier` — the in-progress bookkeeping lives inside that
+   * method so both reactive and timer-driven sweeps converge cleanly.
+   */
+  private async scheduleEviction(tableName: string): Promise<void> {
+    // Yield once so the synchronous `put` caller returns before disk work
+    // begins. `evictColdTier` will set the in-progress flag itself.
+    await Promise.resolve();
+    if (this.evictionInProgress.has(tableName)) return;
+    await this.evictColdTier(tableName);
+  }
+
+  /**
+   * Returns true iff a cold-tier eviction is currently running for the
+   * given table. Used by `HttpServer`'s periodic sweeper to skip tables
+   * that the reactive trigger is already handling.
+   */
+  isEvictionInProgress(tableName: string): boolean {
+    return this.evictionInProgress.has(tableName);
   }
 
   get(tableName: string, key: Key): Item | undefined {
@@ -575,31 +620,43 @@ export class ItemStore {
   async evictColdTier(tableName: string, maxKeys = 64): Promise<EvictionResult> {
     const td = this.tables.get(tableName);
     if (!td || !td.coldStore || !td.coldEviction) return { evicted: 0, failures: 0 };
-    const victims = td.coldEviction.select(maxKeys);
-    if (victims.length === 0) return { evicted: 0, failures: 0 };
-    let evicted = 0;
-    let failures = 0;
-    for (const ks of victims) {
-      const item = td.items.get(ks);
-      if (!item) {
-        td.coldEviction.onDelete(ks);
-        continue;
-      }
-      try {
-        await td.coldStore.put(ks, item);
-        td.items.delete(ks);
-        td.coldEviction.onDelete(ks);
-        evicted++;
-      } catch {
-        // Eviction failure: keep the item in hot, leave the policy state
-        // alone so a later sweep tries again. The operator-facing surface
-        // (`HttpServer` periodic sweeper) accumulates `failures` into a
-        // dashboard counter so disk-full / EACCES are visible without
-        // killing the whole batch.
-        failures++;
-      }
+    // Bounded concurrency: skip if another eviction is already running on
+    // this table. Both the periodic sweeper (HttpServer) and the reactive
+    // on-put trigger consult this guard, so a tight write loop or a slow
+    // disk can't stack overlapping evictions.
+    if (this.evictionInProgress.has(tableName)) {
+      return { evicted: 0, failures: 0 };
     }
-    return { evicted, failures };
+    this.evictionInProgress.add(tableName);
+    try {
+      const victims = td.coldEviction.select(maxKeys);
+      if (victims.length === 0) return { evicted: 0, failures: 0 };
+      let evicted = 0;
+      let failures = 0;
+      for (const ks of victims) {
+        const item = td.items.get(ks);
+        if (!item) {
+          td.coldEviction.onDelete(ks);
+          continue;
+        }
+        try {
+          await td.coldStore.put(ks, item);
+          td.items.delete(ks);
+          td.coldEviction.onDelete(ks);
+          evicted++;
+        } catch {
+          // Eviction failure: keep the item in hot, leave the policy state
+          // alone so a later sweep tries again. The operator-facing surface
+          // (`HttpServer` periodic sweeper) accumulates `failures` into a
+          // dashboard counter so disk-full / EACCES are visible without
+          // killing the whole batch.
+          failures++;
+        }
+      }
+      return { evicted, failures };
+    } finally {
+      this.evictionInProgress.delete(tableName);
+    }
   }
 
   delete(tableName: string, key: Key): Item | undefined {

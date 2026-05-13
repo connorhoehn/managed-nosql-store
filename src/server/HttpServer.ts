@@ -150,13 +150,6 @@ export class HttpServer {
   private coldEvictionsTotal = 0;
   /** Cumulative cold-tier write failures (disk full, EACCES, etc.). */
   private coldFailuresTotal = 0;
-  /**
-   * Tables with an in-flight eviction sweep. Used to skip overlapping
-   * sweeps when a previous tick is still running on a slow disk — without
-   * this, a tick taking longer than COLD_STORAGE_SWEEP_INTERVAL_MS would
-   * accumulate concurrent evictions per table and spike write latency.
-   */
-  private readonly evictingTables = new Set<string>();
   readonly metrics: StoreMetrics;
   /** Mirror counter for the `requestThrottle` getter (tests use it). */
   private readonly throttleMirror: RequestThrottle;
@@ -332,21 +325,19 @@ export class HttpServer {
     // configured (the per-table eviction policy reports zero victims).
     if (this.coldStorageCfg.enabled) {
       this.coldStorageSweepTimer = setInterval(() => {
-        // Bounded concurrency: skip tables whose previous eviction tick
-        // is still running. Prevents stacked evictions on slow disks from
-        // amplifying write tail latency.
+        // Bounded concurrency: skip tables that the reactive (over-budget)
+        // trigger or a previous sweep tick is already evicting. The
+        // `ItemStore.isEvictionInProgress` check covers both sources of
+        // eviction in one place — see `ItemStore.scheduleEviction`.
         for (const tableName of this.coldStores.keys()) {
-          if (this.evictingTables.has(tableName)) continue;
-          this.evictingTables.add(tableName);
+          if (this.store.isEvictionInProgress(tableName)) continue;
           this.store.evictColdTier(tableName).then(
             r => {
               this.coldEvictionsTotal += r.evicted;
               this.coldFailuresTotal += r.failures;
             },
             () => { /* unreachable: evictColdTier doesn't reject */ },
-          ).finally(() => {
-            this.evictingTables.delete(tableName);
-          });
+          );
         }
       }, this.coldStorageCfg.sweepIntervalMs);
       this.coldStorageSweepTimer.unref?.();

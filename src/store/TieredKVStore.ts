@@ -54,6 +54,13 @@ export interface EvictionPolicy<K> {
    * Used by `evictIfNeeded` to decide how aggressively to evict.
    */
   totalBytes?(): number;
+  /**
+   * Optional: true iff the hot tier is currently over its configured
+   * budget. Used by `ItemStore.put` to schedule a reactive eviction
+   * without waiting for the periodic sweeper. Policies that don't
+   * track a budget (e.g., `NeverEvictPolicy`) return false / omit.
+   */
+  isOverBudget?(): boolean;
 }
 
 /**
@@ -119,6 +126,7 @@ export class LRUBytesPolicy<K> implements EvictionPolicy<K> {
     return out;
   }
   totalBytes(): number { return this.bytes; }
+  isOverBudget(): boolean { return this.bytes > this.budgetBytes; }
 }
 
 export interface TieredKVStoreOptions<K> {
