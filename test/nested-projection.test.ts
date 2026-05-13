@@ -165,8 +165,8 @@ describe('Nested ProjectionExpression', () => {
   });
 
   describe('Scan', () => {
-    it('applies nested projection in scan results', () => {
-      const out = scan(store, {
+    it('applies nested projection in scan results', async () => {
+      const out = await scan(store, {
         tableName: 'docs',
         projectionExpression: 'items[2].score',
       });

@@ -90,7 +90,7 @@ The hard ceiling today: every item lives in `MemoryKVStore`. WAL + snapshots sur
   - No deep imports from `distributed-core/dist/*`; only root re-exports (`KVStore`, `MemoryKVStore`, etc.).
 - **Still open:**
   1. **GSI cold-tiering.** GSI keyspaces stay hot-only — cold-tiering them changes Query semantics (no longer O(log n) ordered scan). Defer to v2.
-  2. **Scan/Query across cold.** Need an async iterator merge between hot + cold tiers. Today Scan / Query see hot-only data.
+  2. **Scan across cold:** ✅ shipped. `ItemStore.scanAllTiers` merges hot + cold via an async iterator with hot-wins-on-key-conflict; `scan` op routes through it when the table has a cold tier configured. `ColdItemStore.scan?()` is optional — backends that don't support iteration fall through to hot-only with feature-detect. Query-across-cold remains open: it relies on key-condition narrowing which needs cold-aware index data structures (the existing GSI keyspaces are hot-only).
   3. **Eviction throughput.** The current sweeper is sync-on-write inside `evictColdTier` — a burst of writes overflowing the budget will block on disk I/O. Mitigate with a bounded background queue (Week N polish).
   4. **`ColdStorageUnavailableException`** specific error envelope (today disk failures get swallowed into a generic InternalServerError via L-1 stderr logging).
   5. **Multi-region cold replication.** Cold-tier durability is single-node; Raft replicates the hot tier only. Cross-DC + cold = open design.

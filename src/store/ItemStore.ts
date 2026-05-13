@@ -111,6 +111,15 @@ export interface ColdItemStore {
   get(key: string): Promise<Item | undefined>;
   put(key: string, value: Item): Promise<void>;
   delete(key: string): Promise<void>;
+  /**
+   * Optional async iteration over every cold-tier entry. Backends that
+   * support scanning (e.g., the LSM-backed `DiskKVStore` via the
+   * `JsonColdStore` adapter) implement this; simpler backends without
+   * iteration support can omit it — `ItemStore.scanAllTiers` then
+   * returns hot-only data and the dashboard's `coldStorage` snapshot
+   * surfaces the missing-coverage warning.
+   */
+  scan?(): AsyncIterable<{ key: string; item: Item }>;
   /** Optional lifecycle for persistent impls. */
   start?(): Promise<void>;
   stop?(): Promise<void>;
@@ -569,6 +578,36 @@ export class ItemStore {
     const td = this.getTable(tableName);
     const out: Item[] = [];
     for (const v of td.items.values()) out.push({ ...v });
+    return out;
+  }
+
+  /**
+   * Async scan that includes cold-tier items. Returns the full materialized
+   * set with hot items winning over any cold-tier copy of the same key
+   * (eviction → re-promote → re-evict can briefly leave a stale cold copy;
+   * the hot version is the authoritative state).
+   *
+   * Falls back to the sync `scan` when the table has no cold tier, or when
+   * the configured cold store does not implement the optional `scan()`
+   * iteration. Callers should prefer `scan(tableName)` for hot-only paths
+   * to avoid the async-iterator overhead.
+   */
+  async scanAllTiers(tableName: string): Promise<Item[]> {
+    const td = this.getTable(tableName);
+    if (!td.coldStore || !td.coldStore.scan) {
+      return this.scan(tableName);
+    }
+    // Hot first — track keys we've yielded so cold entries don't duplicate.
+    const seen = new Set<string>();
+    const out: Item[] = [];
+    for (const [keyStr, v] of td.items.entries()) {
+      seen.add(keyStr);
+      out.push({ ...v });
+    }
+    for await (const { key, item } of td.coldStore.scan()) {
+      if (seen.has(key)) continue;
+      out.push(item);
+    }
     return out;
   }
 

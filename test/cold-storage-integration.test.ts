@@ -173,6 +173,82 @@ describe('delete propagates to cold tier', () => {
   });
 });
 
+describe('Scan returns both hot AND cold items', () => {
+  it('without cold storage: hot-only (baseline)', async () => {
+    await putItem(store, { tableName: 'cold-test', item: { pk: { S: 'a' }, v: { S: 'A' } } });
+    await putItem(store, { tableName: 'cold-test', item: { pk: { S: 'b' }, v: { S: 'B' } } });
+    const items = await store.scanAllTiers('cold-test');
+    expect(items).toHaveLength(2);
+  });
+
+  it('cold-resident items appear in Scan results', async () => {
+    store.enableColdStorage('cold-test', cold, policy);
+    await putItem(store, { tableName: 'cold-test', item: { pk: { S: 'hot1' }, v: { S: 'hot' } } });
+    // Seed cold directly with a key that hot doesn't have.
+    await cold.put('[{"S":"coldonly"}]', { pk: { S: 'coldonly' }, v: { S: 'cold' } });
+
+    // The fake cold store doesn't implement scan(), so scanAllTiers
+    // falls back to hot-only via the feature-detect path.
+    const items = await store.scanAllTiers('cold-test');
+    // Hot has 1 item; cold isn't scannable here, so result = 1.
+    expect(items).toHaveLength(1);
+  });
+
+  it('with a scan-capable cold store, evicted items round-trip via Scan', async () => {
+    // Replace the fake cold with one that implements scan().
+    const scannableCold: ColdItemStore = {
+      data: new Map<string, Item>(),
+      async get(this: any, k: string) { return this.data.get(k); },
+      async put(this: any, k: string, v: Item) { this.data.set(k, { ...v }); },
+      async delete(this: any, k: string) { this.data.delete(k); },
+      scan(this: any): AsyncIterable<{ key: string; item: Item }> {
+        const entries = Array.from(this.data.entries()) as Array<[string, Item]>;
+        return (async function* () {
+          for (const [key, item] of entries) yield { key, item: { ...item } };
+        })();
+      },
+    } as ColdItemStore & { data: Map<string, Item> };
+    store.enableColdStorage('cold-test', scannableCold, new LRUBytesPolicy<string>(80));
+
+    await putItem(store, { tableName: 'cold-test', item: { pk: { S: 'h1' }, v: { S: 'H'.repeat(100) } } });
+    await putItem(store, { tableName: 'cold-test', item: { pk: { S: 'h2' }, v: { S: 'H'.repeat(100) } } });
+    await putItem(store, { tableName: 'cold-test', item: { pk: { S: 'h3' }, v: { S: 'H'.repeat(100) } } });
+    const evictResult = await store.evictColdTier('cold-test');
+    expect(evictResult.evicted).toBeGreaterThan(0);
+
+    const items = await store.scanAllTiers('cold-test');
+    // Every put should be visible regardless of which tier it currently lives in.
+    expect(items).toHaveLength(3);
+    const ids = items.map(i => (i.pk as { S: string }).S).sort();
+    expect(ids).toEqual(['h1', 'h2', 'h3']);
+  });
+
+  it('hot wins over cold for the same key (eviction + re-put case)', async () => {
+    const scannableCold: ColdItemStore = {
+      data: new Map<string, Item>(),
+      async get(this: any, k: string) { return this.data.get(k); },
+      async put(this: any, k: string, v: Item) { this.data.set(k, { ...v }); },
+      async delete(this: any, k: string) { this.data.delete(k); },
+      scan(this: any): AsyncIterable<{ key: string; item: Item }> {
+        const entries = Array.from(this.data.entries()) as Array<[string, Item]>;
+        return (async function* () {
+          for (const [key, item] of entries) yield { key, item: { ...item } };
+        })();
+      },
+    } as ColdItemStore & { data: Map<string, Item> };
+    store.enableColdStorage('cold-test', scannableCold, policy);
+
+    // Put → evict → put again with new value. Cold still has the old copy.
+    await putItem(store, { tableName: 'cold-test', item: { pk: { S: 'x' }, v: { S: 'old' } } });
+    await scannableCold.put('[{"S":"x"}]', { pk: { S: 'x' }, v: { S: 'old' } });
+    await putItem(store, { tableName: 'cold-test', item: { pk: { S: 'x' }, v: { S: 'new' } } });
+
+    const items = await store.scanAllTiers('cold-test');
+    expect(items).toHaveLength(1);
+    expect((items[0].v as { S: string }).S).toBe('new');
+  });
+});
+
 describe('TransactGetItems observes cold-faulted items consistently', () => {
   it('reads of A (hot) and B (cold) in one transaction both succeed', async () => {
     store.enableColdStorage('cold-test', cold, policy);

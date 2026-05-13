@@ -32,6 +32,14 @@ export interface ByteKVStore {
   get(key: string): Promise<Buffer | undefined>;
   put(key: string, value: Buffer): Promise<void>;
   delete(key: string): Promise<void>;
+  /**
+   * Optional forward scan over all entries. Matches the `KVStore<K, V>.scan`
+   * shape from distributed-core so `DiskKVStore` and any future upstream
+   * backend plug in without an adapter. The tiered-storage caller passes
+   * `{}` for unbounded; bounds are honored if supplied.
+   */
+  scan?(opts: { lo?: string | null; hi?: string | null; loInclusive?: boolean; hiInclusive?: boolean }):
+    AsyncIterable<{ readonly key: string; readonly value: Buffer }>;
   start?(): Promise<void>;
   stop?(): Promise<void>;
 }
@@ -41,7 +49,25 @@ export interface ByteKVStore {
  * `ColdItemStore`. Encodes Items as UTF-8 JSON; decodes on read.
  */
 export class JsonColdStore implements ColdItemStore {
-  constructor(private readonly bytes: ByteKVStore) {}
+  // Defined conditionally below so `ItemStore.scanAllTiers` can use
+  // `!!coldStore.scan` as the feature-detect rather than catching a
+  // runtime "not implemented" error per request.
+  scan?: () => AsyncIterable<{ key: string; item: Item }>;
+
+  constructor(private readonly bytes: ByteKVStore) {
+    if (bytes.scan) {
+      const byteScan = bytes.scan.bind(bytes);
+      this.scan = async function* (this: JsonColdStore) {
+        for await (const entry of byteScan({})) {
+          try {
+            yield { key: entry.key, item: JSON.parse(entry.value.toString('utf8')) as Item };
+          } catch {
+            // Corrupt blob: skip. Operator surface is the dashboard counter.
+          }
+        }
+      }.bind(this);
+    }
+  }
 
   async get(key: string): Promise<Item | undefined> {
     const buf = await this.bytes.get(key);

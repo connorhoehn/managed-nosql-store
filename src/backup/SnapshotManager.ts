@@ -1,7 +1,6 @@
 import fs from 'fs';
 import path from 'path';
 import { ItemStore } from '../store/ItemStore';
-import { scan } from '../operations/scan';
 import { createTable } from '../operations/create-table';
 import { putItem } from '../operations/put-item';
 
@@ -77,15 +76,20 @@ export class SnapshotManager {
 
     for (const tableName of tableNames) {
       const schema = store.getSchema(tableName);
-      const scanResult = scan(store, { tableName });
+      // Hot-tier only via the direct `store.scan` — cold-tier items
+      // already have their own durability story (the cold backend's WAL +
+      // SSTables), and a logical snapshot here would double-write what
+      // the LSM is already persisting. Bypasses the public `scan` op
+      // (which is async) so this method stays sync.
+      const items = store.scan(tableName);
 
       snapshotData.tables.push({
         tableName,
         schema,
-        items: scanResult.items,
+        items,
       });
 
-      totalItems += scanResult.items.length;
+      totalItems += items.length;
     }
 
     const serialized = JSON.stringify(snapshotData, null, 2);

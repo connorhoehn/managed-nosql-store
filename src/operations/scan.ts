@@ -42,7 +42,15 @@ export interface ScanOutput {
   consumedCapacity?: ConsumedCapacity;
 }
 
-export function scan(store: ItemStore, input: ScanInput): ScanOutput {
+/**
+ * Scan operation.
+ *
+ * Async because tables with cold storage enabled need to merge hot + cold
+ * tiers via `store.scanAllTiers`. Tables without a cold tier still go
+ * through the fast sync `store.scan` path internally; the async signature
+ * is just the unified entry point so callers don't have to feature-detect.
+ */
+export async function scan(store: ItemStore, input: ScanInput): Promise<ScanOutput> {
   const {
     tableName,
     filterExpression,
@@ -70,7 +78,12 @@ export function scan(store: ItemStore, input: ScanInput): ScanOutput {
     throw new ValidationException(`Segment must be between 0 and ${totalSegments - 1}`);
   }
 
-  let candidates = store.scan(tableName);
+  // Cold-tier-aware: if the table has a cold store, merge hot + cold;
+  // otherwise the fast sync path. Either way the rest of this function
+  // operates on a materialized `Item[]`.
+  let candidates = store.hasColdStorage(tableName)
+    ? await store.scanAllTiers(tableName)
+    : store.scan(tableName);
 
   // Parallel scan: divide items deterministically across segments
   if (totalSegments !== undefined && totalSegments > 1) {
