@@ -82,6 +82,13 @@ describe('UpdateTable operation', () => {
     })).rejects.toThrow(ValidationException);
   });
 
+  it('rejects GSIUpdate.Update (throughput change) instead of silently no-oping', async () => {
+    await expect(async () => await updateTable(store, {
+      tableName: 'foo',
+      gsiUpdates: [{ Update: { indexName: 'gsi1' } }],
+    })).rejects.toThrow(/not supported.*provisioned throughput/);
+  });
+
   it('rejects exceeding the 20-GSI limit', async () => {
     const updates = Array.from({ length: 21 }, (_, i) => ({
       Create: {

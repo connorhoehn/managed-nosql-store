@@ -72,6 +72,14 @@ export function updateTable(store: ItemStore, input: UpdateTableInput): UpdateTa
       store.addGSI(input.tableName, buildGSISchema(u.Create));
     } else if (u.Delete) {
       store.removeGSI(input.tableName, u.Delete.indexName);
+    } else if (u.Update) {
+      // GSI throughput updates are only meaningful when capacity is enforced.
+      // We don't track WCU/RCU, so accepting silently would be a footgun —
+      // clients would think their throughput change took effect.
+      throw new ValidationException(
+        `GlobalSecondaryIndexUpdate.Update for index '${u.Update.indexName}' is not supported: ` +
+        `this server does not enforce provisioned throughput. Use BillingMode=PAY_PER_REQUEST.`
+      );
     }
   }
 

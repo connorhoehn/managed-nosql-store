@@ -109,7 +109,10 @@ export class RaftClusterServer {
 
   constructor(config: RaftClusterServerConfig) {
     this.httpPort = config.httpPort ?? 8000;
-    this.httpHost = config.httpHost ?? '0.0.0.0';
+    // L-4: default to loopback. Operators wiring this in Docker / K8s pass
+    // '0.0.0.0' explicitly (see main.ts), which is the right place to opt in
+    // to a public bind. Direct library users get the safe default.
+    this.httpHost = config.httpHost ?? '127.0.0.1';
     this.raftNode = new DistributedRaftNode(config.raft);
 
     const envCfg = loadThrottleConfigFromEnv();
@@ -205,8 +208,10 @@ export class RaftClusterServer {
       return;
     }
 
-    const target = req.headers['x-amz-target'] as string | undefined;
-    if (!target) {
+    // M-1: coerce duplicate-header array to first value. See HttpServer.ts.
+    const rawTarget = req.headers['x-amz-target'];
+    const target = Array.isArray(rawTarget) ? rawTarget[0] : rawTarget;
+    if (!target || typeof target !== 'string') {
       res.json(400, { __type: 'MissingAction', message: 'X-Amz-Target required' }, {
         'Content-Type': DDB_CT,
       });
@@ -225,7 +230,12 @@ export class RaftClusterServer {
         });
         return;
       }
-      res.json(400, { __type: 'SerializationException' }, { 'Content-Type': DDB_CT });
+      // M-3: include sanitized parse error. See HttpServer.ts.
+      const detail = err instanceof Error ? err.message : String(err);
+      res.json(400, {
+        __type: 'SerializationException',
+        message: `Invalid JSON body: ${detail.slice(0, 200)}`,
+      }, { 'Content-Type': DDB_CT });
       return;
     }
 

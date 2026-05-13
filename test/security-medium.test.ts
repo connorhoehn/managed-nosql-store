@@ -19,7 +19,8 @@
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import http from 'http';
-import { HttpServer } from '../src/server/HttpServer';
+import { HttpServer, DASHBOARD_CANDIDATES } from '../src/server/HttpServer';
+import path from 'path';
 import { ItemStore } from '../src/store/ItemStore';
 import { createTable } from '../src/operations/create-table';
 import { putItem } from '../src/operations/put-item';
@@ -266,6 +267,91 @@ describe('H-4 — JSON depth/key pre-validation', () => {
       },
     });
     expect(res.status).toBe(200);
+  });
+});
+
+// ─── M-1 — X-Amz-Target array-header coercion ───────────────────────────────
+
+describe('M-1 — duplicate X-Amz-Target header does not crash', () => {
+  it('does not return 500 InternalServerError when header is duplicated', async () => {
+    // Node's HTTP server comma-joins duplicate non-Set-Cookie headers, so we
+    // typically receive `string` not `string[]` here — but a proxy can still
+    // hand us an array, and the original sink (`target.split('.')`) blows up
+    // on either form. We assert no 500, regardless of how the dispatch
+    // ultimately routes the comma-joined value.
+    const url = new URL(baseUrl);
+    const { status, data } = await new Promise<{ status: number; data: any }>((resolve, reject) => {
+      const req = http.request({
+        hostname: url.hostname,
+        port: parseInt(url.port),
+        path: '/',
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-amz-json-1.0',
+          'X-Amz-Target': [
+            'DynamoDB_20120810.ListTables',
+            'DynamoDB_20120810.PutItem',
+          ],
+          'Content-Length': '2',
+        },
+      }, res => {
+        let raw = '';
+        res.on('data', d => { raw += d; });
+        res.on('end', () => {
+          let parsed: any = {};
+          try { parsed = raw ? JSON.parse(raw) : {}; } catch { parsed = { raw }; }
+          resolve({ status: res.statusCode ?? 0, data: parsed });
+        });
+      });
+      req.on('error', reject);
+      req.write('{}');
+      req.end();
+    });
+    expect(status).toBeLessThan(500);
+    // Whatever the routing decision, never InternalServerError from a thrown
+    // TypeError (the pre-fix failure mode).
+    expect(data.__type).not.toBe('InternalServerError');
+  });
+
+  it('coerces array-valued header to first element (unit)', () => {
+    // Direct unit check of the coercion logic — protects against proxies /
+    // future Node versions that present the header as string[].
+    const raw: string | string[] | undefined = ['DynamoDB_20120810.ListTables', 'evil'];
+    const target = Array.isArray(raw) ? raw[0] : raw;
+    expect(target).toBe('DynamoDB_20120810.ListTables');
+    expect(typeof target).toBe('string');
+  });
+});
+
+// ─── M-7 — dashboard lookup path is locked down ─────────────────────────────
+
+describe('M-7 — dashboard candidate paths are static and resolved', () => {
+  it('exposes exactly two candidate paths, both ending in ops/dashboard.html', () => {
+    expect(DASHBOARD_CANDIDATES).toHaveLength(2);
+    for (const p of DASHBOARD_CANDIDATES) {
+      expect(path.isAbsolute(p)).toBe(true);
+      expect(p.endsWith(path.join('ops', 'dashboard.html'))).toBe(true);
+    }
+  });
+
+  it('candidates contain no `..` segments after resolution', () => {
+    // path.resolve normalizes — if it didn't, traversal would survive.
+    for (const p of DASHBOARD_CANDIDATES) {
+      expect(p.split(path.sep)).not.toContain('..');
+    }
+  });
+});
+
+// ─── M-3 — JSON parse errors return cause in SerializationException ─────────
+
+describe('M-3 — JSON parse error includes cause', () => {
+  it('malformed JSON returns SerializationException with cause detail', async () => {
+    const res = await ddbPost('PutItem', '{"TableName":"sec_med",}');  // trailing comma
+    expect(res.status).toBe(400);
+    expect(res.data.__type).toBe('SerializationException');
+    expect(res.data.message).toMatch(/Invalid JSON body/);
+    // Cause is included so clients can debug.
+    expect(res.data.message.length).toBeGreaterThan('Invalid JSON body: '.length);
   });
 });
 

@@ -23,6 +23,16 @@ const port = parseInt(process.env['PORT'] ?? '8000', 10);
 const host = process.env['HOST'] ?? '0.0.0.0';
 const nodeId = process.env['NODE_ID'];
 
+// L-4: surface when we're binding publicly. The default is 0.0.0.0 because
+// containers need to be reachable from outside — but in dev, an operator
+// running `npm start` on a laptop probably doesn't want that.
+if (host === '0.0.0.0') {
+  process.stdout.write(
+    `WARN: HTTP API binding on 0.0.0.0 (all interfaces) without authentication. ` +
+    `Set HOST=127.0.0.1 for local-only access.\n`
+  );
+}
+
 async function main() {
   if (nodeId) {
     // ─── Clustered mode: Raft consensus ───────────────────────────────────

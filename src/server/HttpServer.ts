@@ -110,6 +110,16 @@ const TARGET_TO_OP: Record<string, OperationName> = {
 /** DDB SDKs read `__type` from the JSON body regardless of HTTP status. */
 const DDB_CT = 'application/x-amz-json-1.0';
 
+/**
+ * M-7: dashboard HTML lookup paths. Resolved once at module load against
+ * `__dirname`, never per-request. Exposed for test assertions; do not derive
+ * from request input.
+ */
+export const DASHBOARD_CANDIDATES: readonly string[] = Object.freeze([
+  path.resolve(__dirname, '../../ops/dashboard.html'),
+  path.resolve(__dirname, '../../../ops/dashboard.html'),
+]);
+
 export class HttpServer {
   private readonly admission: AdmissionHttpServer;
   private store: ItemStore;
@@ -240,8 +250,11 @@ export class HttpServer {
       return;
     }
 
-    const target = req.headers['x-amz-target'] as string | undefined;
-    if (!target) {
+    // M-1: Node returns string[] when the client sends the header twice.
+    // Coerce to the first value (matches DDB's API-gateway behavior).
+    const rawTarget = req.headers['x-amz-target'];
+    const target = Array.isArray(rawTarget) ? rawTarget[0] : rawTarget;
+    if (!target || typeof target !== 'string') {
       res.json(400, { __type: 'MissingAction', message: 'X-Amz-Target header required' }, {
         'Content-Type': DDB_CT,
       });
@@ -264,9 +277,13 @@ export class HttpServer {
         });
         return;
       }
-      res.json(400, { __type: 'SerializationException', message: 'Invalid JSON body' }, {
-        'Content-Type': DDB_CT,
-      });
+      // M-3: include sanitized parse error so clients debugging sigv4 /
+      // wire-format mistakes see the cause. Truncate to bound info leak.
+      const detail = err instanceof Error ? err.message : String(err);
+      res.json(400, {
+        __type: 'SerializationException',
+        message: `Invalid JSON body: ${detail.slice(0, 200)}`,
+      }, { 'Content-Type': DDB_CT });
       return;
     }
 
@@ -319,12 +336,11 @@ export class HttpServer {
   }
 
   private serveDashboard(res: AdmissionResponse): void {
-    // Try ops/ relative to project root, then fall back to dist/
-    const candidates = [
-      path.join(__dirname, '../../ops/dashboard.html'),
-      path.join(__dirname, '../../../ops/dashboard.html'),
-    ];
-    for (const p of candidates) {
+    // M-7: the candidate paths must be static constants derived only from
+    // __dirname, never from req.url or any user input. If you ever need a
+    // configurable dashboard root, validate the resolved path stays inside
+    // an expected base directory via `path.relative` + startsWith check.
+    for (const p of DASHBOARD_CANDIDATES) {
       if (fs.existsSync(p)) {
         res.raw(200, fs.readFileSync(p, 'utf8'), { 'Content-Type': 'text/html; charset=utf-8' });
         return;
