@@ -54,7 +54,7 @@ import {
 } from './glue';
 import { assertJsonDepthAndKeys } from './validation';
 import { ValidationException } from '../errors';
-import { CapacityManager } from '../capacity';
+import { CapacityManager, calculateItemSizeBytes } from '../capacity';
 import { GlobalTableManager } from '../cluster/GlobalTables';
 import { CrossPartitionTransactionCoordinator } from '../cluster/CrossPartitionTransaction';
 
@@ -372,7 +372,12 @@ export class HttpServer {
     const tableNames = await this.store.listTables();
     for (const name of tableNames) {
       const items = await this.store.scan(name);
-      const bytes = JSON.stringify(items).length;
+      // Use the same sizer as the capacity path (`calculateItemSizeBytes`)
+      // so dashboard table-size and ConsumedCapacity reports agree. The
+      // previous `JSON.stringify(items).length` over-counts due to JSON
+      // overhead (`{`, `}`, `"`, `:`, `,`, attribute-type wrappers).
+      let bytes = 0;
+      for (const item of items) bytes += calculateItemSizeBytes(item);
       this.metrics.setTableStats(name, items.length, bytes);
     }
   }

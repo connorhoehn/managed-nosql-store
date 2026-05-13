@@ -182,6 +182,72 @@ describe('TransactWriteItems — 2× multiplier + GSI cost', () => {
   });
 });
 
+describe('Query/Scan — capacity charged on pre-Filter slice (DDB parity)', () => {
+  it('Scan with a filter rejecting every item still costs the full scanned RCU', async () => {
+    // Seed three items.
+    for (const id of ['s1', 's2', 's3']) {
+      await ddbPost('PutItem', { TableName: 'plain', Item: { pk: { S: id }, kind: { S: 'k' } } });
+    }
+    const res = await ddbPost('Scan', {
+      TableName: 'plain',
+      FilterExpression: 'kind = :nope',
+      ExpressionAttributeValues: { ':nope': { S: 'NEVER-MATCHES' } },
+      ReturnConsumedCapacity: 'TOTAL',
+    });
+    expect(res.status).toBe(200);
+    expect(res.data.Items).toHaveLength(0);
+    // Pre-filter capacity must be non-zero even though zero items were returned.
+    expect(res.data.ConsumedCapacity.CapacityUnits).toBeGreaterThan(0);
+  });
+});
+
+describe('UpdateItem — capacity charged on max(pre, post)', () => {
+  it('shrinking an item still costs at least the original (larger) RCU', async () => {
+    // Seed a fat item.
+    await ddbPost('PutItem', {
+      TableName: 'plain',
+      Item: { pk: { S: 'shrink' }, big: { S: 'z'.repeat(2000) } },
+    });
+    // Shrink it: REMOVE big and SET small to 1 char.
+    const res = await ddbPost('UpdateItem', {
+      TableName: 'plain',
+      Key: { pk: { S: 'shrink' } },
+      UpdateExpression: 'REMOVE big SET small = :s',
+      ExpressionAttributeValues: { ':s': { S: 'x' } },
+      ReturnConsumedCapacity: 'TOTAL',
+    });
+    expect(res.status).toBe(200);
+    // The pre-image was ~2KB so WCU must be > 1 (would be 1 if we used the
+    // post-image size which is now tiny).
+    expect(res.data.ConsumedCapacity.CapacityUnits).toBeGreaterThan(1);
+  });
+});
+
+describe('PartiQL — ExecuteStatement reports ConsumedCapacity', () => {
+  it('SELECT point-read reports read capacity when ReturnConsumedCapacity=TOTAL', async () => {
+    await ddbPost('PutItem', { TableName: 'plain', Item: { pk: { S: 'pq1' }, data: { S: 'x'.repeat(500) } } });
+    const res = await ddbPost('ExecuteStatement', {
+      Statement: `SELECT * FROM plain WHERE pk = ?`,
+      Parameters: [{ S: 'pq1' }],
+      ReturnConsumedCapacity: 'TOTAL',
+    });
+    expect(res.status).toBe(200);
+    expect(res.data.ConsumedCapacity).toBeDefined();
+    expect(res.data.ConsumedCapacity.TableName).toBe('plain');
+    expect(res.data.ConsumedCapacity.CapacityUnits).toBeGreaterThan(0);
+  });
+
+  it('INSERT reports write capacity', async () => {
+    const res = await ddbPost('ExecuteStatement', {
+      Statement: `INSERT INTO plain VALUE {'pk': 'pq2', 'data': 'small'}`,
+      ReturnConsumedCapacity: 'TOTAL',
+    });
+    expect(res.status).toBe(200);
+    expect(res.data.ConsumedCapacity).toBeDefined();
+    expect(res.data.ConsumedCapacity.WriteCapacityUnits).toBeGreaterThan(0);
+  });
+});
+
 describe('TransactGetItems — 2× multiplier', () => {
   it('reports 2× the equivalent strongly-consistent GetItem RCU', async () => {
     // Seed.

@@ -124,6 +124,10 @@ export function scan(store: ItemStore, input: ScanInput): ScanOutput {
     if (last) lastEvaluatedKey = store.extractKey(tableName, last);
   }
 
+  // Pre-FilterExpression slice for capacity accounting. DDB charges RCU on
+  // bytes scanned BEFORE the filter is applied.
+  const preFilterCandidates = candidates.slice();
+
   if (filterExpression) {
     candidates = candidates.filter(item => evaluateCondition(filterExpression, item, ctx));
   }
@@ -142,7 +146,7 @@ export function scan(store: ItemStore, input: ScanInput): ScanOutput {
   const consumedCapacity = buildReadCapacity(
     input.returnConsumedCapacity,
     tableName,
-    candidates,
+    preFilterCandidates,
     !!input.consistentRead,
     input.indexName,
     isGSI,

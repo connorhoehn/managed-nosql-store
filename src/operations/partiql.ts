@@ -13,6 +13,14 @@ import { putItem } from './put-item';
 import { deleteItem } from './delete-item';
 import { updateItem } from './update-item';
 import { ValidationException } from '../errors';
+import {
+  ReturnConsumedCapacity,
+  ConsumedCapacity,
+  buildReadCapacity,
+  buildWriteCapacityWithGSIs,
+  scaleConsumedCapacity,
+  TRANSACTION_MULTIPLIER,
+} from './capacity';
 
 export interface ExecuteStatementInput {
   Statement: string;
@@ -20,28 +28,34 @@ export interface ExecuteStatementInput {
   ConsistentRead?: boolean;
   NextToken?: string;
   Limit?: number;
+  ReturnConsumedCapacity?: ReturnConsumedCapacity;
 }
 
 export interface ExecuteStatementOutput {
   Items?: Item[];
   NextToken?: string;
+  ConsumedCapacity?: ConsumedCapacity;
 }
 
 export interface BatchExecuteStatementInput {
   Statements: Array<{ Statement: string; Parameters?: AttributeValue[] }>;
+  ReturnConsumedCapacity?: ReturnConsumedCapacity;
 }
 
 export interface BatchExecuteStatementOutput {
   Responses: Array<{ Item?: Item; Error?: { Code: string; Message: string } }>;
+  ConsumedCapacity?: ConsumedCapacity[];
 }
 
 export interface ExecuteTransactionInput {
   TransactStatements: Array<{ Statement: string; Parameters?: AttributeValue[] }>;
   ClientRequestToken?: string;
+  ReturnConsumedCapacity?: ReturnConsumedCapacity;
 }
 
 export interface ExecuteTransactionOutput {
   Responses: Array<{ Item?: Item }>;
+  ConsumedCapacity?: ConsumedCapacity[];
 }
 
 type ParsedStatement =
@@ -281,39 +295,45 @@ function buildKeyFromWhere(store: ItemStore, tableName: string, where: WhereClau
  */
 export function executeStatement(store: ItemStore, input: ExecuteStatementInput): ExecuteStatementOutput {
   const parsed = parseStatement(input.Statement, input.Parameters ? [...input.Parameters] : undefined);
+  const rcc = input.ReturnConsumedCapacity;
+  const consistentRead = !!input.ConsistentRead;
+
+  const attachReadCC = (items: Item[]): ExecuteStatementOutput => {
+    const cc = buildReadCapacity(rcc, parsed.tableName, items, consistentRead);
+    return { Items: items, ...(cc ? { ConsumedCapacity: cc } : {}) };
+  };
 
   switch (parsed.type) {
     case 'SELECT': {
       const key = buildKeyFromWhere(store, parsed.tableName, parsed.where);
       const schema = store.getSchema(parsed.tableName);
 
-      // If we have all key parts, do a point read
       const hasHashKey = key[schema.hashKey.name] !== undefined;
       const hasSortKey = !schema.sortKey || key[schema.sortKey.name] !== undefined;
 
       if (hasHashKey && hasSortKey && parsed.where.length <= 2) {
         // Point read (GetItem equivalent)
         const item = store.get(parsed.tableName, key);
-        if (!item) return { Items: [] };
+        if (!item) return attachReadCC([]);
 
         if (parsed.projections[0] === '*') {
-          return { Items: [item] };
+          return attachReadCC([item]);
         }
-        // Apply projections
         const projected: Item = {};
         for (const proj of parsed.projections) {
           if (Object.prototype.hasOwnProperty.call(item, proj)) {
             projected[proj] = item[proj];
           }
         }
-        return { Items: [projected] };
+        // Capacity charged on pre-projection item bytes.
+        const cc = buildReadCapacity(rcc, parsed.tableName, [item], consistentRead);
+        return { Items: [projected], ...(cc ? { ConsumedCapacity: cc } : {}) };
       } else if (hasHashKey) {
         // Query by hash key
         const hashKeyValue = key[schema.hashKey.name];
-        let items = store.queryByHashKey(parsed.tableName, schema.hashKey.name, hashKeyValue);
+        const scanned = store.queryByHashKey(parsed.tableName, schema.hashKey.name, hashKeyValue);
 
-        // Apply additional WHERE filters
-        items = items.filter(item => {
+        let items = scanned.filter(item => {
           for (const clause of parsed.where) {
             if (clause.attribute === schema.hashKey.name) continue;
             const val = item[clause.attribute];
@@ -334,11 +354,13 @@ export function executeStatement(store: ItemStore, input: ExecuteStatementInput)
           });
         }
 
-        return { Items: items };
+        // Capacity charged on the pre-WHERE-filter / pre-projection slice.
+        const cc = buildReadCapacity(rcc, parsed.tableName, scanned, consistentRead);
+        return { Items: items, ...(cc ? { ConsumedCapacity: cc } : {}) };
       } else {
         // Full scan with filter
-        let items = store.scan(parsed.tableName);
-        items = items.filter(item => {
+        const scanned = store.scan(parsed.tableName);
+        let items = scanned.filter(item => {
           for (const clause of parsed.where) {
             const val = item[clause.attribute];
             if (!val || JSON.stringify(val) !== JSON.stringify(clause.value)) return false;
@@ -358,18 +380,21 @@ export function executeStatement(store: ItemStore, input: ExecuteStatementInput)
           });
         }
 
-        return { Items: items };
+        const cc = buildReadCapacity(rcc, parsed.tableName, scanned, consistentRead);
+        return { Items: items, ...(cc ? { ConsumedCapacity: cc } : {}) };
       }
     }
 
     case 'INSERT': {
       putItem(store, { tableName: parsed.tableName, item: parsed.item });
-      return {};
+      const schema = store.getSchema(parsed.tableName);
+      const cc = buildWriteCapacityWithGSIs(rcc, parsed.tableName, parsed.item, schema);
+      return cc ? { ConsumedCapacity: cc } : {};
     }
 
     case 'UPDATE': {
       const key = buildKeyFromWhere(store, parsed.tableName, parsed.where);
-      // Build an UpdateExpression from the SET clauses
+      const preImage = store.get(parsed.tableName, key);
       const exprParts: string[] = [];
       const exprAttrValues: Record<string, AttributeValue> = {};
       parsed.sets.forEach((s, idx) => {
@@ -384,13 +409,23 @@ export function executeStatement(store: ItemStore, input: ExecuteStatementInput)
         updateExpression,
         expressionAttributeValues: exprAttrValues,
       });
-      return {};
+      const postImage = store.get(parsed.tableName, key);
+      const schema = store.getSchema(parsed.tableName);
+      // max(pre, post) — same rule as handleUpdateItem.
+      const preBytes = preImage ? JSON.stringify(preImage).length : 0;
+      const postBytes = postImage ? JSON.stringify(postImage).length : 0;
+      const capacityImage = postBytes >= preBytes ? (postImage ?? key) : (preImage ?? key);
+      const cc = buildWriteCapacityWithGSIs(rcc, parsed.tableName, capacityImage, schema);
+      return cc ? { ConsumedCapacity: cc } : {};
     }
 
     case 'DELETE': {
       const key = buildKeyFromWhere(store, parsed.tableName, parsed.where);
+      const existing = store.get(parsed.tableName, key);
       deleteItem(store, { tableName: parsed.tableName, key });
-      return {};
+      const schema = store.getSchema(parsed.tableName);
+      const cc = buildWriteCapacityWithGSIs(rcc, parsed.tableName, existing ?? key, schema);
+      return cc ? { ConsumedCapacity: cc } : {};
     }
   }
 }
@@ -400,44 +435,84 @@ export function executeStatement(store: ItemStore, input: ExecuteStatementInput)
  */
 export function batchExecuteStatement(store: ItemStore, input: BatchExecuteStatementInput): BatchExecuteStatementOutput {
   const responses: Array<{ Item?: Item; Error?: { Code: string; Message: string } }> = [];
+  const consumedCapacity: ConsumedCapacity[] = [];
+  const rcc = input.ReturnConsumedCapacity;
 
   for (const stmt of input.Statements) {
     try {
-      const result = executeStatement(store, { Statement: stmt.Statement, Parameters: stmt.Parameters });
+      const result = executeStatement(store, {
+        Statement: stmt.Statement,
+        Parameters: stmt.Parameters,
+        ReturnConsumedCapacity: rcc,
+      });
       if (result.Items && result.Items.length > 0) {
         responses.push({ Item: result.Items[0] });
       } else {
         responses.push({});
       }
+      if (result.ConsumedCapacity) consumedCapacity.push(result.ConsumedCapacity);
     } catch (err) {
       const error = err as Error;
       responses.push({ Error: { Code: error.name || 'ValidationException', Message: error.message } });
     }
   }
 
-  return { Responses: responses };
+  return {
+    Responses: responses,
+    ...(rcc && rcc !== 'NONE' && consumedCapacity.length > 0 ? { ConsumedCapacity: consumedCapacity } : {}),
+  };
 }
 
 /**
  * Execute a transaction of PartiQL statements.
+ *
+ * Per DDB, transactional PartiQL ops consume 2× the capacity of an
+ * equivalent non-transactional statement. Aggregation is per-table.
  */
 export function executeTransaction(store: ItemStore, input: ExecuteTransactionInput): ExecuteTransactionOutput {
   const responses: Array<{ Item?: Item }> = [];
+  const rcc = input.ReturnConsumedCapacity;
 
   // First pass: validate all statements parse correctly
-  const parsed = input.TransactStatements.map(stmt =>
-    parseStatement(stmt.Statement, stmt.Parameters ? [...stmt.Parameters] : undefined)
-  );
-
-  // Execute all statements (in local mode, atomicity is trivial since everything is synchronous)
+  parseStatement(input.TransactStatements[0]?.Statement ?? '', undefined);
   for (const stmt of input.TransactStatements) {
-    const result = executeStatement(store, { Statement: stmt.Statement, Parameters: stmt.Parameters });
+    parseStatement(stmt.Statement, stmt.Parameters ? [...stmt.Parameters] : undefined);
+  }
+
+  // Aggregate ConsumedCapacity per table across all statements, then apply
+  // the 2× transaction multiplier.
+  const perTable = new Map<string, ConsumedCapacity>();
+  for (const stmt of input.TransactStatements) {
+    const result = executeStatement(store, {
+      Statement: stmt.Statement,
+      Parameters: stmt.Parameters,
+      ReturnConsumedCapacity: rcc,
+    });
     if (result.Items && result.Items.length > 0) {
       responses.push({ Item: result.Items[0] });
     } else {
       responses.push({});
     }
+    if (result.ConsumedCapacity) {
+      const existing = perTable.get(result.ConsumedCapacity.TableName);
+      if (!existing) {
+        perTable.set(result.ConsumedCapacity.TableName, { ...result.ConsumedCapacity });
+      } else {
+        existing.CapacityUnits = (existing.CapacityUnits ?? 0) + (result.ConsumedCapacity.CapacityUnits ?? 0);
+        existing.ReadCapacityUnits = (existing.ReadCapacityUnits ?? 0) + (result.ConsumedCapacity.ReadCapacityUnits ?? 0);
+        existing.WriteCapacityUnits = (existing.WriteCapacityUnits ?? 0) + (result.ConsumedCapacity.WriteCapacityUnits ?? 0);
+      }
+    }
   }
 
-  return { Responses: responses };
+  const scaled: ConsumedCapacity[] = [];
+  for (const cc of perTable.values()) {
+    const s = scaleConsumedCapacity(cc, TRANSACTION_MULTIPLIER);
+    if (s) scaled.push(s);
+  }
+
+  return {
+    Responses: responses,
+    ...(rcc && rcc !== 'NONE' && scaled.length > 0 ? { ConsumedCapacity: scaled } : {}),
+  };
 }

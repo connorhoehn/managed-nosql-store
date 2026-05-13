@@ -296,14 +296,15 @@ async function handleUpdateItem(store: ItemStore, body: Record<string, unknown>,
   const key = b.Key as Key;
   const returnConsumedCapacity: ReturnConsumedCapacity | undefined = b.ReturnConsumedCapacity;
 
-  // For UpdateItem, we consume capacity BEFORE the write to enforce throttling.
-  // We use the existing item size as a conservative estimate (DynamoDB charges
-  // the larger of old/new item size, but we must reject before mutating).
+  // Capture pre-image for capacity accounting BEFORE the update mutates
+  // the store. DDB charges UpdateItem WCU on max(pre, post) — we honor
+  // that by computing capacity against whichever item has the larger
+  // byte footprint (and therefore the larger GSI-projection cost).
+  const preImage = store.get(tableName, key);
+
   if (capacityManager) {
     const pk = extractPartitionKeyString(store, tableName, key);
-    const existingItem = store.get(tableName, key);
-    const sizeBytes = calculateItemSizeBytes(existingItem);
-    capacityManager.consumeWrite(tableName, pk, sizeBytes);
+    capacityManager.consumeWrite(tableName, pk, calculateItemSizeBytes(preImage));
   }
 
   const out = await updateItem(store, {
@@ -316,15 +317,20 @@ async function handleUpdateItem(store: ItemStore, body: Record<string, unknown>,
     expressionAttributeValues: b.ExpressionAttributeValues,
   });
 
-  // Read the updated item from the store to calculate actual WCU for reporting
   const updatedItem = store.get(tableName, key);
-  const sizeBytes = calculateItemSizeBytes(updatedItem);
 
   const resp: Record<string, unknown> = {};
   if (out.attributes) resp['Attributes'] = out.attributes;
 
   const schema = store.getSchema(tableName);
-  const cc = buildWriteCapacityWithGSIs(returnConsumedCapacity, tableName, updatedItem ?? key, schema);
+  // Pick whichever image is larger so the GSI-projection cost is computed
+  // against the heavier one. If GSI key membership differs between pre and
+  // post, the heavier image carries the heavier projection — close to the
+  // DDB rule of charging on the larger-side reorganization.
+  const preBytes = calculateItemSizeBytes(preImage);
+  const postBytes = calculateItemSizeBytes(updatedItem);
+  const capacityImage = postBytes >= preBytes ? (updatedItem ?? key) : (preImage ?? key);
+  const cc = buildWriteCapacityWithGSIs(returnConsumedCapacity, tableName, capacityImage, schema);
   if (cc) resp['ConsumedCapacity'] = cc;
 
   const icm = buildItemCollectionMetrics(store, tableName, key, b.ReturnItemCollectionMetrics);
@@ -1074,6 +1080,7 @@ async function handleExecuteStatement(store: ItemStore, body: Record<string, unk
     ConsistentRead: b.ConsistentRead,
     NextToken: b.NextToken,
     Limit: b.Limit,
+    ReturnConsumedCapacity: b.ReturnConsumedCapacity,
   });
 }
 
@@ -1082,7 +1089,10 @@ async function handleBatchExecuteStatement(store: ItemStore, body: Record<string
   if (!Array.isArray(b.Statements)) {
     throw new ValidationException('Statements must be an array');
   }
-  return batchExecuteStatement(store, { Statements: b.Statements });
+  return batchExecuteStatement(store, {
+    Statements: b.Statements,
+    ReturnConsumedCapacity: b.ReturnConsumedCapacity,
+  });
 }
 
 async function handleExecuteTransaction(store: ItemStore, body: Record<string, unknown>): Promise<object> {
@@ -1093,6 +1103,7 @@ async function handleExecuteTransaction(store: ItemStore, body: Record<string, u
   return executeTransaction(store, {
     TransactStatements: b.TransactStatements,
     ClientRequestToken: b.ClientRequestToken,
+    ReturnConsumedCapacity: b.ReturnConsumedCapacity,
   });
 }
 

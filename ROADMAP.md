@@ -17,14 +17,11 @@ Roughly ordered by priority (top items unblock real users; bottom items are nice
 ### Open
 
 #### Compute `ConsumedCapacity`
-- **Today:** `ReturnConsumedCapacity` is plumbed through every op. Single-item ops emit accurate values via `buildWriteCapacityWithGSIs` / `buildReadCapacity`. BatchWriteItem, TransactWriteItems, TransactGetItems now also charge GSI cost and apply the 2× DDB transaction multiplier (`scaleConsumedCapacity` + `TRANSACTION_MULTIPLIER`). Pinned with 8 wire-level assertions in `test/consumed-capacity-fixes.test.ts`.
+- **Status: substantially closed.** `ReturnConsumedCapacity` is plumbed through every op including PartiQL. Single-item ops, BatchWriteItem, TransactWriteItems, and TransactGetItems all charge GSI cost. Transact ops apply the 2× DDB multiplier (`scaleConsumedCapacity` + `TRANSACTION_MULTIPLIER`). UpdateItem charges on `max(pre, post)`. Query/Scan charge on pre-FilterExpression scanned bytes. PartiQL Execute / BatchExecute / ExecuteTransaction emit `ConsumedCapacity` matching DDB shape. `HttpServer.refreshTableStats` uses the same `calculateItemSizeBytes` as the capacity path. 12 wire-level assertions in `test/consumed-capacity-fixes.test.ts`.
 - **Still open:**
-  1. **TransactWriteItems Update path** charges a flat 1 WCU placeholder — needs pre/post image + `buildWriteCapacityWithGSIs` for accurate cost.
-  2. **UpdateItem** charges `updatedItem ?? key` size; DDB charges `max(pre, post)`. Pre-image needs to be plumbed.
-  3. **PartiQL** (`ExecuteStatement` / `BatchExecuteStatement` / `ExecuteTransaction`) emits no `ConsumedCapacity` at all.
-  4. **Query/Scan** computes capacity from post-`FilterExpression` items; DDB charges on pre-filter scanned bytes.
-  5. **`refreshTableStats` sizer divergence:** uses `JSON.stringify(items).length` instead of `calculateItemSizeBytes` — dashboard table-size and capacity reports disagree.
-- **Effort to fully close:** ~3-4 days remaining. Validation via golden-file tests against AWS SDK + dynamodb-local fixture.
+  1. **TransactWriteItems `Update` leg** charges a flat 1 WCU placeholder (Put goes through `buildWriteCapacityWithGSIs` correctly, but Update doesn't yet plumb its own pre/post image into the capacity calculation). Lower impact than the others because txns of pure-Update items are rare.
+  2. **Validation:** golden-file tests against AWS SDK + dynamodb-local fixture would catch off-by-one rounding bugs in the WCU/RCU edge cases.
+- **Effort to fully close:** ~½ day for the Update leg, ~1 day for the golden-file suite.
 
 #### Honest `TransactWriteItems` rollback semantics
 - **Today:** two-phase condition-check-then-apply. Condition failures roll the whole txn back (pre-flight phase). There's no rollback once phase-2 begins; a mid-write throw leaves writes partially applied.

@@ -140,6 +140,11 @@ export function query(store: ItemStore, input: QueryInput): QueryOutput {
     if (last) lastEvaluatedKey = buildLastEvaluatedKey(store, tableName, schema, last, isGSI ? input.indexName : undefined);
   }
 
+  // Capture the pre-FilterExpression slice for capacity accounting. DDB
+  // charges RCU on bytes scanned BEFORE the filter is applied — a Query
+  // that scans 1 MB and returns 0 items still costs the full 1 MB read.
+  const preFilterCandidates = candidates.slice();
+
   if (filterExpression) {
     candidates = candidates.filter(item => evaluateCondition(filterExpression, item, ctx));
   }
@@ -180,10 +185,11 @@ export function query(store: ItemStore, input: QueryInput): QueryOutput {
   validateSelect(input.select, input.projectionExpression, !!input.indexName);
 
   const items = input.select === 'COUNT' ? [] : candidates;
+  // Capacity charged on pre-filter scanned bytes (matches DDB).
   const consumedCapacity = buildReadCapacity(
     input.returnConsumedCapacity,
     tableName,
-    candidates,
+    preFilterCandidates,
     !!input.consistentRead,
     input.indexName,
     isGSI,
