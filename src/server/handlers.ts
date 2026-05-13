@@ -39,7 +39,6 @@ import {
   TRANSACTION_MULTIPLIER,
 } from '../operations/capacity';
 import { executeStatement, batchExecuteStatement, executeTransaction } from '../operations/partiql';
-import { GlobalTableManager, GlobalTablesError } from '../cluster/GlobalTables';
 import { CrossPartitionTransactionCoordinator } from '../cluster/CrossPartitionTransaction';
 
 // ─── Operation Timeout ─────────────────────────────────────────────────────────
@@ -100,9 +99,6 @@ function mapError(err: unknown): { status: number; body: object } {
   if (err instanceof ValidationException) {
     return { status: 400, body: { __type: 'ValidationException', message: (err as Error).message } };
   }
-  if (err instanceof GlobalTablesError) {
-    return { status: 400, body: { __type: (err as GlobalTablesError).code, message: (err as Error).message } };
-  }
   // L-1: log the real error server-side; return a generic message to the
   // client. `String(err)` previously leaked internal class names / stack
   // fragments for any unmapped throw, which is mild info disclosure.
@@ -114,7 +110,6 @@ function mapError(err: unknown): { status: number; body: object } {
 
 export interface DispatchContext {
   capacityManager?: CapacityManager;
-  globalTableManager?: GlobalTableManager;
   crossPartitionCoordinator?: CrossPartitionTransactionCoordinator;
 }
 
@@ -1116,111 +1111,6 @@ async function handleExecuteTransaction(store: ItemStore, body: Record<string, u
   });
 }
 
-// ─── Global Tables Handlers ─────────────────────────────────────────────────
-
-async function handleCreateGlobalTable(_store: ItemStore, body: Record<string, unknown>, _capacityManager?: CapacityManager, ctx?: DispatchContext): Promise<object> {
-  const b = body as any;
-  if (!ctx?.globalTableManager) {
-    throw new ValidationException('Global Tables not configured on this server');
-  }
-  if (typeof b.GlobalTableName !== 'string' || b.GlobalTableName.length === 0) {
-    throw new ValidationException('GlobalTableName must be a non-empty string');
-  }
-  if (!Array.isArray(b.ReplicationGroup) || b.ReplicationGroup.length === 0) {
-    throw new ValidationException('ReplicationGroup must be a non-empty array');
-  }
-  const description = await ctx.globalTableManager.createGlobalTable({
-    globalTableName: b.GlobalTableName,
-    replicationGroup: b.ReplicationGroup.map((r: any) => ({ regionName: r.RegionName })),
-  });
-  return {
-    GlobalTableDescription: {
-      GlobalTableName: description.globalTableName,
-      GlobalTableStatus: description.globalTableStatus,
-      ReplicationGroup: description.replicationGroup.map(r => ({
-        RegionName: r.regionName,
-        ReplicaStatus: r.replicaStatus,
-      })),
-      CreationDateTime: description.creationDateTime / 1000,
-    },
-  };
-}
-
-async function handleUpdateGlobalTable(_store: ItemStore, body: Record<string, unknown>, _capacityManager?: CapacityManager, ctx?: DispatchContext): Promise<object> {
-  const b = body as any;
-  if (!ctx?.globalTableManager) {
-    throw new ValidationException('Global Tables not configured on this server');
-  }
-  if (typeof b.GlobalTableName !== 'string' || b.GlobalTableName.length === 0) {
-    throw new ValidationException('GlobalTableName must be a non-empty string');
-  }
-  if (!Array.isArray(b.ReplicaUpdates) || b.ReplicaUpdates.length === 0) {
-    throw new ValidationException('ReplicaUpdates must be a non-empty array');
-  }
-  const replicaUpdates = b.ReplicaUpdates.map((u: any) => {
-    if (u.Create) return { Create: { regionName: u.Create.RegionName } };
-    if (u.Delete) return { Delete: { regionName: u.Delete.RegionName } };
-    throw new ValidationException('ReplicaUpdate must contain Create or Delete');
-  });
-  const description = await ctx.globalTableManager.updateGlobalTable({
-    globalTableName: b.GlobalTableName,
-    replicaUpdates,
-  });
-  return {
-    GlobalTableDescription: {
-      GlobalTableName: description.globalTableName,
-      GlobalTableStatus: description.globalTableStatus,
-      ReplicationGroup: description.replicationGroup.map(r => ({
-        RegionName: r.regionName,
-        ReplicaStatus: r.replicaStatus,
-      })),
-      CreationDateTime: description.creationDateTime / 1000,
-    },
-  };
-}
-
-async function handleDescribeGlobalTable(_store: ItemStore, body: Record<string, unknown>, _capacityManager?: CapacityManager, ctx?: DispatchContext): Promise<object> {
-  const b = body as any;
-  if (!ctx?.globalTableManager) {
-    throw new ValidationException('Global Tables not configured on this server');
-  }
-  if (typeof b.GlobalTableName !== 'string' || b.GlobalTableName.length === 0) {
-    throw new ValidationException('GlobalTableName must be a non-empty string');
-  }
-  const description = ctx.globalTableManager.describeGlobalTable(b.GlobalTableName);
-  return {
-    GlobalTableDescription: {
-      GlobalTableName: description.globalTableName,
-      GlobalTableStatus: description.globalTableStatus,
-      ReplicationGroup: description.replicationGroup.map(r => ({
-        RegionName: r.regionName,
-        ReplicaStatus: r.replicaStatus,
-      })),
-      CreationDateTime: description.creationDateTime / 1000,
-    },
-  };
-}
-
-async function handleListGlobalTables(_store: ItemStore, body: Record<string, unknown>, _capacityManager?: CapacityManager, ctx?: DispatchContext): Promise<object> {
-  if (!ctx?.globalTableManager) {
-    throw new ValidationException('Global Tables not configured on this server');
-  }
-  const b = body as any;
-  const tables = ctx.globalTableManager.listGlobalTables();
-  let result = tables.map(t => ({
-    GlobalTableName: t.globalTableName,
-    ReplicationGroup: t.replicationGroup.map(r => ({ RegionName: r.regionName })),
-  }));
-  // Support optional RegionName filter and Limit
-  if (b.RegionName) {
-    result = result.filter(t => t.ReplicationGroup.some((r: any) => r.RegionName === b.RegionName));
-  }
-  if (b.Limit && typeof b.Limit === 'number') {
-    result = result.slice(0, b.Limit);
-  }
-  return { GlobalTables: result };
-}
-
 
 async function handleDescribeEndpoints(_store: ItemStore, _body: Record<string, unknown>): Promise<object> {
   return {
@@ -1349,10 +1239,6 @@ const HANDLERS: Record<string, Handler> = {
   ExecuteStatement: handleExecuteStatement,
   BatchExecuteStatement: handleBatchExecuteStatement,
   ExecuteTransaction: handleExecuteTransaction,
-  CreateGlobalTable: handleCreateGlobalTable,
-  UpdateGlobalTable: handleUpdateGlobalTable,
-  DescribeGlobalTable: handleDescribeGlobalTable,
-  ListGlobalTables: handleListGlobalTables,
   DescribeEndpoints: handleDescribeEndpoints,
   DescribeLimits: handleDescribeLimits,
   DescribeContributorInsights: handleDescribeContributorInsights,

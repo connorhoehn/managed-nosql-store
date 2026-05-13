@@ -1,21 +1,28 @@
 /**
- * Global Tables — cross-region replication with per-attribute LWW conflict resolution.
+ * Global Tables — programmatic primitives for cross-region replication.
  *
- * Architecture:
- *   - Each "region" is a separate cluster with its own DurableItemStore.
- *   - GlobalTableManager orchestrates the DynamoDB Global Tables API surface
- *     (CreateGlobalTable, UpdateGlobalTable, DescribeGlobalTable).
- *   - GlobalTableReplicator handles the actual replication for one table:
- *       - Subscribes to the local ChangeFeed via distributed-core's CrossDCReplicator.
- *       - Ships mutations to remote regions via a caller-supplied transport.
- *       - Applies inbound remote mutations with per-attribute LWW merge.
- *   - Conflict resolution uses LWWRegister from distributed-core with
- *     (HLC timestamp, regionId) tiebreak. Concurrent writes from 2+ regions
- *     deterministically converge to the same final state on all replicas.
+ * This module ships two **library** building blocks:
  *
- * The replication is asynchronous (active-active). Each region independently
- * accepts writes, assigns HLC timestamps, publishes to the local ChangeFeed,
- * and the CrossDCReplicator streams those mutations to all peer regions.
+ *   - `ItemLWWState` — per-attribute last-writer-wins conflict resolution
+ *     on top of distributed-core's `LWWRegister`. Deterministic convergence
+ *     under concurrent writes from 2+ regions; verified by `test/global-tables-replication.test.ts`.
+ *
+ *   - `GlobalTableReplicator` — wires distributed-core's `CrossDCReplicator`
+ *     + `InMemoryChangeFeed` + `HybridLogicalClock` for one table. The
+ *     caller supplies a `ReplicationTransport` (HTTP, gRPC, WebSocket, …);
+ *     this module does not ship one.
+ *
+ * **No DynamoDB Global Tables admin wire surface is exposed.** The DDB
+ * `CreateGlobalTable` / `UpdateGlobalTable` / `DescribeGlobalTable` /
+ * `ListGlobalTables` ops are out of scope per ROADMAP — operators wiring a
+ * real cross-DC deployment plug these primitives into their own control
+ * plane. See `docs/cluster-replication-design.md` and the cluster README
+ * for the consumer pattern.
+ *
+ * Conflict resolution uses the upstream `(HLC timestamp, regionId)` tiebreak.
+ * The replication is asynchronous (active-active): each region independently
+ * accepts writes, stamps them with an HLC, publishes to the local ChangeFeed,
+ * and the `CrossDCReplicator` streams those mutations to all peer regions.
  */
 
 import { HybridLogicalClock, CrossDCReplicator, InMemoryCrossDCCursorStore, InMemoryChangeFeed } from 'distributed-core';
@@ -271,10 +278,25 @@ export class GlobalTableReplicator {
         originClusterId: originRegion,
       });
     } else if (mutation.type === 'delete') {
-      // Delete wins — apply tombstone.
-      const key = parseItemKey(mutation.key);
-      if (key) {
+      // Delete wins — apply tombstone. The store.delete call needs a schema-
+      // aware `Key` object, but the inbound mutation only carries an opaque
+      // string key. Reconstruct via `previousValue`: a delete mutation MUST
+      // carry the prior item, and the store's schema lets us pluck the key
+      // attributes off it. Without `previousValue` we can't safely apply
+      // the delete — log loudly and skip rather than silently no-op.
+      const prev = mutation.previousValue;
+      if (prev) {
+        const schema = this.store.getSchema(this.config.tableName);
+        const key: Key = { [schema.hashKey.name]: prev[schema.hashKey.name] };
+        if (schema.sortKey) key[schema.sortKey.name] = prev[schema.sortKey.name];
         await this.store.delete(this.config.tableName, key);
+      } else {
+        process.stderr.write(
+          `[GlobalTableReplicator] WARN: skipped cross-region delete for ` +
+          `${this.config.tableName}/${mutation.key} — mutation lacked previousValue; ` +
+          `the source region's ChangeFeed must include the deleted item for ` +
+          `cross-region tombstones to apply.\n`
+        );
       }
       this.itemStates.delete(mutation.key);
 
@@ -331,261 +353,3 @@ export class GlobalTableReplicator {
   }
 }
 
-// ─── Global Table Manager (DynamoDB API surface) ────────────────────────────
-
-export type GlobalTableStatus = 'CREATING' | 'ACTIVE' | 'DELETING' | 'UPDATING';
-export type ReplicaStatus = 'CREATING' | 'ACTIVE' | 'DELETING';
-
-export interface ReplicaDescription {
-  regionName: string;
-  replicaStatus: ReplicaStatus;
-}
-
-export interface GlobalTableDescription {
-  globalTableName: string;
-  globalTableStatus: GlobalTableStatus;
-  replicationGroup: ReplicaDescription[];
-  creationDateTime: number;
-}
-
-export interface CreateGlobalTableInput {
-  globalTableName: string;
-  replicationGroup: Array<{ regionName: string }>;
-}
-
-export interface UpdateGlobalTableInput {
-  globalTableName: string;
-  replicaUpdates: Array<
-    | { Create: { regionName: string } }
-    | { Delete: { regionName: string } }
-  >;
-}
-
-/**
- * GlobalTableManager — manages the lifecycle of Global Tables.
- *
- * Implements the DynamoDB Global Tables API:
- *   - CreateGlobalTable
- *   - UpdateGlobalTable (add/remove replicas)
- *   - DescribeGlobalTable
- *   - ListGlobalTables
- *
- * Each global table maps to one GlobalTableReplicator per region.
- */
-export class GlobalTableManager {
-  private tables: Map<string, GlobalTableDescription> = new Map();
-  private replicators: Map<string, GlobalTableReplicator> = new Map(); // tableName -> replicator
-  private localRegionId: string;
-  private store: DurableItemStore;
-  private transport: ReplicationTransport;
-  private replicatorFactory?: (config: GlobalTableConfig) => GlobalTableReplicator;
-
-  constructor(options: {
-    localRegionId: string;
-    store: DurableItemStore;
-    transport: ReplicationTransport;
-    /** Override replicator construction (for testing). */
-    replicatorFactory?: (config: GlobalTableConfig) => GlobalTableReplicator;
-  }) {
-    this.localRegionId = options.localRegionId;
-    this.store = options.store;
-    this.transport = options.transport;
-    this.replicatorFactory = options.replicatorFactory;
-  }
-
-  /**
-   * CreateGlobalTable — creates a new global table with the specified replicas.
-   */
-  async createGlobalTable(input: CreateGlobalTableInput): Promise<GlobalTableDescription> {
-    if (this.tables.has(input.globalTableName)) {
-      throw new GlobalTablesError(
-        'GlobalTableAlreadyExistsException',
-        `Global table already exists: ${input.globalTableName}`
-      );
-    }
-
-    const description: GlobalTableDescription = {
-      globalTableName: input.globalTableName,
-      globalTableStatus: 'CREATING',
-      replicationGroup: input.replicationGroup.map(r => ({
-        regionName: r.regionName,
-        replicaStatus: 'CREATING' as ReplicaStatus,
-      })),
-      creationDateTime: Date.now(),
-    };
-
-    this.tables.set(input.globalTableName, description);
-
-    // Build remote regions (all regions except local).
-    const remoteRegions: RegionEndpoint[] = input.replicationGroup
-      .filter(r => r.regionName !== this.localRegionId)
-      .map(r => ({ regionId: r.regionName, endpoint: r.regionName }));
-
-    // Create and start the replicator.
-    const config: GlobalTableConfig = {
-      localRegionId: this.localRegionId,
-      remoteRegions,
-      tableName: input.globalTableName,
-    };
-
-    const replicator = this.replicatorFactory
-      ? this.replicatorFactory(config)
-      : new GlobalTableReplicator(this.store, config, this.transport);
-
-    await replicator.start();
-    this.replicators.set(input.globalTableName, replicator);
-
-    // Update status to ACTIVE.
-    description.globalTableStatus = 'ACTIVE';
-    for (const replica of description.replicationGroup) {
-      replica.replicaStatus = 'ACTIVE';
-    }
-
-    return description;
-  }
-
-  /**
-   * UpdateGlobalTable — add or remove replicas from an existing global table.
-   */
-  async updateGlobalTable(input: UpdateGlobalTableInput): Promise<GlobalTableDescription> {
-    const description = this.tables.get(input.globalTableName);
-    if (!description) {
-      throw new GlobalTablesError(
-        'GlobalTableNotFoundException',
-        `Global table not found: ${input.globalTableName}`
-      );
-    }
-
-    description.globalTableStatus = 'UPDATING';
-
-    for (const update of input.replicaUpdates) {
-      if ('Create' in update) {
-        const regionName = update.Create.regionName;
-        // Check if already exists.
-        if (description.replicationGroup.some(r => r.regionName === regionName)) {
-          throw new GlobalTablesError(
-            'ReplicaAlreadyExistsException',
-            `Replica already exists: ${regionName}`
-          );
-        }
-        description.replicationGroup.push({
-          regionName,
-          replicaStatus: 'CREATING',
-        });
-      } else if ('Delete' in update) {
-        const regionName = update.Delete.regionName;
-        const idx = description.replicationGroup.findIndex(r => r.regionName === regionName);
-        if (idx === -1) {
-          throw new GlobalTablesError(
-            'ReplicaNotFoundException',
-            `Replica not found: ${regionName}`
-          );
-        }
-        description.replicationGroup[idx].replicaStatus = 'DELETING';
-        description.replicationGroup.splice(idx, 1);
-      }
-    }
-
-    // Restart the replicator with the updated region set.
-    const existingReplicator = this.replicators.get(input.globalTableName);
-    if (existingReplicator) {
-      await existingReplicator.stop();
-    }
-
-    const remoteRegions: RegionEndpoint[] = description.replicationGroup
-      .filter(r => r.regionName !== this.localRegionId)
-      .map(r => ({ regionId: r.regionName, endpoint: r.regionName }));
-
-    const config: GlobalTableConfig = {
-      localRegionId: this.localRegionId,
-      remoteRegions,
-      tableName: input.globalTableName,
-    };
-
-    const replicator = this.replicatorFactory
-      ? this.replicatorFactory(config)
-      : new GlobalTableReplicator(this.store, config, this.transport);
-
-    await replicator.start();
-    this.replicators.set(input.globalTableName, replicator);
-
-    // Update statuses.
-    description.globalTableStatus = 'ACTIVE';
-    for (const replica of description.replicationGroup) {
-      replica.replicaStatus = 'ACTIVE';
-    }
-
-    return description;
-  }
-
-  /**
-   * DescribeGlobalTable — returns the current state of the global table.
-   */
-  describeGlobalTable(globalTableName: string): GlobalTableDescription {
-    const description = this.tables.get(globalTableName);
-    if (!description) {
-      throw new GlobalTablesError(
-        'GlobalTableNotFoundException',
-        `Global table not found: ${globalTableName}`
-      );
-    }
-    return description;
-  }
-
-  /**
-   * ListGlobalTables — returns all global tables.
-   */
-  listGlobalTables(): GlobalTableDescription[] {
-    return Array.from(this.tables.values());
-  }
-
-  /**
-   * Get the replicator for a table (for applying inbound events).
-   */
-  getReplicator(tableName: string): GlobalTableReplicator | undefined {
-    return this.replicators.get(tableName);
-  }
-
-  /**
-   * Stop all replicators (for graceful shutdown).
-   */
-  async stopAll(): Promise<void> {
-    const stops = Array.from(this.replicators.values()).map(r => r.stop());
-    await Promise.all(stops);
-    this.replicators.clear();
-  }
-}
-
-// ─── Helpers ────────────────────────────────────────────────────────────────
-
-/**
- * Parse a stringified item key back into a Key object.
- * Keys are stored as JSON.stringify([hashKeyValue]) or JSON.stringify([hashKeyValue, sortKeyValue]).
- */
-function parseItemKey(keyStr: string): Key | null {
-  try {
-    const parsed = JSON.parse(keyStr);
-    if (Array.isArray(parsed) && parsed.length > 0) {
-      // Return as a generic key — the store's delete method will handle it.
-      const key: Key = {};
-      // We store minimal key info; the caller must have schema context.
-      // For now, return the raw parsed form — GlobalTableReplicator works
-      // with the string key representation internally.
-      return key;
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
-
-// ─── Error Types ────────────────────────────────────────────────────────────
-
-export class GlobalTablesError extends Error {
-  readonly code: string;
-  constructor(code: string, message: string) {
-    super(message);
-    this.code = code;
-    this.name = code;
-  }
-}

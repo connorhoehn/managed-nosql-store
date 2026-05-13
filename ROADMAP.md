@@ -68,17 +68,8 @@ Roughly ordered by priority (top items unblock real users; bottom items are nice
 
 ### Open
 
-#### Decide the Global Tables story
-`src/cluster/GlobalTables.ts` is real code but unverified against a production cross-DC transport:
-- Per-attribute `LWWRegister` conflict resolution: real and tested.
-- `CrossDCReplicator` instantiation in `start()`: real.
-- Cross-DC HTTP transport, region-id propagation, loop prevention under partition: **not covered** by automated tests on real network.
-
-Two acceptable outcomes:
-1. **Promote:** add an integration test that runs two cluster instances in separate Docker networks with a real HTTP transport, validate convergence under partition, document operational caveats.
-2. **De-scope:** drop the `GlobalTables` surface from the public API and the dashboard, fail loudly on unsupported control-plane calls.
-
-Pick one — the current "aspirational/experimental" middle ground is a paper-tiger feature.
+#### ~~Decide the Global Tables story~~ ✅ **De-scoped**
+The four DDB wire handlers (`CreateGlobalTable` / `UpdateGlobalTable` / `DescribeGlobalTable` / `ListGlobalTables`) always returned `"Global Tables not configured"` because `main.ts` never instantiated a manager and `distributed-core` v0.17.1 ships no cross-DC HTTP/gRPC transport. The dishonest surface is removed. `ItemLWWState` and `GlobalTableReplicator` are retained as **programmatic library primitives** for operators who bring their own transport (see `src/cluster/README.md`). Bonus: fixed the silently-broken `parseItemKey` — cross-region deletes now reconstruct the `Key` from the mutation's `previousValue` via schema lookup, or log a loud warning if the source region's ChangeFeed omitted it (no more silent no-ops).
 
 #### Quorum-mode replication surface mismatch
 - **Today:** `QuorumReplicationLayer` (`src/cluster/QuorumIntegration.ts`) is a real, tested library construct (43 passing tests across `quorum-replication.test.ts` + `read-repair.test.ts`). But **nothing in `main.ts` instantiates it** — the runtime always starts in Raft mode. `REPLICATION_MODE=quorum` as an env var is a silent no-op for operators.

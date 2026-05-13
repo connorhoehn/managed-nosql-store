@@ -15,5 +15,10 @@ Two replication modes are supported (configured via `replication.mode`):
 Configuration is in `ReplicationConfig.ts`. Set `REPLICATION_MODE=quorum` or
 construct with `{ mode: 'quorum' }` to enable the quorum path.
 
-`GlobalTables.ts` is retained pending the LWWRegister CRDT swap tracked
-separately as audit item A-1.
+`GlobalTables.ts` exports `ItemLWWState` and `GlobalTableReplicator` as
+programmatic primitives for operators wiring their own cross-DC transport
+(HTTP, gRPC, WebSocket — the module does not ship one). There is **no DDB
+admin wire surface** for Global Tables — the `CreateGlobalTable` /
+`UpdateGlobalTable` / `DescribeGlobalTable` / `ListGlobalTables` operations
+return `UnknownOperationException`. Global Tables admin v2 is out of scope
+per ROADMAP.

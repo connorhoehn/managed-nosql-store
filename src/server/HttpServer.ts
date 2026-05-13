@@ -57,7 +57,6 @@ import { extractTraceContext } from './trace';
 import { assertJsonDepthAndKeys } from './validation';
 import { ValidationException } from '../errors';
 import { CapacityManager, calculateItemSizeBytes } from '../capacity';
-import { GlobalTableManager } from '../cluster/GlobalTables';
 import { CrossPartitionTransactionCoordinator } from '../cluster/CrossPartitionTransaction';
 
 export interface HttpServerOptions {
@@ -87,8 +86,6 @@ export interface HttpServerOptions {
    * until explicitly registered).
    */
   capacityManager?: CapacityManager;
-  /** Global Table manager for cross-region replication. */
-  globalTableManager?: GlobalTableManager;
   /** Cross-partition transaction coordinator. */
   crossPartitionCoordinator?: CrossPartitionTransactionCoordinator;
 }
@@ -152,7 +149,6 @@ export class HttpServer {
     this.capacityManager = options.capacityManager ?? new CapacityManager();
     this.dispatchCtx = {
       capacityManager: this.capacityManager,
-      globalTableManager: options.globalTableManager,
       crossPartitionCoordinator: options.crossPartitionCoordinator,
     };
 
