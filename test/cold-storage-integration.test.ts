@@ -249,6 +249,52 @@ describe('Scan returns both hot AND cold items', () => {
   });
 });
 
+describe('Per-table cold-tier stats', () => {
+  it('getColdTierStats returns undefined when cold storage is not configured', () => {
+    expect(store.getColdTierStats('cold-test')).toBeUndefined();
+  });
+
+  it('reports hotItems, hotBytes, and coldFaultsTotal for a configured table', async () => {
+    store.enableColdStorage('cold-test', cold, policy);
+    await putItem(store, { tableName: 'cold-test', item: { pk: { S: 'a' }, v: { S: 'A' } } });
+    await putItem(store, { tableName: 'cold-test', item: { pk: { S: 'b' }, v: { S: 'B' } } });
+
+    const stats = store.getColdTierStats('cold-test')!;
+    expect(stats.hotItems).toBe(2);
+    expect(stats.hotBytes).toBeGreaterThan(0);
+    expect(stats.coldFaultsTotal).toBe(0);  // no faults yet
+  });
+
+  it('coldFaultsTotal bumps on getAllTiers cold-fault', async () => {
+    store.enableColdStorage('cold-test', cold, policy);
+    await cold.put('[{"S":"x"}]', { pk: { S: 'x' }, v: { S: 'cold' } });
+    expect(store.getColdTierStats('cold-test')!.coldFaultsTotal).toBe(0);
+
+    await store.getAllTiers('cold-test', { pk: { S: 'x' } });
+    expect(store.getColdTierStats('cold-test')!.coldFaultsTotal).toBe(1);
+
+    // Re-read the same key → bumps again (no read-through promotion today).
+    await store.getAllTiers('cold-test', { pk: { S: 'x' } });
+    expect(store.getColdTierStats('cold-test')!.coldFaultsTotal).toBe(2);
+  });
+
+  it('coldFaultsTotal bumps on prefetch cold-faults', async () => {
+    store.enableColdStorage('cold-test', cold, policy);
+    await cold.put('[{"S":"p"}]', { pk: { S: 'p' }, v: { S: 'V' } });
+
+    const before = store.getColdTierStats('cold-test')!.coldFaultsTotal;
+    await store.prefetch([{ tableName: 'cold-test', key: { pk: { S: 'p' } } }]);
+    expect(store.getColdTierStats('cold-test')!.coldFaultsTotal).toBe(before + 1);
+  });
+
+  it('hot-tier hit does NOT bump coldFaultsTotal', async () => {
+    store.enableColdStorage('cold-test', cold, policy);
+    await putItem(store, { tableName: 'cold-test', item: { pk: { S: 'h' }, v: { S: 'hot' } } });
+    await store.getAllTiers('cold-test', { pk: { S: 'h' } });
+    expect(store.getColdTierStats('cold-test')!.coldFaultsTotal).toBe(0);
+  });
+});
+
 describe('GetItem reads cold-tier items', () => {
   it('cold-resident item is returned via store.getAllTiers', async () => {
     store.enableColdStorage('cold-test', cold, policy);

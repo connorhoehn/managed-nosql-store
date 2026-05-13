@@ -104,6 +104,20 @@ export interface ColdStorageSnapshot {
   perTable: Record<string, {
     /** True if the table currently has a cold tier wired. */
     enabled: boolean;
+    /** Current hot-tier item count. */
+    hotItems: number;
+    /**
+     * Estimated hot-tier byte size, sourced from the eviction policy's
+     * bookkeeping. Approximate by design — see `LRUBytesPolicy.sizeHint`.
+     */
+    hotBytes: number;
+    /**
+     * Cumulative cold-tier read count for this table since process start.
+     * Bumps on every cold fault from `getAllTiers` / `prefetch` /
+     * `scanAllTiers` / `queryByHashKeyAllTiers`. High values signal that
+     * the hot budget is too small for the working set.
+     */
+    coldFaultsTotal: number;
   }>;
 }
 

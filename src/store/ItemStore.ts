@@ -95,6 +95,14 @@ interface TableData {
    * `items` to `coldStore`. Lifetime tied to `coldStore`.
    */
   coldEviction?: EvictionPolicy<string>;
+  /**
+   * Cumulative cold-tier read count — bumped every time `prefetch`,
+   * `getAllTiers`, `scanAllTiers`, or `queryByHashKeyAllTiers` actually
+   * faults an item in from the cold store. Surfaced on the dashboard as
+   * `coldStorage.perTable[name].coldFaultsTotal`. High values indicate
+   * the hot-tier budget is too small for the working set.
+   */
+  coldFaultsTotal: number;
 }
 
 /**
@@ -233,7 +241,12 @@ export class ItemStore {
     for (const gsi of schemaWithTimestamp.gsis ?? []) {
       gsiStores.set(gsi.indexName, new SyncKV<Item>());
     }
-    this.tables.set(schemaWithTimestamp.tableName, { schema: schemaWithTimestamp, items: new SyncKV<Item>(), gsiStores });
+    this.tables.set(schemaWithTimestamp.tableName, {
+      schema: schemaWithTimestamp,
+      items: new SyncKV<Item>(),
+      gsiStores,
+      coldFaultsTotal: 0,
+    });
     if (schemaWithTimestamp.streamEnabled) {
       this.streams.enableStream(schemaWithTimestamp.tableName, schemaWithTimestamp);
     }
@@ -421,7 +434,9 @@ export class ItemStore {
     }
     if (!td.coldStore) return undefined;
     try {
-      return await td.coldStore.get(ks);
+      const v = await td.coldStore.get(ks);
+      if (v !== undefined) td.coldFaultsTotal++;
+      return v;
     } catch {
       return undefined;
     }
@@ -478,7 +493,10 @@ export class ItemStore {
         }),
       );
       for (const f of faults) {
-        if (f.value) captured.set(f.miss.viewKey, f.value);
+        if (f.value) {
+          captured.set(f.miss.viewKey, f.value);
+          f.miss.td.coldFaultsTotal++;
+        }
       }
     }
 
@@ -524,6 +542,25 @@ export class ItemStore {
   /** True iff the table has a cold tier wired. */
   hasColdStorage(tableName: string): boolean {
     return !!this.tables.get(tableName)?.coldStore;
+  }
+
+  /**
+   * Per-table cold-tier stats snapshot. Returns `undefined` when the table
+   * doesn't exist or has no cold tier configured. Used by `HttpServer` to
+   * build the `coldStorage.perTable` dashboard block.
+   */
+  getColdTierStats(tableName: string): {
+    hotItems: number;
+    hotBytes: number;
+    coldFaultsTotal: number;
+  } | undefined {
+    const td = this.tables.get(tableName);
+    if (!td || !td.coldStore) return undefined;
+    return {
+      hotItems: td.items.size(),
+      hotBytes: td.coldEviction?.totalBytes?.() ?? 0,
+      coldFaultsTotal: td.coldFaultsTotal,
+    };
   }
 
   /**
@@ -632,6 +669,7 @@ export class ItemStore {
     for await (const { key, item } of td.coldStore.scan()) {
       if (seen.has(key)) continue;
       out.push(item);
+      td.coldFaultsTotal++;
     }
     return out;
   }
@@ -676,7 +714,10 @@ export class ItemStore {
     }
     for await (const { key, item } of td.coldStore.scan()) {
       if (seen.has(key)) continue;
-      if (attrEquals(item[hashKeyName], hashKeyValue)) results.push(item);
+      if (attrEquals(item[hashKeyName], hashKeyValue)) {
+        results.push(item);
+        td.coldFaultsTotal++;
+      }
     }
     return results;
   }

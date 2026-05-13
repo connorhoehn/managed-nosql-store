@@ -93,7 +93,10 @@ describe('Cold storage — env-driven operator surface', () => {
 
     const snap = server.metrics.dashboardSnapshot();
     expect(snap.coldStorage).toBeDefined();
-    expect(snap.coldStorage!.perTable.coldops).toEqual({ enabled: true });
+    expect(snap.coldStorage!.perTable.coldops.enabled).toBe(true);
+    expect(snap.coldStorage!.perTable.coldops.hotItems).toBe(0);
+    expect(snap.coldStorage!.perTable.coldops.hotBytes).toBe(0);
+    expect(snap.coldStorage!.perTable.coldops.coldFaultsTotal).toBe(0);
   });
 
   it('sweeper evicts overflow hot items; reads still round-trip via prefetch', async () => {
