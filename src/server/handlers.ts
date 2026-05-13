@@ -17,16 +17,8 @@ import { deleteTable } from '../operations/delete-table';
 import { updateTable, GSIUpdate } from '../operations/update-table';
 import { listStreams, describeStream, getShardIterator, getRecords, updateTimeToLive } from '../operations/streams';
 import { tagResource, untagResource, listTagsOfResource } from '../operations/tags';
-import {
-  createBackup,
-  describeBackup,
-  deleteBackup,
-  listBackups,
-  restoreTableFromBackup,
-  restoreTableToPointInTime,
-} from '../operations/backup';
 import { Item, Key } from '../types';
-import { ConditionalCheckFailedException, ResourceNotFoundException, ResourceInUseException, ValidationException, TransactionCanceledException, ProvisionedThroughputExceededException, ItemCollectionSizeLimitExceededException, TableAlreadyExistsException, TableNotFoundException, PointInTimeRecoveryUnavailableException } from '../errors';
+import { ConditionalCheckFailedException, ResourceNotFoundException, ResourceInUseException, ValidationException, TransactionCanceledException, ProvisionedThroughputExceededException, ItemCollectionSizeLimitExceededException, TableAlreadyExistsException, TableNotFoundException } from '../errors';
 import {
   validateTableName,
   validateKeySchema,
@@ -47,7 +39,6 @@ import {
 import { executeStatement, batchExecuteStatement, executeTransaction } from '../operations/partiql';
 import { GlobalTableManager, GlobalTablesError } from '../cluster/GlobalTables';
 import { CrossPartitionTransactionCoordinator } from '../cluster/CrossPartitionTransaction';
-import { ContinuousBackupsManager } from 'distributed-core';
 
 // ─── Operation Timeout ─────────────────────────────────────────────────────────
 
@@ -104,9 +95,6 @@ function mapError(err: unknown): { status: number; body: object } {
   if (err instanceof TableNotFoundException) {
     return { status: 400, body: { __type: 'TableNotFoundException', message: (err as Error).message } };
   }
-  if (err instanceof PointInTimeRecoveryUnavailableException) {
-    return { status: 400, body: { __type: 'PointInTimeRecoveryUnavailableException', message: (err as Error).message } };
-  }
   if (err instanceof ValidationException) {
     return { status: 400, body: { __type: 'ValidationException', message: (err as Error).message } };
   }
@@ -126,7 +114,6 @@ export interface DispatchContext {
   capacityManager?: CapacityManager;
   globalTableManager?: GlobalTableManager;
   crossPartitionCoordinator?: CrossPartitionTransactionCoordinator;
-  continuousBackupsManager?: ContinuousBackupsManager;
 }
 
 type Handler = (store: ItemStore, body: Record<string, unknown>, capacityManager?: CapacityManager, ctx?: DispatchContext) => Promise<object>;
@@ -993,61 +980,6 @@ async function handleTagResource(store: ItemStore, body: Record<string, unknown>
 async function handleUntagResource(store: ItemStore, body: Record<string, unknown>): Promise<object> { return await untagResource(store, body); }
 async function handleListTagsOfResource(store: ItemStore, body: Record<string, unknown>): Promise<object> { return await listTagsOfResource(store, body); }
 
-async function handleCreateBackup(store: ItemStore, body: Record<string, unknown>): Promise<object> {
-  const b = body as any;
-  validateTableName(b.TableName);
-  if (typeof b.BackupName !== 'string' || b.BackupName.length === 0) throw new ValidationException('BackupName must be a non-empty string');
-  return await createBackup(store, { TableName: b.TableName, BackupName: b.BackupName });
-}
-
-async function handleDescribeBackup(store: ItemStore, body: Record<string, unknown>): Promise<object> {
-  const b = body as any;
-  if (typeof b.BackupArn !== 'string' || b.BackupArn.length === 0) throw new ValidationException('BackupArn must be a non-empty string');
-  return await describeBackup(store, { BackupArn: b.BackupArn });
-}
-
-async function handleDeleteBackup(store: ItemStore, body: Record<string, unknown>): Promise<object> {
-  const b = body as any;
-  if (typeof b.BackupArn !== 'string' || b.BackupArn.length === 0) throw new ValidationException('BackupArn must be a non-empty string');
-  return await deleteBackup(store, { BackupArn: b.BackupArn });
-}
-
-async function handleListBackups(store: ItemStore, body: Record<string, unknown>): Promise<object> {
-  const b = body as any;
-  if (b.TableName !== undefined) validateTableName(b.TableName);
-  validateLimit(b.Limit);
-  if (b.BackupType !== undefined) {
-    const allowed = new Set(['USER', 'SYSTEM', 'AWS_BACKUP', 'ALL']);
-    if (typeof b.BackupType !== 'string' || !allowed.has(b.BackupType)) throw new ValidationException(`BackupType must be one of USER|SYSTEM|AWS_BACKUP|ALL; got ${b.BackupType}`);
-  }
-  if (b.ExclusiveStartBackupArn !== undefined && typeof b.ExclusiveStartBackupArn !== 'string') throw new ValidationException('ExclusiveStartBackupArn must be a string');
-  return await listBackups(store, { TableName: b.TableName, BackupType: b.BackupType, Limit: b.Limit, ExclusiveStartBackupArn: b.ExclusiveStartBackupArn });
-}
-
-async function handleRestoreTableFromBackup(store: ItemStore, body: Record<string, unknown>): Promise<object> {
-  const b = body as any;
-  validateTableName(b.TargetTableName);
-  if (typeof b.BackupArn !== 'string' || b.BackupArn.length === 0) throw new ValidationException('BackupArn must be a non-empty string');
-  return await restoreTableFromBackup(store, { TargetTableName: b.TargetTableName, BackupArn: b.BackupArn });
-}
-
-async function handleRestoreTableToPointInTime(store: ItemStore, body: Record<string, unknown>, _capacityManager?: CapacityManager, ctx?: DispatchContext): Promise<object> {
-  const b = body as any;
-  validateTableName(b.TargetTableName);
-  validateTableName(b.SourceTableName);
-  if (b.RestoreDateTime !== undefined && typeof b.RestoreDateTime !== 'number') throw new ValidationException('RestoreDateTime must be a number (epoch seconds)');
-  if (b.UseLatestRestorableTime !== undefined && typeof b.UseLatestRestorableTime !== 'boolean') throw new ValidationException('UseLatestRestorableTime must be a boolean');
-  if (b.RestoreDateTime === undefined && !b.UseLatestRestorableTime) throw new ValidationException('Either RestoreDateTime or UseLatestRestorableTime must be supplied');
-  return await restoreTableToPointInTime(store, {
-    TargetTableName: b.TargetTableName,
-    SourceTableName: b.SourceTableName,
-    RestoreDateTime: b.RestoreDateTime,
-    UseLatestRestorableTime: b.UseLatestRestorableTime,
-    BillingModeOverride: b.BillingModeOverride,
-    GlobalSecondaryIndexOverride: b.GlobalSecondaryIndexOverride,
-  }, ctx?.continuousBackupsManager);
-}
-
 async function handleExecuteStatement(store: ItemStore, body: Record<string, unknown>): Promise<object> {
   const b = body as any;
   if (typeof b.Statement !== 'string' || b.Statement.length === 0) {
@@ -1186,53 +1118,6 @@ async function handleListGlobalTables(_store: ItemStore, body: Record<string, un
   return { GlobalTables: result };
 }
 
-// ─── Continuous Backups (PITR) Handlers ─────────────────────────────────────
-
-async function handleDescribeContinuousBackups(_store: ItemStore, body: Record<string, unknown>, _capacityManager?: CapacityManager, ctx?: DispatchContext): Promise<object> {
-  const b = body as any;
-  if (!ctx?.continuousBackupsManager) {
-    throw new ValidationException('Continuous Backups not configured on this server');
-  }
-  validateTableName(b.TableName);
-  const status = ctx.continuousBackupsManager.getStatus(b.TableName);
-  return {
-    ContinuousBackupsDescription: {
-      ContinuousBackupsStatus: status.enabled ? 'ENABLED' : 'DISABLED',
-      PointInTimeRecoveryDescription: {
-        PointInTimeRecoveryStatus: status.enabled ? 'ENABLED' : 'DISABLED',
-        ...(status.earliestRestorableDateTime ? { EarliestRestorableDateTime: status.earliestRestorableDateTime / 1000 } : {}),
-        ...(status.latestRestorableDateTime ? { LatestRestorableDateTime: status.latestRestorableDateTime / 1000 } : {}),
-      },
-    },
-  };
-}
-
-async function handleUpdateContinuousBackups(_store: ItemStore, body: Record<string, unknown>, _capacityManager?: CapacityManager, ctx?: DispatchContext): Promise<object> {
-  const b = body as any;
-  if (!ctx?.continuousBackupsManager) {
-    throw new ValidationException('Continuous Backups not configured on this server');
-  }
-  validateTableName(b.TableName);
-  if (!b.PointInTimeRecoverySpecification || typeof b.PointInTimeRecoverySpecification !== 'object') {
-    throw new ValidationException('PointInTimeRecoverySpecification is required');
-  }
-  if (typeof b.PointInTimeRecoverySpecification.PointInTimeRecoveryEnabled !== 'boolean') {
-    throw new ValidationException('PointInTimeRecoverySpecification.PointInTimeRecoveryEnabled must be a boolean');
-  }
-  const enabled: boolean = b.PointInTimeRecoverySpecification.PointInTimeRecoveryEnabled;
-  ctx.continuousBackupsManager.setEnabled(b.TableName, enabled);
-  const status = ctx.continuousBackupsManager.getStatus(b.TableName);
-  return {
-    ContinuousBackupsDescription: {
-      ContinuousBackupsStatus: status.enabled ? 'ENABLED' : 'DISABLED',
-      PointInTimeRecoveryDescription: {
-        PointInTimeRecoveryStatus: status.enabled ? 'ENABLED' : 'DISABLED',
-        ...(status.earliestRestorableDateTime ? { EarliestRestorableDateTime: status.earliestRestorableDateTime / 1000 } : {}),
-        ...(status.latestRestorableDateTime ? { LatestRestorableDateTime: status.latestRestorableDateTime / 1000 } : {}),
-      },
-    },
-  };
-}
 
 async function handleDescribeEndpoints(_store: ItemStore, _body: Record<string, unknown>): Promise<object> {
   return {
@@ -1358,12 +1243,6 @@ const HANDLERS: Record<string, Handler> = {
   TagResource: handleTagResource,
   UntagResource: handleUntagResource,
   ListTagsOfResource: handleListTagsOfResource,
-  CreateBackup: handleCreateBackup,
-  DescribeBackup: handleDescribeBackup,
-  DeleteBackup: handleDeleteBackup,
-  ListBackups: handleListBackups,
-  RestoreTableFromBackup: handleRestoreTableFromBackup,
-  RestoreTableToPointInTime: handleRestoreTableToPointInTime,
   ExecuteStatement: handleExecuteStatement,
   BatchExecuteStatement: handleBatchExecuteStatement,
   ExecuteTransaction: handleExecuteTransaction,
@@ -1371,8 +1250,6 @@ const HANDLERS: Record<string, Handler> = {
   UpdateGlobalTable: handleUpdateGlobalTable,
   DescribeGlobalTable: handleDescribeGlobalTable,
   ListGlobalTables: handleListGlobalTables,
-  DescribeContinuousBackups: handleDescribeContinuousBackups,
-  UpdateContinuousBackups: handleUpdateContinuousBackups,
   DescribeEndpoints: handleDescribeEndpoints,
   DescribeLimits: handleDescribeLimits,
   DescribeContributorInsights: handleDescribeContributorInsights,

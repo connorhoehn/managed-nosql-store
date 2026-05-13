@@ -14,56 +14,60 @@ Roughly ordered by priority (top items unblock real users; bottom items are nice
 
 ## P0 — Correctness gaps in shipped features
 
-These are claims the README makes today that the code doesn't fully back. Closing them is non-negotiable for a `1.0`.
+### Open
 
-### Enforce `TransactWriteItems` 4 MB payload limit
-- **Today:** request size is unchecked; oversize transactions are accepted and applied.
-- **Should:** reject with `ValidationException` once aggregated `Item` + `ExpressionAttributeValues` exceeds 4 MB (parity with DDB).
-- **Audit ref:** H-6 in `docs/audits/2026-05-06-security-input-validation.md`.
+#### Compute `ConsumedCapacity`
+- **Today:** `ReturnConsumedCapacity` is plumbed through Query / Scan / Get / Put / Update / Delete / Batch / Transact. Single-item ops emit synthesized values (`capacity.ts:buildReadCapacity` / `buildWriteCapacityWithGSIs`) but Batch / Transact never charge GSI cost and Transact doesn't apply the 2× multiplier. PartiQL emits no `ConsumedCapacity` at all. `HttpServer.refreshTableStats` uses a divergent sizer (`JSON.stringify(items).length`).
+- **Should:** consolidate behind one `src/capacity/ConsumedCapacityCalculator.ts` that owns the per-op response shape; route all handlers + PartiQL through it; converge `refreshTableStats` onto `calculateItemSizeBytes`.
+- **Design:** complete punch-list of files + insertion points exists from the agent research pass — see "ConsumedCapacity research" notes in this session's commit log. Validation via golden-file tests against AWS SDK + dynamodb-local fixture.
+- **Effort:** ~1 week. Recommended order: GetItem → Put/Update/Delete (wires GSI-touched derivation) → Query/Scan (fix pre-filter slice bug) → Batch → Transact (adds 2× multiplier) → PartiQL → HttpServer convergence.
 
-### True snapshot isolation for `TransactGetItems`
-- **Today:** `src/operations/transact.ts` does sequential `store.get` calls with no locking — concurrent writes between reads are observable mid-transaction.
-- **Should:** take a single read snapshot (versioned or lock-free MVCC read) across the entire `TransactItems` array.
+#### Honest `TransactWriteItems` rollback semantics
+- **Today:** two-phase condition-check-then-apply. Condition failures roll the whole txn back (pre-flight phase). There's no rollback once phase-2 begins; a mid-write throw leaves writes partially applied.
+- **Should:** journal phase-2 writes and roll them back on failure, *or* downgrade the README's "all-or-nothing ACID" wording to match what's actually delivered (best-effort apply after pre-flight condition check). Practically safe today because phase-2 writes are synchronous `Map` ops that don't throw — but the contract is stronger than the implementation.
+- **Effort:** ½ day to soften wording; 2–3 days to add a journaled undo path.
 
-### Honest `TransactWriteItems` rollback semantics
-- **Today:** two-phase condition-check-then-apply. Condition failures roll the whole txn back. There's no rollback once phase-2 begins; a mid-write throw leaves writes partially applied.
-- **Should:** journal phase-2 writes and roll them back on failure, *or* downgrade the README's "all-or-nothing ACID" wording to match what's actually delivered (best-effort apply after pre-flight condition check).
+### Closed
 
-### Fix `UpdateTable → GSIUpdate.Update` silent no-op
-- **Today:** `Update` action is accepted by the schema and silently dropped in `src/operations/update-table.ts` (no `else if` branch for `u.Update`).
-- **Should:** either implement the update (provisioned-throughput tweaks) or reject with `ValidationException`. Silent acceptance is a footgun.
-
-### Compute `ConsumedCapacity`
-- **Today:** `ReturnConsumedCapacity` is plumbed through Query / Scan / Get / Put / Update / Delete / Batch / Transact and always returns `0`.
-- **Should:** estimate RCU/WCU using DDB's documented sizing rules (1 RCU = 4 KB strongly-consistent read, 1 WCU = 1 KB write, etc.). Clients use this for cost dashboards and capacity planning.
+| Item | Resolution |
+|------|------------|
+| TransactWriteItems 4 MB cap | Already enforced at `transact.ts:106-110` (was on the audit list pre-emptively). |
+| TransactGetItems snapshot isolation | De-facto isolation already holds via synchronous `ItemStore.get` + no `await` inside the read loop. Formalized with JSDoc invariants on `ItemStore` and `transactGetItems`, plus regression test (`test/transact-snapshot-isolation.test.ts`) including a negative canary that proves the test catches an async-`get` regression. |
+| GSIUpdate.Update silent no-op | Now throws `ValidationException` instead of being silently dropped. |
 
 ---
 
 ## P0 — Security audit closure
 
-Open items from `docs/audits/2026-05-06-security-input-validation.md`. All low/medium, none of them blockers for v0.1.0, but they need to clear before v1.0.
+**All closed.** Items from `docs/audits/2026-05-06-security-input-validation.md`:
 
-| ID | Issue |
-|----|-------|
-| M-1 | `X-Amz-Target` array-header crash |
-| M-2 | Unknown-target metrics miss |
-| M-3 | `JSON.parse` error swallowed silently |
-| M-4 | `<>` parse path always returns undefined |
-| M-5 | `applyUpdateExpression` regex matches across SET clauses |
-| M-7 | Dashboard route path traversal |
-| L-1 | `mapError` 500 leaks stack via `String(err)` |
-| L-3 | `BACKPRESSURE_ENABLED.toLowerCase()` crashes on non-string |
-| L-4 | Cluster `httpHost` defaults to `0.0.0.0` (should default to loopback in dev) |
+| ID | Resolution |
+|----|------------|
+| M-1 | X-Amz-Target array header coerced to first value in both `HttpServer` + `RaftClusterServer`. Wire test + unit test added. |
+| M-2 | Unknown X-Amz-Target now bumps `unknownTargetCount` metric, surfaced in `dashboardSnapshot.unknownTarget` + Prometheus `requests.unknown_target.total`. |
+| M-3 | JSON parse errors include sanitized cause (200-char cap) in `SerializationException.message`. |
+| M-4 | Dead `<>` branch in condition tokenizer removed (the second clause was unreachable). |
+| M-5 | Note-only invariant pinned with JSDoc on `applySet` — current safety depends on DDB requiring `:placeholders` for all values; flagged for future grammar extensions. |
+| M-7 | Dashboard candidate paths hoisted to a frozen, module-resolved constant. Unit test asserts only the two expected paths exist with no `..` segments. |
+| L-1 | `mapError` 500 returns generic `"Internal server error"`; full stack goes to stderr. Mirrored in `glue.ts` `ddbErrorEnvelope`. |
+| L-2 | `ClientRequestToken` validated against `^[!-~]{1,36}$`. Tests for over-length, whitespace, and 36-char alnum+hyphen. |
+| L-3 | Note-only per the audit (`process.env.X` always returns `string | undefined` — no actual crash path). |
+| L-4 | `RaftClusterServer` default `httpHost` changed from `0.0.0.0` to `127.0.0.1`. `main.ts` (operator entry) still defaults to `0.0.0.0` for Docker reachability but now emits a startup `WARN` when binding all interfaces. |
 
 ---
 
 ## P1 — Cluster / replication maturity
 
-### `distributed-core` pin unblock
-- **Today:** pinned at commit `1682d1c`; newer commits fail `postinstall`.
-- **Should:** fix the upstream postinstall and unpin. The pin freezes us out of every other distributed-core improvement.
+### Closed
 
-### Decide the Global Tables story
+#### `distributed-core` pin cleanup
+- **Was:** ~78 cascading test failures + 20 typecheck errors from missing upstream exports (`LogReplicator`, `ContinuousBackupsManager`, `PartitionSplitAutoTrigger`, `LRUCache`, etc.).
+- **Resolution:** stayed pinned at `v0.17.1` per agent recommendation. Deleted aspirational consumers (`src/operations/backup.ts`, `src/cluster/LogReplicator.ts`, `src/cluster/LogReplicaReceiver.ts`, `src/cluster/PartitionSplitIntegration.ts`, `src/store/TieredItemStore.ts`) and the wire handlers / test files that depended on them. Dropped dead transport-level error imports (`BodyTooLargeError`, `ReadTimeoutError`, `ThrottledError`) — `AdmissionHttpServer` handles those inline today.
+- **Effect:** typecheck clean, 78 → 0 functional failures. Three remaining test fails are environment-dependent flakes (`e2e-docker` needs Docker, `gsi-performance` and `raft-partition-scenarios` pass in isolation).
+
+### Open
+
+#### Decide the Global Tables story
 `src/cluster/GlobalTables.ts` is real code but unverified against a production cross-DC transport:
 - Per-attribute `LWWRegister` conflict resolution: real and tested.
 - `CrossDCReplicator` instantiation in `start()`: real.
@@ -75,7 +79,7 @@ Two acceptable outcomes:
 
 Pick one — the current "aspirational/experimental" middle ground is a paper-tiger feature.
 
-### Quorum-mode replication (optional)
+#### Quorum-mode replication (optional)
 - **Today:** `ReplicationConfig.ts` still reads `QUORUM_*` env vars, but `QuorumIntegration.ts` was deleted as dead code. Raft is the only working path.
 - **Should:** either re-add a sloppy-quorum + hinted-handoff implementation for write-heavy workloads, **or** strip `REPLICATION_MODE=quorum` and the unused env vars so the config surface tells the truth.
 
@@ -88,14 +92,17 @@ The hard ceiling today: every item lives in `MemoryKVStore`. WAL + snapshots sur
 ### Tiered / disk-backed cold storage
 - A pluggable `KVStore` that spills cold keyspace ranges to disk (LSM-style or RocksDB-backed) while keeping the hot set in memory.
 - Bench rough target: 10× working-set ratio (100 GB on disk, 10 GB RAM) with <5× p99 read latency on cold hits.
+- **Caveat:** if `get` becomes async (likely with disk I/O), the TransactGetItems snapshot-isolation invariant (`test/transact-snapshot-isolation.test.ts`) breaks. Must add an explicit read snapshot or MVCC before swapping the store.
 
 ### Partition splitting / adaptive capacity
 - DDB auto-splits hot partitions. We don't.
 - Initial step: surface per-partition load in the dashboard so operators can spot hot keys. Splitting comes after the disk-backed store lands (splitting an in-memory partition is a different problem).
 
 ### Per-table backpressure
-- **Today:** `RequestThrottle` is a single global in-flight ceiling.
-- **Should:** per-table quotas so one table's hot loop doesn't starve another table's reads.
+- **Today:** `RequestThrottle` is a single global in-flight ceiling. A hot loop against one table starves every other table.
+- **Design (from agent research pass):** Two-tier — keep global admission for pre-parse DoS protection, add a per-table soft throttle *after* body parse and *before* dispatch. Over-quota returns `ProvisionedThroughputExceededException` + HTTP 429. Per-table quotas configured via `BACKPRESSURE_TABLE_<NAME>` env vars in v1; CreateTable-derived ceilings + Admin API later.
+- **Insertion points:** new `src/server/PerTableThrottle.ts` sibling to `RequestThrottle.ts`; called from `HttpServer.dispatchRequest` and `RaftClusterServer.dispatchRequest` post-parse. On followers, only `READ_OPERATIONS` consult the throttle (writes always bounce to leader, no point throttling).
+- **Effort:** ~3 days. Order: throttle class + unit tests → env loader → wire into `HttpServer` → wire into `RaftClusterServer` (role-aware) → starvation test → CreateTable-derived ceilings.
 
 ---
 
@@ -109,6 +116,9 @@ The hard ceiling today: every item lives in `MemoryKVStore`. WAL + snapshots sur
 
 ### Trace context propagation
 - Inbound `X-Amzn-Trace-Id` / W3C `traceparent` should be honored and forwarded to the dashboard metrics + emitted in logs. Required for anyone running this behind a load balancer with distributed tracing.
+
+### Stabilize flaky tests
+- `test/gsi-performance.test.ts` and `test/raft-partition-scenarios.test.ts` pass in isolation but flake under full-suite load. Likely timing-sensitive thresholds; either widen the bound or move to a dedicated test pool.
 
 ---
 
@@ -128,7 +138,7 @@ The hard ceiling today: every item lives in `MemoryKVStore`. WAL + snapshots sur
 To set expectations: these will **not** be added.
 
 - DAX (in-memory accelerator) — the whole server is in-memory; there's nothing to accelerate.
-- Backup / Restore / PITR public surface — keep operational snapshots (`SnapshotManager` / `WalManager`) internal; don't expose AWS Backup APIs.
+- Backup / Restore / PITR public surface — operational WAL+snapshots stay internal; AWS Backup APIs were removed in the distributed-core cleanup pass.
 - Export-to-S3, Kinesis Streams export.
 - Contributor Insights, Account-level limits.
 - Global Tables admin v2 control plane.

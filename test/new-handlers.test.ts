@@ -4,7 +4,6 @@ import { HttpServer } from '../src/server/HttpServer';
 import { ItemStore } from '../src/store/ItemStore';
 import { GlobalTableManager } from '../src/cluster/GlobalTables';
 import { CrossPartitionTransactionCoordinator } from '../src/cluster/CrossPartitionTransaction';
-import { ContinuousBackupsManager } from 'distributed-core';
 
 // ─── Test Helpers ────────────────────────────────────────────────────────────
 
@@ -77,7 +76,6 @@ describe('Global Tables HTTP handlers', () => {
     server = new HttpServer(store, {
       port: 0,
       globalTableManager,
-      continuousBackupsManager: new ContinuousBackupsManager(),
       crossPartitionCoordinator: new CrossPartitionTransactionCoordinator(store),
     });
     await server.start();
@@ -338,170 +336,6 @@ describe('Cross-Partition TransactWriteItems', () => {
   });
 });
 
-// ─── Gap 3: Continuous Backups (PITR) ────────────────────────────────────────
-
-describe('Continuous Backups (PITR) HTTP handlers', () => {
-  let pitrServer: HttpServer;
-  let pitrBaseUrl: string;
-
-  beforeAll(async () => {
-    const pitrStore = new ItemStore();
-    const continuousBackupsManager = new ContinuousBackupsManager();
-
-    pitrServer = new HttpServer(pitrStore, {
-      port: 0,
-      continuousBackupsManager,
-    });
-    await pitrServer.start();
-    const addr = (pitrServer as any).server.address();
-    pitrBaseUrl = `http://127.0.0.1:${addr.port}`;
-
-    // Create a table
-    await ddbPostTo2(pitrBaseUrl, 'CreateTable', {
-      TableName: 'pitr-test',
-      KeySchema: [{ AttributeName: 'id', KeyType: 'HASH' }],
-      AttributeDefinitions: [{ AttributeName: 'id', AttributeType: 'S' }],
-    });
-  });
-
-  afterAll(async () => { await pitrServer.stop(); });
-
-  function ddbPostTo2(url: string, target: string, body: object): Promise<{ status: number; data: any }> {
-    return new Promise((resolve, reject) => {
-      const payload = JSON.stringify(body);
-      const parsedUrl = new URL(url);
-      const options: http.RequestOptions = {
-        hostname: parsedUrl.hostname,
-        port: parseInt(parsedUrl.port),
-        path: '/',
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/x-amz-json-1.0',
-          'X-Amz-Target': `DynamoDB_20120810.${target}`,
-          'Content-Length': Buffer.byteLength(payload),
-        },
-      };
-      const req = http.request(options, res => {
-        let raw = '';
-        res.on('data', d => { raw += d; });
-        res.on('end', () => resolve({ status: res.statusCode ?? 0, data: JSON.parse(raw) }));
-      });
-      req.on('error', reject);
-      req.write(payload);
-      req.end();
-    });
-  }
-
-  it('DescribeContinuousBackups returns DISABLED by default', async () => {
-    const res = await ddbPostTo2(pitrBaseUrl, 'DescribeContinuousBackups', {
-      TableName: 'pitr-test',
-    });
-    expect(res.status).toBe(200);
-    expect(res.data.ContinuousBackupsDescription.ContinuousBackupsStatus).toBe('DISABLED');
-    expect(res.data.ContinuousBackupsDescription.PointInTimeRecoveryDescription.PointInTimeRecoveryStatus).toBe('DISABLED');
-  });
-
-  it('UpdateContinuousBackups enables PITR', async () => {
-    const res = await ddbPostTo2(pitrBaseUrl, 'UpdateContinuousBackups', {
-      TableName: 'pitr-test',
-      PointInTimeRecoverySpecification: {
-        PointInTimeRecoveryEnabled: true,
-      },
-    });
-    expect(res.status).toBe(200);
-    expect(res.data.ContinuousBackupsDescription.ContinuousBackupsStatus).toBe('ENABLED');
-    expect(res.data.ContinuousBackupsDescription.PointInTimeRecoveryDescription.PointInTimeRecoveryStatus).toBe('ENABLED');
-    expect(res.data.ContinuousBackupsDescription.PointInTimeRecoveryDescription.EarliestRestorableDateTime).toBeGreaterThan(0);
-    expect(res.data.ContinuousBackupsDescription.PointInTimeRecoveryDescription.LatestRestorableDateTime).toBeGreaterThan(0);
-  });
-
-  it('DescribeContinuousBackups shows ENABLED after update', async () => {
-    const res = await ddbPostTo2(pitrBaseUrl, 'DescribeContinuousBackups', {
-      TableName: 'pitr-test',
-    });
-    expect(res.status).toBe(200);
-    expect(res.data.ContinuousBackupsDescription.ContinuousBackupsStatus).toBe('ENABLED');
-    expect(res.data.ContinuousBackupsDescription.PointInTimeRecoveryDescription.PointInTimeRecoveryStatus).toBe('ENABLED');
-  });
-
-  it('UpdateContinuousBackups disables PITR', async () => {
-    const res = await ddbPostTo2(pitrBaseUrl, 'UpdateContinuousBackups', {
-      TableName: 'pitr-test',
-      PointInTimeRecoverySpecification: {
-        PointInTimeRecoveryEnabled: false,
-      },
-    });
-    expect(res.status).toBe(200);
-    expect(res.data.ContinuousBackupsDescription.ContinuousBackupsStatus).toBe('DISABLED');
-    expect(res.data.ContinuousBackupsDescription.PointInTimeRecoveryDescription.PointInTimeRecoveryStatus).toBe('DISABLED');
-  });
-
-  it('UpdateContinuousBackups validates PointInTimeRecoverySpecification', async () => {
-    const res = await ddbPostTo2(pitrBaseUrl, 'UpdateContinuousBackups', {
-      TableName: 'pitr-test',
-    });
-    expect(res.status).toBe(400);
-    expect(res.data.__type).toBe('ValidationException');
-  });
-
-  it('UpdateContinuousBackups validates boolean type', async () => {
-    const res = await ddbPostTo2(pitrBaseUrl, 'UpdateContinuousBackups', {
-      TableName: 'pitr-test',
-      PointInTimeRecoverySpecification: {
-        PointInTimeRecoveryEnabled: 'yes',
-      },
-    });
-    expect(res.status).toBe(400);
-    expect(res.data.__type).toBe('ValidationException');
-  });
-
-  it('DescribeContinuousBackups validates TableName', async () => {
-    const res = await ddbPostTo2(pitrBaseUrl, 'DescribeContinuousBackups', {
-      TableName: '',
-    });
-    expect(res.status).toBe(400);
-    expect(res.data.__type).toBe('ValidationException');
-  });
-});
-
-// ─── Unit tests for ContinuousBackupsManager ────────────────────────────────
-
-describe('ContinuousBackupsManager unit tests', () => {
-  it('defaults to disabled for unknown tables', () => {
-    const mgr = new ContinuousBackupsManager();
-    const status = mgr.getStatus('unknown-table');
-    expect(status.enabled).toBe(false);
-    expect(status.earliestRestorableDateTime).toBeUndefined();
-    expect(status.latestRestorableDateTime).toBeUndefined();
-  });
-
-  it('enables and reports timestamps', () => {
-    const mgr = new ContinuousBackupsManager();
-    mgr.setEnabled('t1', true);
-    const status = mgr.getStatus('t1');
-    expect(status.enabled).toBe(true);
-    expect(status.earliestRestorableDateTime).toBeDefined();
-    expect(status.latestRestorableDateTime).toBeDefined();
-    expect(status.latestRestorableDateTime! >= status.earliestRestorableDateTime!).toBe(true);
-  });
-
-  it('disables PITR', () => {
-    const mgr = new ContinuousBackupsManager();
-    mgr.setEnabled('t1', true);
-    mgr.setEnabled('t1', false);
-    const status = mgr.getStatus('t1');
-    expect(status.enabled).toBe(false);
-  });
-
-  it('isEnabled utility works', () => {
-    const mgr = new ContinuousBackupsManager();
-    expect(mgr.isEnabled('t1')).toBe(false);
-    mgr.setEnabled('t1', true);
-    expect(mgr.isEnabled('t1')).toBe(true);
-  });
-});
-
-// ─── Unit tests for CrossPartitionTransactionCoordinator ─────────────────────
 
 describe('CrossPartitionTransactionCoordinator unit tests', () => {
   it('detects single-partition transactions', () => {

@@ -30,11 +30,6 @@ import {
   TransactionCanceledException,
   ProvisionedThroughputExceededException,
 } from '../errors';
-import {
-  BodyTooLargeError,
-  ReadTimeoutError,
-  ThrottledError,
-} from 'distributed-core';
 
 // ─── env-var loaders (preserved from RequestThrottle.ts / RequestBodyReader.ts) ─
 
@@ -104,16 +99,9 @@ function parsePositive(s: string | undefined, fallback: number): number {
  * legacy `mapError` in `handlers.ts` for handler-level errors.
  */
 export function ddbErrorEnvelope(err: Error): { status: number; body: object } {
-  // Transport-level rejections from AdmissionHttpServer (v0.16.0+)
-  if (err instanceof BodyTooLargeError) {
-    return { status: 413, body: { error: 'PayloadTooLarge', message: `Request body too large: ${err.received} bytes exceeds limit of ${err.limit}` } };
-  }
-  if (err instanceof ReadTimeoutError) {
-    return { status: 408, body: { error: 'RequestTimeout', message: `Request body not received within ${err.timeoutMs}ms` } };
-  }
-  if (err instanceof ThrottledError) {
-    return { status: 429, body: { error: 'Throttled', message: 'Server is at capacity' } };
-  }
+  // Transport-level rejections (BodyTooLarge / ReadTimeout / Throttled) are
+  // handled by `AdmissionHttpServer` directly and never reach this mapper.
+  // If an upstream version surfaces them again, match on `err.name` here.
   if (err instanceof ProvisionedThroughputExceededException) {
     return { status: 400, body: { __type: 'ProvisionedThroughputExceededException', message: err.message } };
   }
@@ -139,7 +127,11 @@ export function ddbErrorEnvelope(err: Error): { status: number; body: object } {
   if (err instanceof ValidationException) {
     return { status: 400, body: { __type: 'ValidationException', message: err.message } };
   }
-  return { status: 500, body: { __type: 'InternalServerError', message: String(err.message ?? err) } };
+  // L-1: log details server-side; return a generic message to the client.
+  process.stderr.write(
+    `[InternalServerError] ${err.stack ?? err.message ?? String(err)}\n`
+  );
+  return { status: 500, body: { __type: 'InternalServerError', message: 'Internal server error' } };
 }
 
 // ─── Throttle wire envelope (for use outside AdmissionHttpServer) ───────────

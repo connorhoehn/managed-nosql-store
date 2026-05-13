@@ -99,6 +99,16 @@ export interface WriteObserver {
   onTableDeleted?(tableName: string): void;
 }
 
+/**
+ * @invariant `get`, `put`, `delete`, and `getSchema` MUST stay synchronous
+ * (no `await`, no async I/O). `transactGetItems` and `transactWriteItems`
+ * rely on this for snapshot isolation — without synchronous reads, no other
+ * handler can interleave inside the transaction body. If you swap in a
+ * disk-backed or remote store that needs to await, the snapshot-isolation
+ * contract must be re-established via MVCC or an explicit read snapshot
+ * first. See `src/operations/transact.ts` for the invariant rationale and
+ * `test/transact-snapshot-isolation.test.ts` for the regression canary.
+ */
 export class ItemStore {
   private tables = new Map<string, TableData>();
   private writeObservers: WriteObserver[] = [];

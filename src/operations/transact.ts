@@ -277,6 +277,25 @@ export interface TransactGetItemsOutput {
   responses: Array<{ item?: Item }>;
 }
 
+/**
+ * Snapshot-isolation invariant (load-bearing).
+ *
+ * `transactGetItems` is declared synchronous on purpose. The read loop
+ * below MUST NOT contain any `await`, MUST NOT call async APIs, and MUST
+ * only invoke synchronous `ItemStore` methods (`store.get`, `store.getSchema`).
+ *
+ * Why this works as snapshot isolation: Node.js is single-threaded, and
+ * `ItemStore.get` is a synchronous `Map` lookup (see `ItemStore.ts` invariant
+ * comment). With no `await` inside the loop, no other HTTP handler can
+ * interleave between the read of item A and the read of item B — so every
+ * TransactGetItems response observes the store at a single, consistent
+ * logical point in time, matching DDB's transactional read semantics.
+ *
+ * If `ItemStore.get` is ever made async (e.g., a disk-backed tier), this
+ * invariant breaks silently and we must switch to MVCC or a read snapshot.
+ * See the regression test in `test/transact.test.ts` (`snapshot isolation
+ * invariant`) for the canary.
+ */
 export function transactGetItems(store: ItemStore, input: TransactGetItemsInput): TransactGetItemsOutput {
   // Max 100 items validation
   if (input.transactItems.length > 100) {

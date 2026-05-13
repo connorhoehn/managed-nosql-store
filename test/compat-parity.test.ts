@@ -1417,47 +1417,6 @@ describe('Tag operations — response shapes', () => {
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Backup operations
-// ─────────────────────────────────────────────────────────────────────────────
-describe('Backup operations — response shapes', () => {
-  let backupArn: string;
-
-  it('CreateBackup returns BackupDetails', async () => {
-    const res = await rawRequest('CreateBackup', {
-      TableName: 'parity-main',
-      BackupName: 'parity-backup-1',
-    });
-    expect(res.status).toBe(200);
-    expect(res.body).toHaveProperty('BackupDetails');
-    expect(res.body.BackupDetails).toHaveProperty('BackupArn');
-    expect(res.body.BackupDetails).toHaveProperty('BackupName', 'parity-backup-1');
-    expect(res.body.BackupDetails).toHaveProperty('BackupStatus');
-    backupArn = res.body.BackupDetails.BackupArn;
-  });
-
-  it('ListBackups returns BackupSummaries array', async () => {
-    const res = await rawRequest('ListBackups', { TableName: 'parity-main' });
-    expect(res.status).toBe(200);
-    expect(res.body).toHaveProperty('BackupSummaries');
-    expect(Array.isArray(res.body.BackupSummaries)).toBe(true);
-  });
-
-  it('DescribeBackup returns BackupDescription', async () => {
-    if (!backupArn) return;
-    const res = await rawRequest('DescribeBackup', { BackupArn: backupArn });
-    expect(res.status).toBe(200);
-    expect(res.body).toHaveProperty('BackupDescription');
-  });
-
-  it('DeleteBackup returns BackupDescription', async () => {
-    if (!backupArn) return;
-    const res = await rawRequest('DeleteBackup', { BackupArn: backupArn });
-    expect(res.status).toBe(200);
-    expect(res.body).toHaveProperty('BackupDescription');
-  });
-});
-
-// ─────────────────────────────────────────────────────────────────────────────
 // PartiQL operations
 // ─────────────────────────────────────────────────────────────────────────────
 describe('PartiQL operations — response shapes', () => {
