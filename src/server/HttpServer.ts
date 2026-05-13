@@ -49,11 +49,17 @@ import {
 import {
   loadThrottleConfigFromEnv,
   loadBodyLimitsFromEnv,
+  loadColdStorageConfigFromEnv,
   ddbErrorEnvelope,
   buildThrottleErrorBody,
   type BodyLimitsEnvConfig,
+  type ColdStorageEnvConfig,
 } from './glue';
 import { extractTraceContext } from './trace';
+import { LRUBytesPolicy } from '../store/TieredKVStore';
+import { JsonColdStore } from '../store/JsonColdStore';
+import { DiskKVStore } from '../store/lsm/DiskKVStore';
+import type { ColdItemStore } from '../store/ItemStore';
 import { assertJsonDepthAndKeys } from './validation';
 import { ValidationException } from '../errors';
 import { CapacityManager, calculateItemSizeBytes } from '../capacity';
@@ -136,6 +142,12 @@ export class HttpServer {
   private store: ItemStore;
   private ttlSweeper: TTLSweeper | undefined;
   private adaptiveCapacityTimer: NodeJS.Timeout | undefined;
+  private coldStorageSweepTimer: NodeJS.Timeout | undefined;
+  private readonly coldStorageCfg: ColdStorageEnvConfig;
+  /** Per-table cold stores so we can dispose them at shutdown. */
+  private readonly coldStores = new Map<string, ColdItemStore>();
+  /** Cumulative cold-tier eviction count, surfaced on the dashboard. */
+  private coldEvictionsTotal = 0;
   readonly metrics: StoreMetrics;
   /** Mirror counter for the `requestThrottle` getter (tests use it). */
   private readonly throttleMirror: RequestThrottle;
@@ -193,12 +205,61 @@ export class HttpServer {
       },
     });
 
+    // Cold-storage auto-wire: when COLD_STORAGE_DATA_DIR is set, every new
+    // table gets a JSON-encoded DiskKVStore cold tier + LRUBytesPolicy hot
+    // budget. Existing tables are not retro-attached — operators wanting
+    // cold storage on a pre-existing table can use `store.enableColdStorage`
+    // directly with their own backend.
+    this.coldStorageCfg = loadColdStorageConfigFromEnv();
+    if (this.coldStorageCfg.enabled) {
+      const cfg = this.coldStorageCfg;
+      this.store.addWriteObserver({
+        onTableCreated: (schema): void => {
+          try {
+            const tableDir = path.join(cfg.dataDir, sanitizeForFs(schema.tableName));
+            const disk = new DiskKVStore({ dataDir: tableDir });
+            // `start()` recovers existing SSTables/WAL; safe on a fresh dir.
+            void disk.start();
+            const cold = new JsonColdStore(disk);
+            const policy = new LRUBytesPolicy<string>(cfg.hotBudgetBytes);
+            this.coldStores.set(schema.tableName, cold);
+            this.store.enableColdStorage(schema.tableName, cold, policy);
+          } catch (err) {
+            process.stderr.write(
+              `[ColdStorage] failed to enable for table '${schema.tableName}': ${
+                err instanceof Error ? err.message : String(err)
+              }\n`,
+            );
+          }
+        },
+        onTableDeleted: (tableName): void => {
+          // `deleteTable` already removed the TableData, so `enableColdStorage`
+          // would throw ResourceNotFoundException. We just need to drop our
+          // local handle and stop the cold-tier backend.
+          const cs = this.coldStores.get(tableName);
+          if (cs) {
+            this.coldStores.delete(tableName);
+            void cs.stop?.();
+          }
+        },
+      });
+    }
+
     const envLimits = loadBodyLimitsFromEnv();
     const limits = { ...envLimits, ...(options.bodyLimits ?? {}) };
 
     this.metrics.setBackpressureProvider(() => this.throttleMirror.stats());
     this.metrics.setPerTableBackpressureProvider(() => this.perTableThrottle.stats());
     this.metrics.setHotPartitionProvider(() => this.collectHotPartitions());
+    if (this.coldStorageCfg.enabled) {
+      this.metrics.setColdStorageProvider(() => ({
+        evictionsTotal: this.coldEvictionsTotal,
+        perTable: Array.from(this.coldStores.keys()).reduce(
+          (acc, tableName) => { acc[tableName] = { enabled: true }; return acc; },
+          {} as Record<string, { enabled: boolean }>,
+        ),
+      }));
+    }
 
     this.admission = new AdmissionHttpServer({
       port: options.port ?? 8000,
@@ -246,16 +307,43 @@ export class HttpServer {
       }
     }, ADAPTIVE_CAPACITY_SWEEP_INTERVAL_MS);
     this.adaptiveCapacityTimer.unref?.();
+
+    // Cold-storage eviction sweeper: spill overflow hot-tier items to disk
+    // every COLD_STORAGE_SWEEP_INTERVAL_MS. No-op when cold storage is not
+    // configured (the per-table eviction policy reports zero victims).
+    if (this.coldStorageCfg.enabled) {
+      this.coldStorageSweepTimer = setInterval(() => {
+        // Fire and forget — evictColdTier handles per-table failures
+        // internally; we just accumulate the count for the dashboard.
+        for (const tableName of this.coldStores.keys()) {
+          this.store.evictColdTier(tableName).then(
+            n => { this.coldEvictionsTotal += n; },
+            () => { /* per-table errors are logged inside evictColdTier */ },
+          );
+        }
+      }, this.coldStorageCfg.sweepIntervalMs);
+      this.coldStorageSweepTimer.unref?.();
+    }
+
     return this.admission.start();
   }
 
-  stop(): Promise<void> {
+  async stop(): Promise<void> {
     if (this.ttlSweeper) { this.ttlSweeper.stop(); this.ttlSweeper = undefined; }
+    if (this.coldStorageSweepTimer) {
+      clearInterval(this.coldStorageSweepTimer);
+      this.coldStorageSweepTimer = undefined;
+    }
+    // Close per-table cold stores so LSM file handles + WAL writers drain.
+    for (const cs of this.coldStores.values()) {
+      try { await cs.stop?.(); } catch { /* best-effort */ }
+    }
+    this.coldStores.clear();
     if (this.adaptiveCapacityTimer) {
       clearInterval(this.adaptiveCapacityTimer);
       this.adaptiveCapacityTimer = undefined;
     }
-    return this.admission.stop();
+    await this.admission.stop();
   }
 
   /**
@@ -472,5 +560,19 @@ export class HttpServer {
     const snap = this.metrics.dashboardSnapshot();
     res.json(200, snap, { 'Access-Control-Allow-Origin': '*' });
   }
+}
+
+/**
+ * Coerce a table name into a filesystem-safe directory segment. DDB
+ * names match `[a-zA-Z0-9_.-]{3,255}` so this is mostly a defensive
+ * pass-through, but `.` / `..` slip through the regex; resolve relative
+ * to the data dir before use to defeat any traversal trick a non-DDB
+ * call site might trigger.
+ */
+function sanitizeForFs(name: string): string {
+  // Strip path separators and dot-prefixed names.
+  const cleaned = name.replace(/[/\\]/g, '_');
+  if (cleaned === '.' || cleaned === '..' || cleaned === '') return '_table';
+  return cleaned;
 }
 

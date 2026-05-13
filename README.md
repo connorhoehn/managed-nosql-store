@@ -291,6 +291,19 @@ Two layers of throttling: a global in-flight ceiling that runs pre-parse (DoS pr
 | `MAX_REQUEST_BODY_BYTES` | `16777216` | 16 MB cap on request body |
 | `REQUEST_READ_TIMEOUT_MS` | `30000` | Slow-loris guard |
 
+### Cold-tier storage (optional)
+
+Set `COLD_STORAGE_DATA_DIR` to spill overflow items from RAM to disk. Each table gets its own LSM-backed cold tier (`src/store/lsm/DiskKVStore.ts`) under `<dir>/<tableName>/`. Cold storage activates per-table at `CreateTable` time; existing tables aren't retro-attached.
+
+Reads stay synchronous-against-hot for `GetItem` / `Query` / `Scan` — the cold tier is consulted only via the `TransactGetItems` prefetch path, where the async fault-in is safe behind the snapshot boundary.
+
+| Var | Default | Notes |
+|-----|---------|-------|
+| `COLD_STORAGE_DATA_DIR` | — | Filesystem root. Setting this enables cold storage. |
+| `COLD_STORAGE_ENABLED` | `true` when dataDir set | Force off with `0` or `false` even if dataDir is set. |
+| `COLD_STORAGE_HOT_BUDGET_BYTES` | `134217728` | 128 MB hot-tier budget per table. LRU evicts to cold above this. |
+| `COLD_STORAGE_SWEEP_INTERVAL_MS` | `10000` | How often the eviction sweeper runs. |
+
 ---
 
 ## Features

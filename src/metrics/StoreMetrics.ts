@@ -74,6 +74,8 @@ export interface DashboardSnapshot {
    * load. Use this to spot noisy partitions before they get throttled.
    */
   hotPartitions?: HotPartition[];
+  /** Cold-tier storage state. Present only when a cold tier is configured. */
+  coldStorage?: ColdStorageSnapshot;
 }
 
 export interface HotPartition {
@@ -81,6 +83,21 @@ export interface HotPartition {
   partition: string;
   readUtil: number;
   writeUtil: number;
+}
+
+/**
+ * Cold-tier storage snapshot. Present only when the operator wired a
+ * cold tier (e.g., `COLD_STORAGE_DATA_DIR` is set). Tables without a
+ * cold tier do not appear in `perTable`.
+ */
+export interface ColdStorageSnapshot {
+  /** Cumulative eviction count since process start. */
+  evictionsTotal: number;
+  /** Per-table cold-tier state. */
+  perTable: Record<string, {
+    /** True if the table currently has a cold tier wired. */
+    enabled: boolean;
+  }>;
 }
 
 export interface PerTableBackpressureSnapshot {
@@ -187,6 +204,7 @@ export class StoreMetrics {
   private backpressureProvider: (() => BackpressureSnapshot) | null = null;
   private perTableBackpressureProvider: (() => PerTableBackpressureSnapshot) | null = null;
   private hotPartitionProvider: (() => HotPartition[]) | null = null;
+  private coldStorageProvider: (() => ColdStorageSnapshot) | null = null;
 
   constructor(nodeId = 'managed-nosql-store') {
     this.registry = new MetricsRegistry(nodeId, {
@@ -425,6 +443,11 @@ export class StoreMetrics {
     this.hotPartitionProvider = provider;
   }
 
+  /** Register a callback returning cold-tier storage state. */
+  setColdStorageProvider(provider: (() => ColdStorageSnapshot) | null): void {
+    this.coldStorageProvider = provider;
+  }
+
   // Per-table metrics
   setTableItemCount(tableName: string, count: number): void {
     if (!this.tableItemCount.has(tableName)) {
@@ -558,6 +581,9 @@ export class StoreMetrics {
     if (this.hotPartitionProvider) {
       const hots = this.hotPartitionProvider();
       if (hots.length > 0) out.hotPartitions = hots;
+    }
+    if (this.coldStorageProvider) {
+      out.coldStorage = this.coldStorageProvider();
     }
     return out;
   }

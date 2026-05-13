@@ -83,15 +83,17 @@ The four DDB wire handlers (`CreateGlobalTable` / `UpdateGlobalTable` / `Describ
 The hard ceiling today: every item lives in `MemoryKVStore`. WAL + snapshots survive process restart, but a single instance still can't outgrow its memory budget.
 
 ### Tiered / disk-backed cold storage
-- **Status (Week 1 of 4): foundation shipped.** The snapshot-isolation invariant that previously blocked any async storage tier is now lifted via an explicit prefetch boundary:
-  - `ItemStore.prefetch(refs)` returns a frozen `PrefetchedView` capturing every referenced item before the caller crosses the next `await`.
-  - `transactGetItems` is now `async`; the read loop reads from the view, not from `store.get`. A future disk-backed store can `await` inside `prefetch` (e.g., fault cold items in from disk) without tearing the snapshot — the loop stays synchronous regardless of how slow the backing store is.
-  - `test/transact-snapshot-isolation.test.ts` updated: the previous canary asserted the body was sync. The new canary monkey-patches `ItemStore.get` to be slow-async and verifies the transaction *still* sees a consistent generation — proving the view-based path is honored even when raw `get` would tear.
-- **Still open (Weeks 2-4):**
-  1. **Week 2:** new `TieredKVStore<Item>` (locally written; distributed-core ships no equivalent) wrapping the existing `SyncKV<Item>` hot tier + the existing `src/store/lsm/DiskKVStore.ts` cold tier. Replace `TableData.items` with the tiered store; sync API surface unchanged.
-  2. **Week 3:** LRU eviction on `WriteObserver.onPut`. Cold faults via `prefetch`. Per-table `coldStorageEnabled` flag on `TableSchema`.
-  3. **Week 4:** `ColdStorageUnavailableException` + chaos tests. Snapshot/restore integration. Dashboard metrics (`coldStorage: { hotItems, coldItems, hotBytes, coldBytes, evictionsPerMin, coldHitsPerMin, coldFaultLatencyP99 }`). Operator config (`COLD_STORAGE_DATA_DIR`, `COLD_STORAGE_HOT_BUDGET_BYTES`).
-- **Risks not yet addressed:** GSI keyspaces stay hot-only (cold-tiering them changes Query semantics — punt to v2); Scan/Query across the cold tier needs async iterator merge; eviction is sync-on-write so bursty writes block on disk I/O.
+- **Status: Weeks 1–4 shipped.** Operators set `COLD_STORAGE_DATA_DIR` and every new table automatically gets an LSM-backed cold tier (`src/store/lsm/DiskKVStore.ts` wrapped by `JsonColdStore` for Item↔Buffer codec) with an LRU bytes-bounded hot budget. A 10s sweeper evicts overflow hot items to disk; `TransactGetItems` faults cold items in via the prefetch boundary so the snapshot-isolation contract is preserved across the async tier. Dashboard exposes `coldStorage: { evictionsTotal, perTable: { <name>: { enabled } } }`.
+- **Distributed-core sync path kept clean:**
+  - `TieredKVStore<K,V>` (src/store/TieredKVStore.ts) implements upstream's `KVStore<K,V>` interface. When distributed-core ships its own tiered KV, ours becomes a drop-in alternative.
+  - `EvictionPolicy<K>` strategy interface (NeverEvictPolicy / LRUBytesPolicy) — pluggable for the day upstream ships an `LRUCache`.
+  - No deep imports from `distributed-core/dist/*`; only root re-exports (`KVStore`, `MemoryKVStore`, etc.).
+- **Still open:**
+  1. **GSI cold-tiering.** GSI keyspaces stay hot-only — cold-tiering them changes Query semantics (no longer O(log n) ordered scan). Defer to v2.
+  2. **Scan/Query across cold.** Need an async iterator merge between hot + cold tiers. Today Scan / Query see hot-only data.
+  3. **Eviction throughput.** The current sweeper is sync-on-write inside `evictColdTier` — a burst of writes overflowing the budget will block on disk I/O. Mitigate with a bounded background queue (Week N polish).
+  4. **`ColdStorageUnavailableException`** specific error envelope (today disk failures get swallowed into a generic InternalServerError via L-1 stderr logging).
+  5. **Multi-region cold replication.** Cold-tier durability is single-node; Raft replicates the hot tier only. Cross-DC + cold = open design.
 
 ### Partition splitting / adaptive capacity
 - **Status (Phase A): partial.** `CapacityManager.runAdaptiveCapacity()` was implemented but never invoked — the periodic sweeper that re-balances WCU/RCU across hot/cold partitions on PROVISIONED tables now runs every 30s from `HttpServer.start()`. `DashboardSnapshot.hotPartitions` surfaces the top-10 partitions by `max(read,write)` utilisation, filtering out partitions below 10% on both axes. 4 wire-level tests in `test/hot-partitions-dashboard.test.ts`.

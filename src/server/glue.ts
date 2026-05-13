@@ -91,6 +91,51 @@ function parsePositive(s: string | undefined, fallback: number): number {
   return Number.isFinite(n) && n > 0 ? n : fallback;
 }
 
+/** Operator config for tiered cold storage. */
+export interface ColdStorageEnvConfig {
+  /** Master switch. When false, cold storage is never wired even if a dataDir is set. */
+  enabled: boolean;
+  /** Filesystem root for per-table cold-tier directories. */
+  dataDir: string;
+  /** Per-table hot-tier budget (bytes); LRU evicts to cold above this. */
+  hotBudgetBytes: number;
+  /** Sweep interval for the eviction sweeper, in ms. */
+  sweepIntervalMs: number;
+}
+
+export const DEFAULT_COLD_HOT_BUDGET_BYTES = 128 * 1024 * 1024;  // 128 MB
+export const DEFAULT_COLD_SWEEP_INTERVAL_MS = 10_000;
+
+/**
+ * Load cold-storage configuration from environment variables.
+ *
+ * - `COLD_STORAGE_ENABLED`            — '0'|'false' disables. Default: disabled
+ *                                       unless `COLD_STORAGE_DATA_DIR` is set.
+ * - `COLD_STORAGE_DATA_DIR`           — root path for per-table cold tier dirs.
+ *                                       Required to enable. No default.
+ * - `COLD_STORAGE_HOT_BUDGET_BYTES`   — per-table hot budget (default 128 MB).
+ * - `COLD_STORAGE_SWEEP_INTERVAL_MS`  — eviction sweep interval (default 10 s).
+ */
+export function loadColdStorageConfigFromEnv(
+  env: NodeJS.ProcessEnv = process.env,
+): ColdStorageEnvConfig {
+  const dataDir = env.COLD_STORAGE_DATA_DIR ?? '';
+  const enabledFlag = env.COLD_STORAGE_ENABLED;
+  // Default: enabled iff a dataDir is supplied. Operators can force off via
+  // COLD_STORAGE_ENABLED=0 even when a dataDir is present.
+  const enabled = dataDir.length > 0 && (
+    enabledFlag === undefined
+      ? true
+      : !(enabledFlag === '0' || enabledFlag.toLowerCase() === 'false')
+  );
+  return {
+    enabled,
+    dataDir,
+    hotBudgetBytes: parsePositive(env.COLD_STORAGE_HOT_BUDGET_BYTES, DEFAULT_COLD_HOT_BUDGET_BYTES),
+    sweepIntervalMs: parsePositive(env.COLD_STORAGE_SWEEP_INTERVAL_MS, DEFAULT_COLD_SWEEP_INTERVAL_MS),
+  };
+}
+
 // ─── DDB error envelope ─────────────────────────────────────────────────────
 
 /**
