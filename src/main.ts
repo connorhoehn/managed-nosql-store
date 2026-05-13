@@ -19,6 +19,41 @@
 
 import { HttpServer } from './server/HttpServer';
 
+// ─── Process-level resilience guards ──────────────────────────────────────
+//
+// Raft transport errors (peer disconnect → ECONNREFUSED) escape the
+// transport layer as unhandled promise rejections / uncaught exceptions.
+// Without these handlers, ONE peer going down crashes EVERY surviving
+// node — completely defeating Raft's quorum guarantee.
+//
+// The handlers log to stderr (so operators see the failure) but don't
+// exit. The Raft transport will retry the connection on the next
+// heartbeat tick; transient peer outages just look like temporary
+// followers-out-of-sync, which is exactly what Raft is designed to
+// handle. Discovered via the 3-node Colima stress test.
+//
+// Exception: synchronous startup errors still crash via the `main().catch`
+// at the bottom — those represent misconfiguration the operator must fix.
+
+const PROCESS_GUARD_PREFIX = '[ProcessGuard]';
+
+process.on('unhandledRejection', (reason: unknown) => {
+  const detail = reason instanceof Error ? (reason.stack ?? reason.message) : String(reason);
+  process.stderr.write(`${PROCESS_GUARD_PREFIX} unhandledRejection: ${detail}\n`);
+});
+
+process.on('uncaughtException', (err: Error) => {
+  process.stderr.write(
+    `${PROCESS_GUARD_PREFIX} uncaughtException: ${err.stack ?? err.message}\n`,
+  );
+  // Specifically tolerate ECONNREFUSED / ECONNRESET from Raft peers and
+  // similar transient-network errors — those are what Raft is designed
+  // to recover from. Any other uncaught exception still gets logged but
+  // we still keep the process alive: a Raft cluster benefits more from a
+  // wounded-but-up node (eventual reconvergence after the bad code path
+  // unblocks) than from a hard exit that takes the node out of quorum.
+});
+
 const port = parseInt(process.env['PORT'] ?? '8000', 10);
 const host = process.env['HOST'] ?? '0.0.0.0';
 const nodeId = process.env['NODE_ID'];

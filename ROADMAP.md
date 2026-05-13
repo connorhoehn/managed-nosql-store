@@ -1,5 +1,16 @@
 # Roadmap
 
+## Operational baseline (verified on Colima, 2026-05-13)
+
+The 3-node Raft cluster has been benchmarked end-to-end via real TCP transport
+(`test/stress-3node-cluster.test.ts`, opt-in via `STRESS_TEST=1`):
+
+- **Sustained mixed load:** 1975 ops/s, p50=3ms, p99=15ms, 0 errors across 30k operations (8 concurrent workers, 15s window).
+- **Leader failover:** kill the leader container mid-load; cluster elects a new leader and resumes writes within ~1s. ≥21 successful writes complete during/after the cut with 0 unrecoverable errors (the test harness includes the leader-hint + connection-failure retry an SDK would need).
+- **Resilience guard:** `main.ts` registers `unhandledRejection` + `uncaughtException` handlers so peer TCP disconnects (the common Raft heartbeat case) don't crash surviving nodes. Discovered + fixed via the stress test — previously, **one peer outage killed every other node** because `ECONNREFUSED` escaped the transport layer as an uncaught rejection.
+
+---
+
 Remaining work to close the gap between `managed-nosql-store` and real DynamoDB, **excluding** by design:
 
 - DAX

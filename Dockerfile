@@ -50,6 +50,13 @@ COPY --from=deps /app/node_modules ./node_modules
 COPY --from=builder /app/dist ./dist
 COPY package.json ./
 
+# Pre-create the conventional cluster data dir with `app` ownership so
+# named volumes (`COMPOSE_FILE: ddb-N-data:/var/lib/ddb`) inherit the
+# right perms on first mount. Without this, the non-root `app` user
+# can't `mkdir` inside the root-owned volume root and Raft startup
+# fails with EACCES. Discovered via the 3-node Colima stress test.
+RUN mkdir -p /var/lib/ddb && chown -R app:app /var/lib/ddb
+
 USER app
 
 HEALTHCHECK --interval=5s --timeout=3s --retries=5 \
