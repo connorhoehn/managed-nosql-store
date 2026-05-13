@@ -212,6 +212,14 @@ export class ItemStore {
    */
   private readonly evictionInProgress = new Set<string>();
   /**
+   * Cumulative eviction count across every source (timer-driven sweeper +
+   * reactive on-put trigger). Surfaced on the dashboard via
+   * `getColdEvictionTotals`.
+   */
+  private coldEvictionsTotal = 0;
+  /** Cumulative cold-tier write failures (disk full, EACCES, etc.). */
+  private coldFailuresTotal = 0;
+  /**
    * Per-table user tag storage (DDB TagResource / UntagResource / ListTagsOfResource).
    * Outer key is the table name; inner map is tag-key -> tag-value. Lazily
    * populated — a table with no tags has no entry. Cleared on `deleteTable`.
@@ -653,10 +661,20 @@ export class ItemStore {
           failures++;
         }
       }
+      this.coldEvictionsTotal += evicted;
+      this.coldFailuresTotal += failures;
       return { evicted, failures };
     } finally {
       this.evictionInProgress.delete(tableName);
     }
+  }
+
+  /** Cumulative cold-tier eviction + failure totals across every source. */
+  getColdEvictionTotals(): { evictionsTotal: number; failuresTotal: number } {
+    return {
+      evictionsTotal: this.coldEvictionsTotal,
+      failuresTotal: this.coldFailuresTotal,
+    };
   }
 
   delete(tableName: string, key: Key): Item | undefined {

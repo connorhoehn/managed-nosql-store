@@ -146,10 +146,6 @@ export class HttpServer {
   private readonly coldStorageCfg: ColdStorageEnvConfig;
   /** Per-table cold stores so we can dispose them at shutdown. */
   private readonly coldStores = new Map<string, ColdItemStore>();
-  /** Cumulative cold-tier eviction count, surfaced on the dashboard. */
-  private coldEvictionsTotal = 0;
-  /** Cumulative cold-tier write failures (disk full, EACCES, etc.). */
-  private coldFailuresTotal = 0;
   readonly metrics: StoreMetrics;
   /** Mirror counter for the `requestThrottle` getter (tests use it). */
   private readonly throttleMirror: RequestThrottle;
@@ -255,8 +251,7 @@ export class HttpServer {
     this.metrics.setHotPartitionProvider(() => this.collectHotPartitions());
     if (this.coldStorageCfg.enabled) {
       this.metrics.setColdStorageProvider(() => ({
-        evictionsTotal: this.coldEvictionsTotal,
-        failuresTotal: this.coldFailuresTotal,
+        ...this.store.getColdEvictionTotals(),
         perTable: Array.from(this.coldStores.keys()).reduce(
           (acc, tableName) => {
             const stats = this.store.getColdTierStats(tableName);
@@ -329,15 +324,12 @@ export class HttpServer {
         // trigger or a previous sweep tick is already evicting. The
         // `ItemStore.isEvictionInProgress` check covers both sources of
         // eviction in one place — see `ItemStore.scheduleEviction`.
+        // Cumulative counters live inside ItemStore so reactive and timer
+        // sweeps both bump them; the dashboard provider reads them via
+        // `getColdEvictionTotals`.
         for (const tableName of this.coldStores.keys()) {
           if (this.store.isEvictionInProgress(tableName)) continue;
-          this.store.evictColdTier(tableName).then(
-            r => {
-              this.coldEvictionsTotal += r.evicted;
-              this.coldFailuresTotal += r.failures;
-            },
-            () => { /* unreachable: evictColdTier doesn't reject */ },
-          );
+          void this.store.evictColdTier(tableName);
         }
       }, this.coldStorageCfg.sweepIntervalMs);
       this.coldStorageSweepTimer.unref?.();
