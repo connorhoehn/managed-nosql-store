@@ -158,12 +158,25 @@ export class PerTableThrottle {
     };
   }
 
-  /** Override the ceiling for a specific table. Persists across calls. */
+  /**
+   * Override the ceiling for a specific table. Persists across calls.
+   * Eagerly materializes the slot so `stats()` reflects the override even
+   * before any traffic has hit the table.
+   */
   setQuota(tableName: string, max: number): void {
     if (max < 1) throw new RangeError(`Quota must be >= 1, got ${max}`);
     this.explicitQuotas.set(tableName, max);
     const slot = this.slots.get(tableName);
-    if (slot) slot.maxInFlight = max;
+    if (slot) {
+      slot.maxInFlight = max;
+    } else {
+      this.slots.set(tableName, {
+        inFlight: 0,
+        totalAccepted: 0,
+        totalRejected: 0,
+        maxInFlight: max,
+      });
+    }
   }
 
   /** Drop an explicit per-table override; the table falls back to default. */
@@ -255,6 +268,29 @@ function parsePositive(s: string | undefined, fallback: number): number {
 
 /** Re-export for callers wiring the wire envelope. */
 export { THROTTLE_ERROR_TYPE, buildThrottleErrorBody };
+
+/**
+ * Derive a per-table in-flight ceiling from DynamoDB-style WCU.
+ *
+ * Heuristic: roughly one in-flight slot per 10 WCU, with a 64-slot floor so
+ * low-provisioned tables still get reasonable concurrency. Caps at the
+ * `defaultMaxInFlight` × 10 to prevent a misconfigured 1B-WCU table from
+ * fully overwhelming the server.
+ *
+ * This is approximate by design — DDB's relationship between WCU and
+ * concurrency depends on item size, partition count, and adaptive
+ * capacity, none of which apply locally. The ceiling is a starvation
+ * guard, not a capacity contract.
+ */
+export function deriveCeilingFromWCU(
+  wcu: number,
+  defaultMaxInFlight: number,
+): number {
+  if (!Number.isFinite(wcu) || wcu <= 0) return defaultMaxInFlight;
+  const floor = 64;
+  const ceiling = defaultMaxInFlight * 10;
+  return Math.min(ceiling, Math.max(floor, Math.ceil(wcu / 10)));
+}
 
 /**
  * Extract every table name a request body touches, in deterministic order.

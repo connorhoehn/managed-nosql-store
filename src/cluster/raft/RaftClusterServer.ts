@@ -40,6 +40,7 @@ import {
   PerTableThrottleConfig,
   loadPerTableThrottleConfigFromEnv,
   extractTableNames,
+  deriveCeilingFromWCU,
 } from '../../server/PerTableThrottle';
 import {
   loadThrottleConfigFromEnv,
@@ -122,6 +123,7 @@ export class RaftClusterServer {
   private readonly throttleMirror: RequestThrottle;
   private readonly throttleEnabled: boolean;
   private readonly perTableThrottle: PerTableThrottle;
+  private readonly perTableCfg: PerTableThrottleConfig;
   private admission: AdmissionHttpServer | null = null;
   private readonly admissionConfig: ConstructorParameters<typeof AdmissionHttpServer>[0];
   private started = false;
@@ -140,10 +142,8 @@ export class RaftClusterServer {
     this.throttleMirror = new RequestThrottle(cfg);
 
     const envPerTableCfg = loadPerTableThrottleConfigFromEnv();
-    this.perTableThrottle = new PerTableThrottle({
-      ...envPerTableCfg,
-      ...(config.perTableThrottle ?? {}),
-    });
+    this.perTableCfg = { ...envPerTableCfg, ...(config.perTableThrottle ?? {}) };
+    this.perTableThrottle = new PerTableThrottle(this.perTableCfg);
 
     const envLimits = loadBodyLimitsFromEnv();
     const limits = { ...envLimits, ...(config.bodyLimits ?? {}) };
@@ -182,6 +182,28 @@ export class RaftClusterServer {
 
     // Start Raft consensus first
     await this.raftNode.start();
+
+    // CreateTable / UpdateTable → per-table quota sync. Fires on each node
+    // after the Raft apply phase, so every follower's local throttle has
+    // the same ceilings as the leader (no leadership-change drift).
+    const syncQuotaFromSchema = (schema: { tableName: string; provisionedThroughput?: { WriteCapacityUnits?: number } }): void => {
+      const wcu = schema.provisionedThroughput?.WriteCapacityUnits;
+      if (typeof wcu === 'number') {
+        this.perTableThrottle.setQuota(
+          schema.tableName,
+          deriveCeilingFromWCU(wcu, this.perTableCfg.defaultMaxInFlight),
+        );
+      } else {
+        this.perTableThrottle.removeQuota(schema.tableName);
+      }
+    };
+    this.raftNode.getStore().addWriteObserver({
+      onTableCreated: syncQuotaFromSchema,
+      onTableUpdated: syncQuotaFromSchema,
+      onTableDeleted: (tableName): void => {
+        this.perTableThrottle.removeQuota(tableName);
+      },
+    });
 
     // Construct + start the AdmissionHttpServer. We construct here (not in
     // the ctor) so each `start()` after a `stop()` gets a fresh listener.

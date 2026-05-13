@@ -181,6 +181,8 @@ async function handleCreateTable(store: ItemStore, body: Record<string, unknown>
   const attrType = (name: string) => attrDefs.find(a => a.AttributeName === name)?.AttributeType ?? 'S';
 
   const streamSpec = (body as any).StreamSpecification;
+  const billingMode = (body as any).BillingMode;
+  const provisionedThroughput = (body as any).ProvisionedThroughput;
   await createTable(store, {
     tableName: TableName,
     hashKey: { name: hashKey.AttributeName, type: attrType(hashKey.AttributeName) as any },
@@ -198,6 +200,8 @@ async function handleCreateTable(store: ItemStore, body: Record<string, unknown>
     }),
     streamEnabled: streamSpec?.StreamEnabled ?? false,
     streamViewType: streamSpec?.StreamViewType,
+    billingMode,
+    provisionedThroughput,
   });
   return { TableDescription: { TableName, TableStatus: 'CREATING' } };
 }
@@ -1044,7 +1048,12 @@ async function handleUpdateTable(store: ItemStore, body: Record<string, unknown>
     throw new ValidationException('GlobalSecondaryIndexUpdate must specify Create, Update, or Delete');
   });
 
-  const out = await updateTable(store, { tableName: TableName, gsiUpdates });
+  const out = await updateTable(store, {
+    tableName: TableName,
+    gsiUpdates,
+    billingMode: b.BillingMode,
+    provisionedThroughput: b.ProvisionedThroughput,
+  });
   const schema = out.tableDescription;
   return { TableDescription: { TableName: schema.tableName, TableStatus: 'UPDATING', KeySchema: buildKeySchema(schema), GlobalSecondaryIndexes: schema.gsis?.map(g => ({ IndexName: g.indexName, KeySchema: buildGSIKeySchema(g), Projection: g.projection, IndexStatus: 'ACTIVE' })) ?? [] } };
 }

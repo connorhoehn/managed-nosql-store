@@ -44,6 +44,7 @@ import {
   PerTableThrottleConfig,
   loadPerTableThrottleConfigFromEnv,
   extractTableNames,
+  deriveCeilingFromWCU,
 } from './PerTableThrottle';
 import {
   loadThrottleConfigFromEnv,
@@ -161,9 +162,33 @@ export class HttpServer {
     this.throttleMirror = new RequestThrottle(cfg);
 
     const envPerTableCfg = loadPerTableThrottleConfigFromEnv();
-    this.perTableThrottle = new PerTableThrottle({
-      ...envPerTableCfg,
-      ...(options.perTableThrottle ?? {}),
+    const perTableCfg = { ...envPerTableCfg, ...(options.perTableThrottle ?? {}) };
+    this.perTableThrottle = new PerTableThrottle(perTableCfg);
+
+    // CreateTable / DeleteTable → per-table quota sync. When a caller creates
+    // a table with `ProvisionedThroughput`, derive a backpressure ceiling
+    // from WCU so noisy-neighbor isolation reflects the operator's intent.
+    // DeleteTable drops the explicit override; the table falls back to
+    // BACKPRESSURE_TABLE_DEFAULT until re-created.
+    const syncQuotaFromSchema = (schema: { tableName: string; provisionedThroughput?: { WriteCapacityUnits?: number } }): void => {
+      const wcu = schema.provisionedThroughput?.WriteCapacityUnits;
+      if (typeof wcu === 'number') {
+        this.perTableThrottle.setQuota(
+          schema.tableName,
+          deriveCeilingFromWCU(wcu, perTableCfg.defaultMaxInFlight),
+        );
+      } else {
+        // Switched away from PROVISIONED (or never had a quota) — fall back
+        // to the default ceiling.
+        this.perTableThrottle.removeQuota(schema.tableName);
+      }
+    };
+    this.store.addWriteObserver({
+      onTableCreated: syncQuotaFromSchema,
+      onTableUpdated: syncQuotaFromSchema,
+      onTableDeleted: (tableName): void => {
+        this.perTableThrottle.removeQuota(tableName);
+      },
     });
 
     const envLimits = loadBodyLimitsFromEnv();

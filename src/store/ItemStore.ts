@@ -97,6 +97,7 @@ export interface WriteObserver {
   onDelete?(tableName: string, keyString: string, old: Item | undefined): void;
   onTableCreated?(schema: TableSchema): void;
   onTableDeleted?(tableName: string): void;
+  onTableUpdated?(schema: TableSchema): void;
 }
 
 /**
@@ -441,6 +442,9 @@ export class ItemStore {
       ...(billingMode !== undefined ? { billingMode } : {}),
       ...(provisionedThroughput !== undefined ? { provisionedThroughput } : {}),
     };
+    // Fire onTableUpdated so observers (per-table backpressure) can react
+    // to throughput changes from UpdateTable / ProvisionedThroughput.
+    for (const obs of this.writeObservers) obs.onTableUpdated?.(td.schema);
   }
 
   private getTable(name: string): TableData {

@@ -106,9 +106,9 @@ The hard ceiling today: every item lives in `MemoryKVStore`. WAL + snapshots sur
 - **Configuration:** `BACKPRESSURE_PER_TABLE_ENABLED`, `BACKPRESSURE_TABLE_DEFAULT`, `BACKPRESSURE_TABLE_UNKNOWN`, `BACKPRESSURE_TABLE_<NAME>` env vars. Programmatic API via `HttpServer.perTableBackpressure.setQuota` / `removeQuota` (mirrored on `RaftClusterServer`).
 - **Dashboard:** `GET /dashboard/metrics` returns `perTableBackpressure: { enabled, unknown, perTable }` with per-table inFlight / totalAccepted / totalRejected / maxInFlight.
 - **Tests:** 14 unit tests (`test/per-table-throttle.test.ts`), 4 wire-level integration tests (`test/per-table-throttle-integration.test.ts`), 2 Raft role-aware tests (`test/raft-per-table-throttle.test.ts`).
+- **Status update:** `CreateTable` / `UpdateTable` with `BillingMode: PROVISIONED` + `ProvisionedThroughput` now auto-derive the per-table ceiling via `deriveCeilingFromWCU(wcu, default)` (heuristic: `max(64, ceil(WCU/10))` with a `default × 10` runaway cap). Fires via a `WriteObserver` on the store so both `HttpServer` (direct path) and `RaftClusterServer` (post-apply on every node) stay in sync without separate plumbing. `DeleteTable` drops the override. 8 unit + wire tests in `test/per-table-quota-derivation.test.ts`.
 - **Still open:**
-  1. Derive ceilings from `CreateTable` / `UpdateTable` `ProvisionedThroughput` automatically.
-  2. Admin API for runtime quota changes (`PUT /admin/quota/:table`), Raft-replicated on cluster mode.
+  1. Admin API for runtime quota changes (`PUT /admin/quota/:table`), Raft-replicated on cluster mode.
 
 ---
 
