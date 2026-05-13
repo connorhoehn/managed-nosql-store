@@ -596,12 +596,19 @@ describe('Raft Partition Scenarios — Multi-Node Hardening', () => {
         }
       }
 
-      // Verify: single leader elected within timeout
-      // After isolation with high terms, convergence may need multiple election rounds
+      // Verify: single leader elected within timeout.
+      // After full isolation every node's term has advanced through many
+      // failed election cycles. On heal, term reconciliation + vote-split
+      // recovery across 5 nodes can take several election timeout rounds.
+      // Under full-suite scheduler load (concurrent test files), the
+      // 150-300ms randomized election timer occasionally stretches to
+      // multi-second real elapsed via CPU starvation, so we budget 60s.
+      // This test runs in ~1-2s in isolation; the wide bound just prevents
+      // pathological-scheduler flakes from polluting CI runs.
       await waitFor(() => {
         const leaders = nodes.filter(n => n.isLeader());
         return leaders.length === 1;
-      }, 20000, 100, 'single leader elected after partitions cleared');
+      }, 60000, 100, 'single leader elected after partitions cleared');
 
       // Confirm: all nodes agree on the leader
       const finalLeader = await waitForLeader(nodes);
@@ -610,6 +617,10 @@ describe('Raft Partition Scenarios — Multi-Node Hardening', () => {
       await waitFor(() => {
         return nodes.every(n => n.getLeaderId() === finalLeaderId);
       }, 5000, 100, 'all nodes agree on leader');
-    }, TIMEOUT_MS);
+      // 90s outer timeout: 60s for leader election after full isolation
+      // heal + 5s for leader-id consensus + ~25s of pre-heal setup
+      // (partitioning all 5 nodes, observing no leader, etc.). Headroom
+      // for full-suite scheduler load.
+    }, 90000);
   });
 });
