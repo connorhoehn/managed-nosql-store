@@ -323,6 +323,26 @@ describe('M-1 — duplicate X-Amz-Target header does not crash', () => {
   });
 });
 
+// ─── M-2 — unknown X-Amz-Target is counted ──────────────────────────────────
+
+describe('M-2 — unknown X-Amz-Target bumps a dedicated counter', () => {
+  it('returns 400 UnknownOperationException and increments unknownTarget metric', async () => {
+    const before = server.metrics.dashboardSnapshot().unknownTarget;
+    const res = await ddbPost('DefinitelyNotAnOp', {});
+    expect(res.status).toBe(400);
+    expect(res.data.__type).toBe('UnknownOperationException');
+    const after = server.metrics.dashboardSnapshot().unknownTarget;
+    expect(after).toBe(before + 1);
+  });
+
+  it('valid operations do NOT bump unknownTarget', async () => {
+    const before = server.metrics.dashboardSnapshot().unknownTarget;
+    await ddbPost('ListTables', {});
+    const after = server.metrics.dashboardSnapshot().unknownTarget;
+    expect(after).toBe(before);
+  });
+});
+
 // ─── M-7 — dashboard lookup path is locked down ─────────────────────────────
 
 describe('M-7 — dashboard candidate paths are static and resolved', () => {
@@ -339,6 +359,43 @@ describe('M-7 — dashboard candidate paths are static and resolved', () => {
     for (const p of DASHBOARD_CANDIDATES) {
       expect(p.split(path.sep)).not.toContain('..');
     }
+  });
+});
+
+// ─── L-2 — ClientRequestToken format validation ─────────────────────────────
+
+describe('L-2 — TransactWriteItems ClientRequestToken format', () => {
+  it('rejects tokens longer than 36 characters', async () => {
+    const res = await ddbPost('TransactWriteItems', {
+      TransactItems: [
+        { Put: { TableName: 'sec_med', Item: { pk: { S: 'L2a' } } } },
+      ],
+      ClientRequestToken: 'x'.repeat(37),
+    });
+    expect(res.status).toBe(400);
+    expect(res.data.__type).toBe('ValidationException');
+    expect(res.data.message).toMatch(/ClientRequestToken/);
+  });
+
+  it('rejects tokens containing whitespace (non-printable ASCII)', async () => {
+    const res = await ddbPost('TransactWriteItems', {
+      TransactItems: [
+        { Put: { TableName: 'sec_med', Item: { pk: { S: 'L2b' } } } },
+      ],
+      ClientRequestToken: 'has space',
+    });
+    expect(res.status).toBe(400);
+    expect(res.data.__type).toBe('ValidationException');
+  });
+
+  it('accepts a 36-char alphanumeric+hyphen token', async () => {
+    const res = await ddbPost('TransactWriteItems', {
+      TransactItems: [
+        { Put: { TableName: 'sec_med', Item: { pk: { S: 'L2c' } } } },
+      ],
+      ClientRequestToken: 'abc-DEF-123-456-789-abc-def-123-4567',  // 36 chars
+    });
+    expect(res.status).toBe(200);
   });
 });
 

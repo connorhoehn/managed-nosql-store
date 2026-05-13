@@ -24,7 +24,10 @@ function tokenize(expr: string): Token[] {
       tokens.push({ type: 'NAME', value: expr.slice(i, j) });
       i = j; continue;
     }
-    if (/[<>!]/.test(expr[i]) || (expr[i] === '<' && expr[i + 1] === '>')) {
+    // M-4: simplified. The original second clause (`expr[i] === '<' && expr[i + 1] === '>'`)
+    // was unreachable because the first regex already matches `<`. Two-char
+    // operators (`<>`, `<=`, `>=`) are detected by the look-ahead below.
+    if (/[<>!]/.test(expr[i])) {
       const two = expr.slice(i, i + 2);
       if (two === '<>' || two === '<=' || two === '>=') { tokens.push({ type: 'OP', value: two }); i += 2; continue; }
       tokens.push({ type: 'OP', value: expr[i] }); i++; continue;

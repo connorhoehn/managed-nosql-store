@@ -58,8 +58,27 @@ export interface TransactWriteItemsInput {
   idempotencyCache?: IdempotencyCache;
 }
 
+/**
+ * L-2: ClientRequestToken format validation.
+ *
+ * DDB constrains the token to 1-36 printable ASCII characters
+ * (`^[!-~]{1,36}$`). Rejecting malformed tokens here matches DDB's
+ * ValidationException so clients catch wire-format mistakes early instead
+ * of silently relying on idempotency that wouldn't apply across SDKs.
+ */
+const CLIENT_REQUEST_TOKEN_PATTERN = /^[!-~]{1,36}$/;
+
+function validateClientRequestToken(token: string): void {
+  if (!CLIENT_REQUEST_TOKEN_PATTERN.test(token)) {
+    throw new ValidationException(
+      `ClientRequestToken must be 1-36 printable ASCII characters (got ${token.length}).`
+    );
+  }
+}
+
 export function transactWriteItems(store: ItemStore, input: TransactWriteItemsInput): void {
   if (input.clientRequestToken) {
+    validateClientRequestToken(input.clientRequestToken);
     const cache = input.idempotencyCache ?? getDefaultIdempotencyCache();
     cache.runSync(input.clientRequestToken, () => {
       executeTransactWrite(store, input);

@@ -48,6 +48,8 @@ export interface DashboardSnapshot {
   tables: Record<string, { itemCount: number; estimatedBytes: number; gsiLagMs: number }>;
   /** Throttled requests count (subset of `errors`). Always present. */
   throttled: number;
+  /** Requests with an unknown X-Amz-Target. Used to detect probing / wire-format bugs. */
+  unknownTarget: number;
   /** Live throttle/backpressure stats. Present when a provider is registered. */
   backpressure?: BackpressureSnapshot;
 }
@@ -141,6 +143,7 @@ export class StoreMetrics {
   // Error + throttle counters
   private errorCount: Counter;
   private throttledCount: Counter;
+  private unknownTargetCount: Counter;
 
   // Rolling-window RPS (not exposed in Prometheus output; powers dashboard JSON only)
   private rps = new RpsTracker();
@@ -215,6 +218,7 @@ export class StoreMetrics {
     // The Prometheus exporter mangles dots → underscores at the wire boundary,
     // producing the canonical scrapable name `ddb_requests_throttled_total`.
     this.throttledCount = this.registry.counter('requests.throttled.total', {});
+    this.unknownTargetCount = this.registry.counter('requests.unknown_target.total', {});
   }
 
   // Operation tracking
@@ -356,6 +360,17 @@ export class StoreMetrics {
     this.errorCount.inc();
   }
 
+  /**
+   * M-2: record an unknown X-Amz-Target. Lets operators spot probing /
+   * wire-format bugs that would otherwise be invisible (the request returns
+   * 400 UnknownOperationException but is not mapped to any OperationName,
+   * so the standard per-op metrics never see it).
+   */
+  recordUnknownTarget(): void {
+    this.unknownTargetCount.inc();
+    this.errorCount.inc();
+  }
+
   /** Register a callback returning live backpressure stats (no allocation when unset). */
   setBackpressureProvider(provider: (() => BackpressureSnapshot) | null): void {
     this.backpressureProvider = provider;
@@ -480,6 +495,7 @@ export class StoreMetrics {
       errors: this.errorCount.get(),
       tables,
       throttled: this.throttledCount.get(),
+      unknownTarget: this.unknownTargetCount.get(),
     };
     if (this.backpressureProvider) {
       out.backpressure = this.backpressureProvider();

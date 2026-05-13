@@ -113,7 +113,13 @@ function mapError(err: unknown): { status: number; body: object } {
   if (err instanceof GlobalTablesError) {
     return { status: 400, body: { __type: (err as GlobalTablesError).code, message: (err as Error).message } };
   }
-  return { status: 500, body: { __type: 'InternalServerError', message: String(err) } };
+  // L-1: log the real error server-side; return a generic message to the
+  // client. `String(err)` previously leaked internal class names / stack
+  // fragments for any unmapped throw, which is mild info disclosure.
+  process.stderr.write(
+    `[InternalServerError] ${err instanceof Error ? err.stack ?? err.message : String(err)}\n`
+  );
+  return { status: 500, body: { __type: 'InternalServerError', message: 'Internal server error' } };
 }
 
 export interface DispatchContext {

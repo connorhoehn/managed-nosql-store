@@ -277,6 +277,23 @@ export function applyUpdateExpression(
   return result;
 }
 
+/**
+ * M-5 invariant (load-bearing).
+ *
+ * `splitOnCommas` and `findTopLevel` (used inside `resolveSetValue` for `+`,
+ * `-`, `if_not_exists`, `list_append`) walk the raw expression string and
+ * only respect `(` / `)` depth — they do NOT respect string or set/list
+ * literals. This is currently safe because DynamoDB update expressions
+ * forbid raw literals: every value must be a `:placeholder` resolved from
+ * `ExpressionAttributeValues`. Placeholders contain only `[A-Za-z0-9_]`, so
+ * they never embed `,`, `(`, `)`, `+`, or `-` characters that would confuse
+ * the splitters.
+ *
+ * If we ever extend the grammar to accept literal values inline (e.g.,
+ * `SET x = "a,b"`), the splitters MUST be updated to skip quoted regions
+ * and bracket-balanced literals — otherwise an attacker-supplied literal
+ * containing `,` or `)` breaks tokenization across SET clauses.
+ */
 function applySet(body: string, item: Item, ctx: ExpressionContext, maxDepth: number): void {
   for (const assignment of splitOnCommas(body)) {
     const eqIdx = assignment.indexOf('=');

@@ -321,6 +321,15 @@ export class HttpServer {
       if (['PutItem', 'UpdateItem', 'DeleteItem', 'BatchWriteItem', 'TransactWriteItems', 'CreateTable', 'DeleteTable'].includes(op)) {
         await this.refreshTableStats();
       }
+    } else if (
+      // M-2: target is shaped like DDB but the op name is unknown. Bump a
+      // dedicated counter so an attacker spamming unknown targets is visible
+      // on the dashboard. (TARGET_TO_OP is a curated subset — the dispatch
+      // path may still handle the op; only flag a true UnknownOperationException.)
+      dispatched.status === 400 &&
+      (dispatched.body as { __type?: string }).__type === 'UnknownOperationException'
+    ) {
+      this.metrics.recordUnknownTarget();
     }
 
     res.json(dispatched.status, dispatched.body, { 'Content-Type': DDB_CT });
