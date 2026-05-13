@@ -253,9 +253,21 @@ export class HttpServer {
     this.metrics.setPerTableBackpressureProvider(() => this.perTableThrottle.stats());
     this.metrics.setHotPartitionProvider(() => this.collectHotPartitions());
     if (this.coldStorageCfg.enabled) {
-      this.metrics.setColdStorageProvider(() => ({
-        ...this.store.getColdEvictionTotals(),
-        perTable: Array.from(this.coldStores.keys()).reduce(
+      this.metrics.setColdStorageProvider(() => {
+        // Side-effect on snapshot: sync the aggregate Prometheus counters
+        // from the monotonic totals held by ItemStore. Keeps Prometheus
+        // alerting (`rate(cold_storage_faults_total[5m])`) and the
+        // dashboard JSON in sync without a separate timer or callback wire.
+        const evictionTotals = this.store.getColdEvictionTotals();
+        const faultsTotal = this.store.getColdFaultTotal();
+        this.metrics.syncColdCounters({
+          evictionsTotal: evictionTotals.evictionsTotal,
+          failuresTotal: evictionTotals.failuresTotal,
+          faultsTotal,
+        });
+        return {
+          ...evictionTotals,
+          perTable: Array.from(this.coldStores.keys()).reduce(
           (acc, tableName) => {
             const stats = this.store.getColdTierStats(tableName);
             acc[tableName] = {
@@ -266,9 +278,10 @@ export class HttpServer {
             };
             return acc;
           },
-          {} as Record<string, { enabled: boolean; hotItems: number; hotBytes: number; coldFaultsTotal: number }>,
-        ),
-      }));
+            {} as Record<string, { enabled: boolean; hotItems: number; hotBytes: number; coldFaultsTotal: number }>,
+          ),
+        };
+      });
     }
 
     this.admission = new AdmissionHttpServer({

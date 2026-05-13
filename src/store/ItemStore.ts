@@ -711,6 +711,17 @@ export class ItemStore {
     };
   }
 
+  /**
+   * Cumulative cold-tier fault count across every table. Used by the
+   * Prometheus exporter (aggregate `cold_storage.faults.total` counter).
+   * Per-table breakdown stays in `getColdTierStats(tableName)`.
+   */
+  getColdFaultTotal(): number {
+    let total = 0;
+    for (const td of this.tables.values()) total += td.coldFaultsTotal;
+    return total;
+  }
+
   delete(tableName: string, key: Key): Item | undefined {
     const td = this.getTable(tableName);
     const k = keyString(td.schema, key);

@@ -217,6 +217,21 @@ export class StoreMetrics {
   private errorCount: Counter;
   private throttledCount: Counter;
   private unknownTargetCount: Counter;
+  // Cold-tier counters (aggregate; per-table breakdown lives on
+  // DashboardSnapshot.coldStorage.perTable). Lazily allocated on first
+  // sync from `ItemStore.getColdEvictionTotals()` so they only show up in
+  // Prometheus output when cold storage is actually enabled.
+  private coldEvictionsCounter: Counter | null = null;
+  private coldFailuresCounter: Counter | null = null;
+  private coldFaultsCounter: Counter | null = null;
+  /**
+   * Last-synced totals from `ItemStore` so the snapshot callback can
+   * compute deltas instead of resetting the (monotonic-by-contract)
+   * Prometheus counters.
+   */
+  private coldSyncedEvictions = 0;
+  private coldSyncedFailures = 0;
+  private coldSyncedFaults = 0;
 
   // Rolling-window RPS (not exposed in Prometheus output; powers dashboard JSON only)
   private rps = new RpsTracker();
@@ -445,6 +460,40 @@ export class StoreMetrics {
   recordUnknownTarget(): void {
     this.unknownTargetCount.inc();
     this.errorCount.inc();
+  }
+
+  /**
+   * Sync the aggregate cold-tier counters from monotonic totals held by
+   * `ItemStore`. Computes the delta against `coldSynced*` and `inc()`s
+   * the Prometheus counters by that delta so the registry's
+   * monotonic-counter contract is preserved.
+   *
+   * Lazy: counters are allocated on first call to keep the metrics
+   * registry clean when cold storage is not configured. The dashboard
+   * provider in `HttpServer` calls this every scrape; bumps happen in
+   * `ItemStore.evictColdTier` and the cold-fault paths, but those
+   * mutations don't have direct access to this registry — sync via the
+   * exposed totals on every snapshot keeps things decoupled.
+   */
+  syncColdCounters(totals: {
+    evictionsTotal: number;
+    failuresTotal: number;
+    faultsTotal: number;
+  }): void {
+    if (!this.coldEvictionsCounter) {
+      this.coldEvictionsCounter = this.registry.counter('cold_storage.evictions.total', {});
+      this.coldFailuresCounter = this.registry.counter('cold_storage.failures.total', {});
+      this.coldFaultsCounter = this.registry.counter('cold_storage.faults.total', {});
+    }
+    const dE = totals.evictionsTotal - this.coldSyncedEvictions;
+    const dFail = totals.failuresTotal - this.coldSyncedFailures;
+    const dFault = totals.faultsTotal - this.coldSyncedFaults;
+    if (dE > 0) this.coldEvictionsCounter.inc(dE);
+    if (dFail > 0) this.coldFailuresCounter!.inc(dFail);
+    if (dFault > 0) this.coldFaultsCounter!.inc(dFault);
+    this.coldSyncedEvictions = totals.evictionsTotal;
+    this.coldSyncedFailures = totals.failuresTotal;
+    this.coldSyncedFaults = totals.faultsTotal;
   }
 
   /** Register a callback returning live backpressure stats (no allocation when unset). */

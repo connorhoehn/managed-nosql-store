@@ -130,6 +130,43 @@ describe('Cold storage — env-driven operator surface', () => {
     expect(payload.S).toBe('X'.repeat(200));
   });
 
+  it('aggregate cold counters appear in the Prometheus registry after activity', async () => {
+    // Capture a baseline of the snapshot, then drive eviction + fault
+    // activity and assert the counters move.
+    await ddbPost('CreateTable', {
+      TableName: 'promtbl',
+      KeySchema: [{ AttributeName: 'pk', KeyType: 'HASH' }],
+      AttributeDefinitions: [{ AttributeName: 'pk', AttributeType: 'S' }],
+    });
+    // Burst writes to trip eviction.
+    for (let i = 0; i < 20; i++) {
+      await ddbPost('PutItem', {
+        TableName: 'promtbl',
+        Item: { pk: { S: `kp-${i}` }, payload: { S: 'P'.repeat(200) } },
+      });
+    }
+    // Read one back via TransactGetItems → forces a prefetch cold-fault.
+    await new Promise(r => setTimeout(r, 100));
+    await ddbPost('TransactGetItems', {
+      TransactItems: [
+        { Get: { TableName: 'promtbl', Key: { pk: { S: 'kp-0' } } } },
+      ],
+    });
+    // Trigger a snapshot so syncColdCounters runs.
+    server.metrics.dashboardSnapshot();
+
+    const promSnap = server.metrics.snapshot();
+    const samples = (promSnap.metrics ?? []) as Array<{ name: string; value: number | unknown }>;
+    // Names use the dot-form convention (e.g. `ddb.cold_storage.evictions.total`);
+    // the Prometheus exporter mangles dots → underscores at the wire boundary.
+    const evictions = samples.find(s => s.name === 'ddb.cold_storage.evictions.total');
+    const faults = samples.find(s => s.name === 'ddb.cold_storage.faults.total');
+    expect(evictions).toBeDefined();
+    expect(faults).toBeDefined();
+    // Eviction counter must have moved (burst writes tripped the budget).
+    expect(evictions!.value as number).toBeGreaterThan(0);
+  });
+
   it('DeleteTable detaches the cold tier and removes it from the snapshot', async () => {
     await ddbPost('CreateTable', {
       TableName: 'colddrop',
