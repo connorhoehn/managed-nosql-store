@@ -1,24 +1,32 @@
 # managed-nosql-store
 
-Drop-in replacement for `amazon/dynamodb-local` — DynamoDB-equivalent durable KV store layered on distributed-core for cluster + leader election + replicated log. Provides PutItem/GetItem/UpdateItem/DeleteItem/Query/Scan, BatchGetItem/BatchWriteItem, TransactWriteItems/TransactGetItems, GSI support, and DDB JSON wire protocol compatibility.
+A self-hosted, DynamoDB-compatible KV store. Speaks the DDB JSON wire protocol so any `@aws-sdk/client-dynamodb` client works unchanged — point it at this server instead of AWS.
 
-## DynamoDB Parity (honest)
+Runs as a single container (drop-in for `amazon/dynamodb-local`) or as a clustered StatefulSet on Kubernetes with Raft consensus, durable WAL + snapshots, and a built-in operational dashboard.
 
-- **78% by op count** — equally-weighted across the AWS DDB API surface we target.
-- **96% by shadow-workload weight** — same op set, weighted by actual hit count under the three shadow-workload runners (`websocket-gateway`, `videonowandlater`, `vnl-ads`).
+---
 
-The gap is the long tail (Backup/Restore, Export-to-S3, Global Tables admin v2, Kinesis export, DAX, Contributor Insights, Account-level limits) — none exercised by the shadow workloads. Methodology and op-by-op breakdown: [docs/parity-assessment-2026-05-06.md](docs/parity-assessment-2026-05-06.md).
+## Quick Start
 
-## Quick Start (< 5 minutes)
-
-### Hello World
+### 1. Run the server
 
 ```bash
-# 1. Start the server (Docker)
-docker run -p 8000:8000 ghcr.io/connorhoehn/managed-nosql-store:latest
+docker run --rm -p 8000:8000 ghcr.io/connorhoehn/managed-nosql-store:latest
+```
 
-# 2. Create hello-world.ts
-cat > hello-world.ts << 'EOF'
+Server is up on `http://localhost:8000`. The healthcheck (`HEALTHCHECK` in the image) becomes healthy within a few seconds.
+
+### 2. Talk to it with any AWS SDK
+
+```bash
+# AWS CLI
+aws dynamodb list-tables \
+  --endpoint-url http://localhost:8000 \
+  --region local
+```
+
+```typescript
+// Node — @aws-sdk/client-dynamodb
 import { DynamoDBClient, CreateTableCommand, PutItemCommand, GetItemCommand } from '@aws-sdk/client-dynamodb';
 
 const ddb = new DynamoDBClient({
@@ -27,367 +35,314 @@ const ddb = new DynamoDBClient({
   credentials: { accessKeyId: 'test', secretAccessKey: 'test' },
 });
 
-async function main() {
-  // Create table
-  await ddb.send(new CreateTableCommand({
-    TableName: 'users',
-    KeySchema: [{ AttributeName: 'userId', KeyType: 'HASH' }],
-    AttributeDefinitions: [{ AttributeName: 'userId', AttributeType: 'S' }],
-    BillingMode: 'PAY_PER_REQUEST',
-  }));
-  
-  // Put item
-  await ddb.send(new PutItemCommand({
-    TableName: 'users',
-    Item: { userId: { S: 'user123' }, name: { S: 'Alice' }, age: { N: '30' } },
-  }));
-  
-  // Get item
-  const result = await ddb.send(new GetItemCommand({
-    TableName: 'users',
-    Key: { userId: { S: 'user123' } },
-  }));
-  
-  console.log('Retrieved:', result.Item);
-}
+await ddb.send(new CreateTableCommand({
+  TableName: 'users',
+  KeySchema: [{ AttributeName: 'userId', KeyType: 'HASH' }],
+  AttributeDefinitions: [{ AttributeName: 'userId', AttributeType: 'S' }],
+  BillingMode: 'PAY_PER_REQUEST',
+}));
 
-main();
-EOF
+await ddb.send(new PutItemCommand({
+  TableName: 'users',
+  Item: { userId: { S: 'u-1' }, name: { S: 'Alice' } },
+}));
 
-# 3. Run it
-npx tsx hello-world.ts
+const { Item } = await ddb.send(new GetItemCommand({
+  TableName: 'users',
+  Key: { userId: { S: 'u-1' } },
+}));
+console.log(Item);
 ```
 
-**Zero code changes required** — swap `amazon/dynamodb-local` → `managed-nosql-store` in docker-compose and you're done.
+Any SDK that speaks the DDB JSON wire protocol works (Go, Python boto3, Java, Rust). Credentials are accepted but not validated — pass anything.
 
-### From Source
+### 3. Open the dashboard
 
-```bash
-npm install
-npm run build
-npm start  # listens on http://localhost:8000
+```
+http://localhost:8000/dashboard
 ```
 
-## Features
+Live ops/sec, latency p50/p95/p99, per-table item counts, error rate. Metrics JSON at `GET /dashboard/metrics`.
 
-### Supported Operations
+---
 
-| Operation | Status | Notes |
-|-----------|--------|-------|
-| **Table Management** | | |
-| CreateTable | ✅ | Hash + range keys, GSIs, LSIs, StreamSpecification, BillingMode |
-| ListTables | ✅ | |
-| DescribeTable | ✅ | |
-| DeleteTable | ✅ | Drops items, GSI keyspaces, stream/TTL state; returns `TableStatus: DELETING` |
-| UpdateTable | ✅ | `GlobalSecondaryIndexUpdates` (Create/Delete), synchronous backfill, 20-GSI cap |
-| **Single Item Ops** | | |
-| PutItem | ✅ | ConditionExpression, ReturnValues |
-| GetItem | ✅ | ConsistentRead, ProjectionExpression |
-| UpdateItem | ✅ | SET/ADD/REMOVE/DELETE, if_not_exists, list_append |
-| DeleteItem | ✅ | ConditionExpression, ReturnValues |
-| **Query & Scan** | | |
-| Query | ✅ | Base table + GSI, KeyConditionExpression, FilterExpression, pagination |
-| Scan | ✅ | FilterExpression, parallel scan (Segment/TotalSegments), pagination |
-| **Batch Ops** | | |
-| BatchGetItem | ✅ | Up to 100 items, ProjectionExpression |
-| BatchWriteItem | ✅ | Up to 25 Put+Delete requests |
-| **Transactions** | | |
-| TransactWriteItems | ✅ | ConditionCheck/Put/Update/Delete, all-or-nothing ACID |
-| TransactGetItems | ✅ | Cross-table snapshot reads |
-| **Indexes** | | |
-| Global Secondary Indexes (GSI) | ✅ | Up to 20 per table, KEYS_ONLY/INCLUDE/ALL projections |
-| Local Secondary Indexes (LSI) | ✅ | Same PK, alternate sort key, strong consistency |
-| **Expressions** | | |
-| ConditionExpression | ✅ | attribute_exists/not_exists, =/</>/<=/>=/<>/BETWEEN/IN, AND/OR/NOT, size(), contains(), begins_with() |
-| KeyConditionExpression | ✅ | =, <, >, <=, >=, BETWEEN, begins_with |
-| UpdateExpression | ✅ | SET/ADD/REMOVE/DELETE, if_not_exists, list_append, arithmetic |
-| FilterExpression | ✅ | Post-scan filtering |
-| ProjectionExpression | ✅ | All read operations (GetItem/Query/Scan/Batch/Transact) |
-| **Streams** | ✅ | |
-| DynamoDB Streams | ✅ | NEW_IMAGE/OLD_IMAGE/KEYS_ONLY/NEW_AND_OLD_IMAGES |
-| ListStreams / DescribeStream | ✅ | Per-table |
-| GetShardIterator / GetRecords | ✅ | TRIM_HORIZON / LATEST / AT_SEQUENCE_NUMBER / AFTER_SEQUENCE_NUMBER. Backed by `InMemoryChangeFeed` (bounded ring) — evicted-cursor reads raise `ValidationException` |
-| Stream Consumers | ✅ | At-least-once delivery, checkpointing, see `docs/streams-consumer-guide.md` |
-| **Other** | | |
-| TTL (UpdateTimeToLive / DescribeTimeToLive) | ✅ | Background sweeper (5-min interval), emits `REMOVE` stream events |
-| Pagination | ✅ | Query/Scan with LastEvaluatedKey/ExclusiveStartKey |
-| Admission control / backpressure | ✅ | `RequestThrottle` returns `ProvisionedThroughputExceededException`; tunable via `BACKPRESSURE_*` env vars |
+## Docker
 
-### Data Types
+### docker-compose
 
-✅ S (String), N (Number), B (Binary)  
-✅ SS (String Set), NS (Number Set), BS (Binary Set)  
-✅ M (Map), L (List)  
-✅ NULL, BOOL
-
-## Compatibility
-
-### Wire Protocol
-
-Speaks the DDB JSON wire protocol (`X-Amz-Target: DynamoDB_20120810.*`) — **100% compatible with @aws-sdk/client-dynamodb**.
-
-54 operations tested end-to-end in the compat test suite (see `test/compat-sdk.test.ts`). All green.
-
-### Differences from DynamoDB
-
-| Feature | managed-nosql-store | Real DynamoDB |
-|---------|---------------------|---------------|
-| GSI consistency | **Synchronous** (always up-to-date) | Eventually consistent (lag) |
-| Capacity tracking | Not tracked | ConsumedCapacity returned |
-| Throttling | Admission-control (in-flight ceiling via `RequestThrottle`; returns `ProvisionedThroughputExceededException` / HTTP 429) | Provisioned/on-demand WCU/RCU limits |
-| Item size limit | ✅ 400 KB | ✅ 400 KB |
-| Batch size limits | ✅ 25 writes / 100 gets | ✅ 25 writes / 100 gets |
-| Transaction limits | ✅ 100 items / 4 MB | ✅ 100 items / 4 MB |
-
-### Differences from dynamodb-local
-
-| Feature | managed-nosql-store | amazon/dynamodb-local |
-|---------|---------------------|------------------------|
-| GSI maintenance | Leader-elected background writer | In-process |
-| Clustering | ✅ Raft-backed (`RaftClusterServer`) + in-process `MultiNodeCluster` | ❌ Single-node only |
-| Anti-entropy | ✅ Periodic Merkle sync (`src/cluster/antientropy/`) | ❌ Not applicable |
-| Streams | ✅ `InMemoryChangeFeed`-backed, opt-in per table via `StreamSpecification` | Opt-in per table |
-| Cross-DC replication | 🟡 `GlobalTables` scaffolding + shard export (see `src/cluster/GlobalTables.ts`)¹ | ❌ Not supported |
-| Persistent storage | In-memory + WAL + snapshots (PITR via `WalManager` + `SnapshotManager`) | -inMemory or -dbPath file |
-
-¹ **Global Tables is aspirational / experimental in v0.1.0.** `src/cluster/GlobalTables.ts` is self-documented as scaffolding (top-of-file comment) — the per-attribute `LWWRegister` conflict resolution is real and tested, but the cross-DC replication path depends on a `distributed-core` `CrossDCReplicator` API surface that diverged from what the module was written against. `start()` raises an explicit "not implemented" error rather than crashing. Treat the row as a public-surface placeholder, not a shipping feature.
-
-## Development
-
-```bash
-# Install
-npm install
-
-# Type check
-npm run typecheck
-
-# Run unit tests
-npm test
-
-# Run E2E Docker tests (requires Docker daemon — see "Running e2e-docker tests" below)
-npm test -- e2e-docker.test.ts
-
-# Run Docker compat test script
-./test-docker-compat.sh
-
-# Build
-npm run build
-
-# Start server
-npm start
+```yaml
+services:
+  ddb:
+    image: ghcr.io/connorhoehn/managed-nosql-store:latest
+    ports:
+      - "8000:8000"
+    environment:
+      PORT: "8000"
+      HOST: "0.0.0.0"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8000/ --post-data '{}' --header 'X-Amz-Target: DynamoDB_20120810.ListTables' --header 'Content-Type: application/x-amz-json-1.0' || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
 ```
 
-### Running e2e-docker tests
+A ready-to-use example is at `docker-compose.example.yml`.
 
-`test/e2e-docker.test.ts` boots a real container of `managed-nosql-store` and exercises the full DDB API surface end-to-end via `@aws-sdk/client-dynamodb`. It requires a running Docker daemon. The test suite is skipped automatically (with a `Colima/Docker not available — skipping e2e tests` log line) when no daemon is reachable, so it never produces a hard failure on machines without Docker.
+### Migrating from `amazon/dynamodb-local`
 
-On macOS the project uses **Colima** (not Docker Desktop). One-time setup:
+Swap the image and drop the `command:` flags — env vars replace them:
 
-```bash
-# Install Colima + the Docker CLI (if not already present)
-brew install colima docker
-
-# Start the VM (defaults are fine; bump CPU/RAM if you run heavy workloads)
-colima start
-
-# Sanity-check
-colima status
-docker info
+```diff
+-  image: amazon/dynamodb-local
+-  command: ["-jar", "DynamoDBLocal.jar", "-inMemory", "-port", "8000"]
++  image: ghcr.io/connorhoehn/managed-nosql-store:latest
++  environment:
++    PORT: "8000"
++    HOST: "0.0.0.0"
 ```
 
-Once Colima is running, the e2e suite will execute against a freshly-built container:
+Client code does not change.
 
-```bash
-npm test -- e2e-docker.test.ts
-```
+### Image tags
 
-Notes:
-- The `beforeAll` hook runs `docker build -t managed-nosql-store:e2e-test .` and `docker run -d -p 8003:8000 ...` against the project's `Dockerfile`. The container is torn down in `afterAll`.
-- If you need to rebuild from scratch, remove the cached image first: `docker rmi managed-nosql-store:e2e-test`.
-- To stop Colima when done: `colima stop`.
+| Tag | What |
+|-----|------|
+| `latest` | Most recent commit on `main` |
+| `vX.Y.Z` | Semver release |
+| `main-<sha>` | Per-commit builds |
 
-## Deployment
+The image is multi-stage, runs as a non-root `app` user, and ships with a built-in `HEALTHCHECK` against `GET /`.
 
-### Docker Image
+---
 
-Built automatically in CI and pushed to `ghcr.io/connorhoehn/managed-nosql-store:latest`.
+## Kubernetes
 
-Tags:
-- `latest` — most recent commit on main
-- `vX.Y.Z` — semver releases
-- `main-<sha>` — per-commit builds
+Two deployment shapes: **single-node** (ephemeral, like dynamodb-local) and **clustered** (Raft, 3+ replicas, durable).
 
-See `.planning/ci/github-actions-proposal.yml` for the CI/CD pipeline (operator to commit to `.github/workflows/ci.yml`).
+### Single-node Deployment
 
-### Kubernetes / Helm
+For dev/test/CI. No replication, no durability across pod restarts.
 
 ```yaml
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: dynamodb
+  name: ddb
 spec:
   replicas: 1
+  selector: { matchLabels: { app: ddb } }
   template:
+    metadata: { labels: { app: ddb } }
     spec:
       containers:
-        - name: dynamodb
+        - name: ddb
+          image: ghcr.io/connorhoehn/managed-nosql-store:latest
+          ports: [{ containerPort: 8000, name: http }]
+          env:
+            - { name: PORT, value: "8000" }
+            - { name: HOST, value: "0.0.0.0" }
+          readinessProbe:
+            httpGet: { path: /, port: http }
+            periodSeconds: 5
+          resources:
+            requests: { cpu: 100m, memory: 256Mi }
+            limits:   { cpu: "1",  memory: 1Gi }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: ddb }
+spec:
+  selector: { app: ddb }
+  ports: [{ port: 8000, targetPort: http, name: http }]
+```
+
+Apps in-cluster reach it at `http://ddb:8000`.
+
+### Clustered StatefulSet (3-node Raft)
+
+Production shape. Writes go through Raft consensus; the leader applies and replicates to followers. Followers redirect writes to the leader. Survives single-node failure.
+
+```yaml
+apiVersion: v1
+kind: Service
+metadata: { name: ddb-peers }     # headless service for peer DNS
+spec:
+  clusterIP: None
+  selector: { app: ddb }
+  ports:
+    - { port: 8000, name: http }
+    - { port: 9000, name: raft }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: ddb }           # client-facing service
+spec:
+  selector: { app: ddb }
+  ports: [{ port: 8000, targetPort: http, name: http }]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: { name: ddb }
+spec:
+  serviceName: ddb-peers
+  replicas: 3
+  selector: { matchLabels: { app: ddb } }
+  template:
+    metadata: { labels: { app: ddb } }
+    spec:
+      containers:
+        - name: ddb
           image: ghcr.io/connorhoehn/managed-nosql-store:latest
           ports:
-            - containerPort: 8000
+            - { containerPort: 8000, name: http }
+            - { containerPort: 9000, name: raft }
           env:
-            - name: PORT
-              value: "8000"
-            - name: HOST
-              value: "0.0.0.0"
+            - { name: PORT,             value: "8000" }
+            - { name: HOST,             value: "0.0.0.0" }
+            - { name: CLUSTER_PORT,     value: "9000" }
+            - { name: DATA_DIR,         value: "/var/lib/ddb/raft" }
+            # NODE_ID and ANNOUNCE_ADDRESS resolve per-pod from the
+            # StatefulSet ordinal hostname (ddb-0, ddb-1, ddb-2).
+            - name: NODE_ID
+              valueFrom: { fieldRef: { fieldPath: metadata.name } }
+            - name: ANNOUNCE_ADDRESS
+              value: "$(NODE_ID).ddb-peers"
+            - name: CLUSTER_NODES
+              value: "ddb-0,ddb-1,ddb-2"
+            - name: CLUSTER_SEEDS
+              value: "ddb-0.ddb-peers:9000,ddb-1.ddb-peers:9000,ddb-2.ddb-peers:9000"
+          readinessProbe:
+            httpGet: { path: /, port: http }
+            periodSeconds: 5
+          volumeMounts:
+            - { name: data, mountPath: /var/lib/ddb }
+          resources:
+            requests: { cpu: 500m, memory: 1Gi }
+            limits:   { cpu: "2",  memory: 4Gi }
+  volumeClaimTemplates:
+    - metadata: { name: data }
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources: { requests: { storage: 20Gi } }
 ```
 
-## Examples
+Notes:
+- `CLUSTER_NODES` lists every peer's `NODE_ID` (including self). For a 5-node cluster, add `ddb-3,ddb-4` and a matching pair to `CLUSTER_SEEDS`.
+- `ANNOUNCE_ADDRESS` must be reachable by all peers. With a headless service, `<pod-name>.<service>` resolves to the pod IP.
+- `DATA_DIR` lives on a `PersistentVolumeClaim` so the Raft log and snapshots survive pod restarts.
+- All data lives in memory at runtime — size memory for your working set. The WAL + snapshots protect against process restart, not OOM.
 
-### Query with GSI
+### TLS between Raft peers (optional)
 
-```typescript
-// Query GSI by status
-const result = await ddb.send(new QueryCommand({
-  TableName: 'orders',
-  IndexName: 'by-status',
-  KeyConditionExpression: '#status = :status',
-  ExpressionAttributeNames: { '#status': 'status' },
-  ExpressionAttributeValues: { ':status': { S: 'pending' } },
-  Limit: 20,
-}));
-```
+Set `CLUSTER_TLS_CERT`, `CLUSTER_TLS_KEY`, and (for mTLS) `CLUSTER_TLS_CA` to PEM paths inside the pod. Mount the certs via a `Secret`.
 
-### Conditional Update
+---
 
-```typescript
-// Increment counter only if < 100
-await ddb.send(new UpdateItemCommand({
-  TableName: 'counters',
-  Key: { counterId: { S: 'views' } },
-  UpdateExpression: 'ADD #count :inc',
-  ConditionExpression: '#count < :max',
-  ExpressionAttributeNames: { '#count': 'count' },
-  ExpressionAttributeValues: { ':inc': { N: '1' }, ':max': { N: '100' } },
-}));
-```
+## Configuration
 
-### Stream Consumer
+All configuration is via environment variables.
 
-See `examples/stream-consumer.ts` and `docs/streams-consumer-guide.md` for a complete example with checkpointing and crash recovery.
+### Core
 
-## Operational Dashboard
+| Var | Default | Notes |
+|-----|---------|-------|
+| `PORT` | `8000` | HTTP API port |
+| `HOST` | `0.0.0.0` | HTTP bind address |
 
-The server ships a built-in web dashboard at `GET /dashboard` (same port as the DDB endpoint, default 8000).
+### Clustered mode (set `NODE_ID` to enable)
 
-```
-# Start the server
-npm run build && node dist/main.js
+| Var | Default | Notes |
+|-----|---------|-------|
+| `NODE_ID` | — | Unique node id. **Setting this enables Raft.** |
+| `CLUSTER_NODES` | — | Comma-separated peer node IDs (including self) |
+| `CLUSTER_PORT` | `9000` | TCP port for Raft transport |
+| `CLUSTER_SEEDS` | — | Comma-separated `host:port` peer seeds |
+| `ANNOUNCE_ADDRESS` | `127.0.0.1` | Address advertised to peers |
+| `DATA_DIR` | `./data/raft` | Raft log + snapshot directory |
+| `CLUSTER_TLS_CERT` | — | PEM cert for in-flight encryption |
+| `CLUSTER_TLS_KEY` | — | PEM private key |
+| `CLUSTER_TLS_CA` | — | PEM CA bundle (enables mTLS) |
+| `CLUSTER_TLS_REQUIRE_CLIENT_AUTH` | `true` | Set `false` to allow non-mTLS peers |
 
-# Open the dashboard
-open http://localhost:8000/dashboard
-```
+### Admission control & limits
 
-The dashboard auto-refreshes every 3 seconds and shows:
+| Var | Default | Notes |
+|-----|---------|-------|
+| `BACKPRESSURE_ENABLED` | `true` | Set `0` or `false` to disable |
+| `BACKPRESSURE_MAX_INFLIGHT` | (server default) | Max concurrent in-flight requests |
+| `BACKPRESSURE_MAX_QUEUE` | = max-inflight | Admission queue cap |
+| `MAX_REQUEST_BODY_BYTES` | `16777216` | 16 MB cap on request body |
+| `REQUEST_READ_TIMEOUT_MS` | `30000` | Slow-loris guard |
 
-| Panel | Description |
-|---|---|
-| **Total Operations** | Cumulative op count since startup |
-| **Ops / sec** | 60-second rolling RPS average |
-| **Latency p50 / p95 / p99** | Aggregated across all operation types |
-| **Errors** | Count of 4xx/5xx responses |
-| **GSI Lag** | Always 0 ms (synchronous GSI writes) |
-| **Tables** | Per-table item count + estimated size |
-| **Operation Latency** | Per-operation p50/p95/p99 breakdown |
+When admission rejects a request, the server returns `HTTP 429` with `ProvisionedThroughputExceededException` — the AWS SDK retries it automatically.
 
-The metrics JSON is also available at `GET /dashboard/metrics` for scripting:
+---
+
+## Features
+
+- **CRUD:** PutItem, GetItem, UpdateItem, DeleteItem
+- **Query & Scan:** KeyConditionExpression, FilterExpression, ProjectionExpression, parallel scan (`Segment`/`TotalSegments`), pagination
+- **Batch:** BatchGetItem (100/op), BatchWriteItem (25/op)
+- **Transactions:** TransactWriteItems, TransactGetItems
+- **Indexes:** GSI (up to 20/table, KEYS_ONLY/INCLUDE/ALL), LSI
+- **Expressions:** Condition, Update (SET/ADD/REMOVE/DELETE, `if_not_exists`, `list_append`, arithmetic), KeyCondition, Filter, Projection
+- **Streams:** `NEW_IMAGE` / `OLD_IMAGE` / `KEYS_ONLY` / `NEW_AND_OLD_IMAGES`; `GetShardIterator` / `GetRecords` with at-least-once consumer pattern (see `docs/streams-consumer-guide.md`)
+- **TTL:** `UpdateTimeToLive` / `DescribeTimeToLive`, background sweeper, emits `REMOVE` stream events
+- **Data types:** S, N, B, SS, NS, BS, M, L, NULL, BOOL
+- **Dashboard:** built-in at `/dashboard`, metrics JSON at `/dashboard/metrics`, Grafana board at `ops/grafana-dashboard.json`
+
+### Differences worth knowing about
+
+| | managed-nosql-store | Real DynamoDB |
+|---|---|---|
+| GSI consistency | Synchronous (0 ms lag) | Eventually consistent |
+| Storage | In-memory + WAL + snapshots (clustered: Raft replicated) | Managed |
+| Throttling | Admission control via in-flight ceiling | Provisioned/on-demand WCU/RCU |
+| `ConsumedCapacity` | Plumbed but not computed (always 0) | Reported |
+| Item / batch / txn size limits | 400 KB / 25 writes / 100 gets / 100 txn-items | Same |
+
+See [ROADMAP.md](ROADMAP.md) for known gaps and the work planned to close them.
+
+---
+
+## Development
 
 ```bash
-curl http://localhost:8000/dashboard/metrics | jq .
+npm install
+npm run typecheck
+npm test
+npm run build
+npm start                          # runs dist/main.js
 ```
 
-Example output:
-```json
-{
-  "uptimeSeconds": 42.3,
-  "opsTotal": { "PutItem": 150, "Query": 80, "GetItem": 200 },
-  "opsPerSec": 7.2,
-  "latency": {
-    "PutItem":  { "p50": 0.1, "p95": 0.4, "p99": 1.2, "count": 150 },
-    "Query":    { "p50": 0.3, "p95": 0.9, "p99": 2.1, "count": 80 }
-  },
-  "errors": 0,
-  "tables": {
-    "users": { "itemCount": 1024, "estimatedBytes": 204800, "gsiLagMs": 0 }
-  }
-}
-```
+### E2E Docker tests
 
-## Migration from dynamodb-local
+`test/e2e-docker.test.ts` builds the image and runs the full DDB API surface against it. The suite **skips itself** when no Docker daemon is reachable, so it's safe in any CI.
 
-1. Swap `image: amazon/dynamodb-local` → `image: ghcr.io/connorhoehn/managed-nosql-store:latest` in docker-compose
-2. Remove `-command` flags (managed-nosql-store uses env vars `PORT`/`HOST`)
-3. No code changes required
+macOS: the project uses Colima (`brew install colima docker && colima start`).
 
-See `.planning/migration/websocket-gateway-playbook.md` for a full migration example.
+---
 
 ## Documentation
 
 | Doc | Description |
 |-----|-------------|
 | [API Reference](docs/api-reference.md) | All operations with request/response shapes |
-| [Streams Consumer Guide](docs/streams-consumer-guide.md) | At-least-once delivery, checkpointing, crash recovery |
-| [Dashboard Guide](docs/dashboard-guide.md) | Operational dashboard and metrics API |
-| [Benchmark Results](docs/benchmark-results.md) | Throughput + latency vs dynamodb-local |
-| [Stress Test Results](docs/stress-test-results.md) | Hot partition, high-cardinality GSI, large items |
-| [Cluster Replication Design](docs/cluster-replication-design.md) | Multi-node replication architecture |
-| [Backup & PITR Design](docs/backup-pitr-design.md) | Snapshot + WAL design |
+| [Streams Consumer Guide](docs/streams-consumer-guide.md) | At-least-once delivery, checkpointing |
+| [Dashboard Guide](docs/dashboard-guide.md) | Metrics + Grafana board |
+| [Cluster Replication Design](docs/cluster-replication-design.md) | Multi-node architecture |
+| [Roadmap](ROADMAP.md) | Remaining work to close DDB parity gaps |
 
-### Architecture Decision Records
+### ADRs
 
-| ADR | Decision |
-|-----|----------|
-| [ADR-001](docs/adr/ADR-001-in-memory-storage.md) | In-memory Map storage |
-| [ADR-002](docs/adr/ADR-002-synchronous-gsi-writes.md) | Synchronous GSI writes (always 0ms lag) |
-| [ADR-003](docs/adr/ADR-003-ddb-json-wire-protocol.md) | DynamoDB JSON wire protocol compatibility |
-| [ADR-004](docs/adr/ADR-004-stream-sequence-numbers.md) | Stream sequence number design |
-| [ADR-005](docs/adr/ADR-005-in-process-cluster.md) | In-process cluster vs distributed Raft |
+- [ADR-001](docs/adr/ADR-001-in-memory-storage.md) — In-memory Map storage
+- [ADR-002](docs/adr/ADR-002-synchronous-gsi-writes.md) — Synchronous GSI writes
+- [ADR-003](docs/adr/ADR-003-ddb-json-wire-protocol.md) — DDB JSON wire protocol
+- [ADR-004](docs/adr/ADR-004-stream-sequence-numbers.md) — Stream sequence numbers
+- [ADR-005](docs/adr/ADR-005-in-process-cluster.md) — In-process cluster vs distributed Raft
 
-## Current Status
-
-**v0.1.0** — first semver release. See [CHANGELOG.md](CHANGELOG.md) for the
-full breakdown.
-
-**Phase 1-7 Complete** ✅
-- All CRUD operations (Put/Get/Update/Delete/Query/Scan/Batch/Transact)
-- Expressions (Condition/Update/KeyCondition/Filter/Projection)
-- Indexes (GSI up to 20 + LSI up to 5, all projection types)
-- Streams (projections + iterators + GetRecords + at-least-once consumer guide), wired over the wire
-- TTL with background sweeper (O(log N + k)), `UpdateTimeToLive` / `DescribeTimeToLive` wired
-- Table management: Create / Describe / List / Delete / Update (GSI add/remove)
-- DDB JSON wire protocol (54 ops tested)
-- Docker image as drop-in replacement
-- Operational dashboard + metrics API (now includes throttling + backpressure stats)
-- Benchmark harness + stress tests
-- Property-based consistency tests (1000 random seeds)
-- Multi-node in-process cluster with leader failover
-
-**Phase 8 — Landed**
-- ✅ Backup/restore + point-in-time recovery (`SnapshotManager` + `WalManager`)
-- ✅ Distributed Raft consensus (`RaftClusterServer`, `DynamoStateMachine`)
-- ✅ Full-data Raft snapshots (v2 envelope, streaming chunk export)
-- ✅ Anti-entropy / Merkle sync, now over distributed-core's HTTP `MerkleTransport`
-- ✅ Partition routing (`PartitionRouter` on distributed-core `HashPlacement`)
-- 🟡 Global Tables — **aspirational / experimental** (see footnote ¹ above)
-- ✅ Admission control / backpressure (`RequestThrottle`, HTTP 429)
-- ✅ HTTP body size + slow-loris guards via distributed-core `AdmissionHttpServer`
-- ✅ DeleteTable / UpdateTable (add/remove GSI)
-- ✅ Handler-boundary input validation (TableName regex, expression length, depth, attribute-name limits)
-- ✅ Prototype-pollution defense in expression placeholder/name resolution
-- ✅ ConsistentRead / Select / ReturnConsumedCapacity wired (request side; ConsumedCapacity not yet computed)
-
-**Known issues for v0.1.0** — see [CHANGELOG.md](CHANGELOG.md) "Known Issues".
+---
 
 ## License
 
-MIT (or match distributed-core license — operator to decide)
+MIT
