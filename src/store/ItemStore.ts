@@ -622,6 +622,41 @@ export class ItemStore {
   }
 
   /**
+   * Async equivalent of `queryByHashKey` that includes cold-tier items.
+   * Walks the cold tier (when one exists and is scan-capable) and emits
+   * any items whose hash key matches. Hot wins on key conflict.
+   *
+   * Linear over the cold tier — for big cold sets this is slow. A future
+   * v2 should index the cold tier by hash key (cold-aware GSI) so the
+   * lookup is O(log n + k) rather than O(n).
+   *
+   * Falls back to the hot-only sync path when:
+   *   - the table has no cold tier, OR
+   *   - the cold tier doesn't expose `scan()` (feature-detect).
+   */
+  async queryByHashKeyAllTiers(
+    tableName: string,
+    hashKeyName: string,
+    hashKeyValue: AttributeValue,
+  ): Promise<Item[]> {
+    const td = this.getTable(tableName);
+    if (!td.coldStore || !td.coldStore.scan) {
+      return this.queryByHashKey(tableName, hashKeyName, hashKeyValue);
+    }
+    const seen = new Set<string>();
+    const results: Item[] = [];
+    for (const [keyStr, item] of td.items.entries()) {
+      seen.add(keyStr);
+      if (attrEquals(item[hashKeyName], hashKeyValue)) results.push({ ...item });
+    }
+    for await (const { key, item } of td.coldStore.scan()) {
+      if (seen.has(key)) continue;
+      if (attrEquals(item[hashKeyName], hashKeyValue)) results.push(item);
+    }
+    return results;
+  }
+
+  /**
    * Query a GSI using O(log n) range scan on the GSI's KVStore.
    * Returns items matching the GSI hash key, with projection applied.
    */

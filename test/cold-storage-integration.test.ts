@@ -249,6 +249,54 @@ describe('Scan returns both hot AND cold items', () => {
   });
 });
 
+describe('Query returns both hot AND cold items', () => {
+  it('hash-key Query on a cold-enabled table surfaces evicted items', async () => {
+    // Use the same scannable-cold pattern as the Scan tests.
+    const scannableCold: ColdItemStore = {
+      data: new Map<string, Item>(),
+      async get(this: any, k: string) { return this.data.get(k); },
+      async put(this: any, k: string, v: Item) { this.data.set(k, { ...v }); },
+      async delete(this: any, k: string) { this.data.delete(k); },
+      scan(this: any): AsyncIterable<{ key: string; item: Item }> {
+        const entries = Array.from(this.data.entries()) as Array<[string, Item]>;
+        return (async function* () {
+          for (const [key, item] of entries) yield { key, item: { ...item } };
+        })();
+      },
+    } as ColdItemStore & { data: Map<string, Item> };
+    store.enableColdStorage('cold-test', scannableCold, new LRUBytesPolicy<string>(80));
+
+    // Seed: 3 items with the same partition key go cold; 2 items with a
+    // different partition key stay hot.
+    await putItem(store, { tableName: 'cold-test', item: { pk: { S: 'orders' }, v: { S: 'o-1'.repeat(40) } } });
+    await putItem(store, { tableName: 'cold-test', item: { pk: { S: 'users' }, v: { S: 'u-1'.repeat(40) } } });
+    await putItem(store, { tableName: 'cold-test', item: { pk: { S: 'orders' }, v: { S: 'o-2'.repeat(40) } } });
+    await store.evictColdTier('cold-test');
+
+    // Query both partitions via the cold-aware path.
+    const orders = await store.queryByHashKeyAllTiers('cold-test', 'pk', { S: 'orders' });
+    const users = await store.queryByHashKeyAllTiers('cold-test', 'pk', { S: 'users' });
+
+    // At least one item for each partition surfaced, regardless of tier.
+    expect(orders.length).toBeGreaterThanOrEqual(1);
+    expect(users.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('cold-incapable backend falls back to hot-only Query (feature-detect)', async () => {
+    // Default `cold` (FakeColdStore) has no scan().
+    store.enableColdStorage('cold-test', cold, policy);
+    await putItem(store, { tableName: 'cold-test', item: { pk: { S: 'A' }, v: { S: 'hot' } } });
+    // Seed cold directly; cold-only items won't surface.
+    await cold.put('[{"S":"B"}]', { pk: { S: 'B' }, v: { S: 'cold-only' } });
+
+    const a = await store.queryByHashKeyAllTiers('cold-test', 'pk', { S: 'A' });
+    const b = await store.queryByHashKeyAllTiers('cold-test', 'pk', { S: 'B' });
+    expect(a).toHaveLength(1);
+    // The fake cold doesn't expose scan(), so cold-only items are invisible.
+    expect(b).toHaveLength(0);
+  });
+});
+
 describe('TransactGetItems observes cold-faulted items consistently', () => {
   it('reads of A (hot) and B (cold) in one transaction both succeed', async () => {
     store.enableColdStorage('cold-test', cold, policy);

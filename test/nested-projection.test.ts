@@ -152,8 +152,8 @@ describe('Nested ProjectionExpression', () => {
   });
 
   describe('Query', () => {
-    it('applies nested projection in query results', () => {
-      const out = query(store, {
+    it('applies nested projection in query results', async () => {
+      const out = await query(store, {
         tableName: 'docs',
         keyConditionExpression: 'id = :id',
         projectionExpression: 'metadata.author',

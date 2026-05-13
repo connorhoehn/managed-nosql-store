@@ -40,7 +40,15 @@ export interface QueryOutput {
   consumedCapacity?: ConsumedCapacity;
 }
 
-export function query(store: ItemStore, input: QueryInput): QueryOutput {
+/**
+ * Query operation.
+ *
+ * Async because tables with cold storage need the merged hot+cold path
+ * via `queryByHashKeyAllTiers`. GSIs stay hot-only — cold-tiering them
+ * is a v2 concern (the existing GSI keyspaces are sorted RAM stores and
+ * making them cold-aware changes Query semantics).
+ */
+export async function query(store: ItemStore, input: QueryInput): Promise<QueryOutput> {
   const {
     tableName,
     keyConditionExpression,
@@ -82,10 +90,14 @@ export function query(store: ItemStore, input: QueryInput): QueryOutput {
   }
 
   if (isGSI) {
-    // Use O(log n) GSI KVStore range scan
+    // Use O(log n) GSI KVStore range scan. GSIs are hot-only — cold-tiering
+    // them changes Query semantics and is a v2 concern.
     candidates = store.queryGSI(tableName, input.indexName!, hashKeyValue);
+  } else if (store.hasColdStorage(tableName)) {
+    // Base table on a cold-tier-enabled table: walk hot + cold for matches.
+    candidates = await store.queryByHashKeyAllTiers(tableName, hashKeyName, hashKeyValue);
   } else {
-    // Base table or LSI: use hash key scan on base table
+    // Base table or LSI on a hot-only table: fast sync path.
     candidates = store.queryByHashKey(tableName, hashKeyName, hashKeyValue);
   }
 
