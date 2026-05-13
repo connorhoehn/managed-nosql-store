@@ -93,6 +93,13 @@ export interface HotPartition {
 export interface ColdStorageSnapshot {
   /** Cumulative eviction count since process start. */
   evictionsTotal: number;
+  /**
+   * Cumulative count of cold-tier write failures (disk full, EACCES,
+   * corrupted SSTable). Items remain in hot RAM on failure, so this is a
+   * warning signal rather than data loss. Non-zero values warrant checking
+   * disk health.
+   */
+  failuresTotal: number;
   /** Per-table cold-tier state. */
   perTable: Record<string, {
     /** True if the table currently has a cold tier wired. */

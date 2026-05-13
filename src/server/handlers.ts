@@ -18,7 +18,7 @@ import { updateTable, GSIUpdate } from '../operations/update-table';
 import { listStreams, describeStream, getShardIterator, getRecords, updateTimeToLive } from '../operations/streams';
 import { tagResource, untagResource, listTagsOfResource } from '../operations/tags';
 import { Item, Key } from '../types';
-import { ConditionalCheckFailedException, ResourceNotFoundException, ResourceInUseException, ValidationException, TransactionCanceledException, ProvisionedThroughputExceededException, ItemCollectionSizeLimitExceededException, TableAlreadyExistsException, TableNotFoundException } from '../errors';
+import { ConditionalCheckFailedException, ResourceNotFoundException, ResourceInUseException, ValidationException, TransactionCanceledException, ProvisionedThroughputExceededException, ItemCollectionSizeLimitExceededException, TableAlreadyExistsException, TableNotFoundException, ColdStorageUnavailableException } from '../errors';
 import {
   validateTableName,
   validateKeySchema,
@@ -95,6 +95,12 @@ function mapError(err: unknown): { status: number; body: object } {
   }
   if (err instanceof TableNotFoundException) {
     return { status: 400, body: { __type: 'TableNotFoundException', message: (err as Error).message } };
+  }
+  if (err instanceof ColdStorageUnavailableException) {
+    // 503: transient infrastructure failure. AWS SDK retry middleware
+    // treats 5xx as retryable, which is the right operator semantic here
+    // (disk full, permission, corrupted SSTable that recovered later).
+    return { status: 503, body: { __type: 'ColdStorageUnavailableException', message: (err as Error).message } };
   }
   if (err instanceof ValidationException) {
     return { status: 400, body: { __type: 'ValidationException', message: (err as Error).message } };

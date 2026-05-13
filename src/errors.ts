@@ -62,3 +62,22 @@ export class PointInTimeRecoveryUnavailableException extends DynamoDBError {
     super('PointInTimeRecoveryUnavailableException', `Point in time recovery is not enabled for table: ${name}`);
   }
 }
+
+/**
+ * Cold-tier storage failure — the on-disk LSM that holds evicted items
+ * is unavailable (full disk, permission denied, corrupted SSTable that
+ * we couldn't recover, etc.). Surfaces as HTTP 503 so AWS SDK retry
+ * middleware treats it as transient.
+ *
+ * Distinct from `InternalServerError` because it's specifically
+ * recoverable infrastructure failure — operators triaging this should
+ * check disk health, not the application.
+ */
+export class ColdStorageUnavailableException extends DynamoDBError {
+  constructor(tableName: string, detail: string) {
+    super(
+      'ColdStorageUnavailableException',
+      `Cold-tier storage is unavailable for table '${tableName}': ${detail}`,
+    );
+  }
+}

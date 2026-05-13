@@ -135,6 +135,17 @@ export interface WriteObserver {
 import type { EvictionPolicy } from './TieredKVStore';
 
 /**
+ * Result of an `evictColdTier` call. `evicted` is the count of items
+ * successfully moved from hot to cold; `failures` is the count of items
+ * that we tried to evict but the cold store rejected (disk full,
+ * permission denied, etc.) — those items stay in hot RAM.
+ */
+export interface EvictionResult {
+  evicted: number;
+  failures: number;
+}
+
+/**
  * Reference to a single item — used by `ItemStore.prefetch` to populate
  * a snapshot view.
  */
@@ -490,12 +501,13 @@ export class ItemStore {
    * Failures (cold-store write error) leave the affected item in hot RAM
    * — the data is not lost, just not yet spilled.
    */
-  async evictColdTier(tableName: string, maxKeys = 64): Promise<number> {
+  async evictColdTier(tableName: string, maxKeys = 64): Promise<EvictionResult> {
     const td = this.tables.get(tableName);
-    if (!td || !td.coldStore || !td.coldEviction) return 0;
+    if (!td || !td.coldStore || !td.coldEviction) return { evicted: 0, failures: 0 };
     const victims = td.coldEviction.select(maxKeys);
-    if (victims.length === 0) return 0;
+    if (victims.length === 0) return { evicted: 0, failures: 0 };
     let evicted = 0;
+    let failures = 0;
     for (const ks of victims) {
       const item = td.items.get(ks);
       if (!item) {
@@ -509,10 +521,14 @@ export class ItemStore {
         evicted++;
       } catch {
         // Eviction failure: keep the item in hot, leave the policy state
-        // alone so a later sweep tries again.
+        // alone so a later sweep tries again. The operator-facing surface
+        // (`HttpServer` periodic sweeper) accumulates `failures` into a
+        // dashboard counter so disk-full / EACCES are visible without
+        // killing the whole batch.
+        failures++;
       }
     }
-    return evicted;
+    return { evicted, failures };
   }
 
   delete(tableName: string, key: Key): Item | undefined {

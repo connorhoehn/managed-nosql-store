@@ -148,6 +148,8 @@ export class HttpServer {
   private readonly coldStores = new Map<string, ColdItemStore>();
   /** Cumulative cold-tier eviction count, surfaced on the dashboard. */
   private coldEvictionsTotal = 0;
+  /** Cumulative cold-tier write failures (disk full, EACCES, etc.). */
+  private coldFailuresTotal = 0;
   readonly metrics: StoreMetrics;
   /** Mirror counter for the `requestThrottle` getter (tests use it). */
   private readonly throttleMirror: RequestThrottle;
@@ -254,6 +256,7 @@ export class HttpServer {
     if (this.coldStorageCfg.enabled) {
       this.metrics.setColdStorageProvider(() => ({
         evictionsTotal: this.coldEvictionsTotal,
+        failuresTotal: this.coldFailuresTotal,
         perTable: Array.from(this.coldStores.keys()).reduce(
           (acc, tableName) => { acc[tableName] = { enabled: true }; return acc; },
           {} as Record<string, { enabled: boolean }>,
@@ -313,12 +316,16 @@ export class HttpServer {
     // configured (the per-table eviction policy reports zero victims).
     if (this.coldStorageCfg.enabled) {
       this.coldStorageSweepTimer = setInterval(() => {
-        // Fire and forget — evictColdTier handles per-table failures
-        // internally; we just accumulate the count for the dashboard.
+        // Fire and forget — evictColdTier swallows per-key failures and
+        // returns them as `failures`. We accumulate both counters for the
+        // dashboard so disk-full / EACCES is visible to operators.
         for (const tableName of this.coldStores.keys()) {
           this.store.evictColdTier(tableName).then(
-            n => { this.coldEvictionsTotal += n; },
-            () => { /* per-table errors are logged inside evictColdTier */ },
+            r => {
+              this.coldEvictionsTotal += r.evicted;
+              this.coldFailuresTotal += r.failures;
+            },
+            () => { /* unreachable: evictColdTier doesn't reject */ },
           );
         }
       }, this.coldStorageCfg.sweepIntervalMs);

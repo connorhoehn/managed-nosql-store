@@ -15,6 +15,7 @@ import { LRUBytesPolicy } from '../src/store/TieredKVStore';
 import { createTable } from '../src/operations/create-table';
 import { putItem } from '../src/operations/put-item';
 import { transactGetItems } from '../src/operations/transact';
+import { ColdStorageUnavailableException } from '../src/errors';
 import type { Item } from '../src/types';
 
 /**
@@ -117,8 +118,9 @@ describe('evictColdTier moves overflow to cold', () => {
     await putItem(store, { tableName: 'cold-test', item: { pk: { S: 'b' }, v: { S: 'BBBBBBBB' } } });
     await putItem(store, { tableName: 'cold-test', item: { pk: { S: 'c' }, v: { S: 'CCCCCCCC' } } });
 
-    const evicted = await store.evictColdTier('cold-test');
-    expect(evicted).toBeGreaterThan(0);
+    const result = await store.evictColdTier('cold-test');
+    expect(result.evicted).toBeGreaterThan(0);
+    expect(result.failures).toBe(0);
     expect(cold.size()).toBeGreaterThan(0);
 
     // The evicted item still resolves via prefetch (cold fault).
@@ -131,13 +133,31 @@ describe('evictColdTier moves overflow to cold', () => {
   it('eviction is a no-op when cold storage is not configured', async () => {
     // No enableColdStorage call.
     await putItem(store, { tableName: 'cold-test', item: { pk: { S: 'a' }, v: { S: 'a'.repeat(1000) } } });
-    expect(await store.evictColdTier('cold-test')).toBe(0);
+    expect(await store.evictColdTier('cold-test')).toEqual({ evicted: 0, failures: 0 });
   });
 
   it('eviction is a no-op when policy reports no victims', async () => {
     store.enableColdStorage('cold-test', cold, policy);
     await putItem(store, { tableName: 'cold-test', item: { pk: { S: 'tiny' }, v: { S: 't' } } });
-    expect(await store.evictColdTier('cold-test')).toBe(0);
+    expect(await store.evictColdTier('cold-test')).toEqual({ evicted: 0, failures: 0 });
+  });
+
+  it('reports per-key failures without losing data', async () => {
+    // Cold store that always fails writes.
+    const flakyCold: ColdItemStore = {
+      get: async () => undefined,
+      put: async () => { throw new Error('simulated disk full'); },
+      delete: async () => { /* no-op */ },
+    };
+    store.enableColdStorage('cold-test', flakyCold, policy);
+    await putItem(store, { tableName: 'cold-test', item: { pk: { S: 'a' }, v: { S: 'A'.repeat(200) } } });
+    await putItem(store, { tableName: 'cold-test', item: { pk: { S: 'b' }, v: { S: 'B'.repeat(200) } } });
+
+    const r = await store.evictColdTier('cold-test');
+    expect(r.evicted).toBe(0);
+    expect(r.failures).toBeGreaterThan(0);
+    // Items stayed in hot.
+    expect(store.get('cold-test', { pk: { S: 'a' } })).toBeDefined();
   });
 });
 
@@ -169,5 +189,15 @@ describe('TransactGetItems observes cold-faulted items consistently', () => {
     expect(out.responses).toHaveLength(2);
     expect((out.responses[0].item!.v as { S: string }).S).toBe('hot');
     expect((out.responses[1].item!.v as { S: string }).S).toBe('cold');
+  });
+});
+
+describe('ColdStorageUnavailableException — error type', () => {
+  it('carries the table name + detail and matches the DDB error envelope shape', () => {
+    const err = new ColdStorageUnavailableException('orders', 'simulated disk full');
+    expect(err.code).toBe('ColdStorageUnavailableException');
+    expect(err.name).toBe('ColdStorageUnavailableException');
+    expect(err.message).toContain('orders');
+    expect(err.message).toContain('simulated disk full');
   });
 });
