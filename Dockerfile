@@ -1,9 +1,32 @@
-# Stage 1: Production dependencies (prune devDeps from host node_modules)
+# Stage 1: Production dependencies.
+#
+# Why not `npm prune --omit=dev`: the host's `package-lock.json` may
+# have resolved `distributed-core` to a `git+ssh://...` URL (npm picks
+# up the host git's SSH form when present). Inside this minimal Alpine
+# image there's no ssh client, so prune tries to re-validate the lock
+# and fails. Manual cleanup of the known devDeps + their transitive-
+# only siblings is simpler and dep-graph-stable.
+#
+# devDeps (per package.json): @aws-sdk/client-dynamodb, @types/node,
+# typescript, vitest. Their transitive-only deps live exclusively under
+# those subtrees, so removing the four roots is enough.
 FROM node:22-alpine AS deps
 WORKDIR /app
 COPY package.json package-lock.json ./
 COPY node_modules/ ./node_modules/
-RUN npm prune --omit=dev
+RUN rm -rf \
+    node_modules/@aws-sdk \
+    node_modules/@types \
+    node_modules/typescript \
+    node_modules/vitest \
+    node_modules/@vitest \
+    node_modules/vite \
+    node_modules/vite-node \
+    node_modules/.bin/vitest \
+    node_modules/.bin/tsc \
+    node_modules/.bin/vite \
+    node_modules/.bin/vite-node \
+    2>/dev/null || true
 
 # Stage 2: Build TypeScript (needs devDeps for tsc)
 FROM node:22-alpine AS builder

@@ -118,7 +118,7 @@ The hard ceiling today: every item lives in `MemoryKVStore`. WAL + snapshots sur
 ## P2 — Test surface & observability
 
 ### Bring shadow runners back to green
-- `test/shadow/run-*.ts` (websocket-gateway, videonowandlater, vnl-ads) are the only end-to-end correctness signal we have against real workload shapes. They need to be wired into CI (currently optional `npm` scripts) and gating release tags.
+- `test/shadow/run-*.ts` (websocket-gateway, videonowandlater, vnl-ads) are the only end-to-end correctness signal we have against real workload shapes. Today they live as optional `npm` scripts; operators run them by hand before releases. No CI pipeline gates them automatically — this project ships without a CI/CD setup by design.
 
 ### Per-op latency histograms in the dashboard
 - **Status: shipped.** `DashboardSnapshot.latency[op]` now includes `min` / `max` / `mean` / `sum` alongside `p50` / `p95` / `p99` / `count`. A worsening `max` is the earliest signal of long-tail regression before a percentile shifts visibly. Bucket-array exposure would require a custom client-side histogram (upstream `HistogramSnapshot` only exposes summary stats); the summary fields cover most operator needs.
@@ -138,7 +138,7 @@ The hard ceiling today: every item lives in `MemoryKVStore`. WAL + snapshots sur
 |------|-------|
 | `DescribeEndpoints` / `DescribeLimits` | Currently wired but return static stubs. Should reflect actual configured limits (`MAX_REQUEST_BODY_BYTES`, throttle ceilings, etc.). |
 | PartiQL coverage audit | `ExecuteStatement` / `BatchExecuteStatement` / `ExecuteTransaction` are wired, but no parity test against real DDB. Add a shadow run that drives the same workload through PartiQL and verifies parity with the Document API. |
-| ~~Multi-arch image~~ | ✅ CI proposal updated to `platforms: linux/amd64,linux/arm64` via `docker/setup-qemu-action`. README documents the local `docker buildx` invocation. Operator still needs to commit `.planning/ci/github-actions-proposal.yml` → `.github/workflows/ci.yml` for the auto-published images. |
+| ~~Multi-arch image~~ | ✅ README documents the local `docker buildx --platform linux/amd64,linux/arm64` invocation. No CI publishes the image automatically — operators build locally and push to their own registry. |
 | ~~Compose example with persistence~~ | ✅ Shipped: `docker-compose-cluster.example.yml` brings up a 3-node Raft cluster with persistent volumes (ddb-0/ddb-1/ddb-2 on ports 8000/8001/8002). |
 
 ---

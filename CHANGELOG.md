@@ -126,12 +126,6 @@ built-in operational dashboard. Targeted as a drop-in replacement for
   documented in
   [`docs/audits/2026-05-06-security-input-validation.md`](docs/audits/2026-05-06-security-input-validation.md)
   (2 critical, 6 high, 7 medium, 4 low, 3 info).
-- **CI workflows** (`parallel/ci-setup`). Initial GitHub Actions
-  `ci.yml` / `release.yml` / `pr-checks.yml`. Workflows were later
-  removed for operator review before re-landing — they are not part of
-  the v0.1.0 tag's `.github/` tree. The proposal lives at
-  `.planning/ci/github-actions-proposal.yml`.
-
 ### Fixed — Wave-4 Bug Fixes (from shadow-workload recon)
 
 - **LEK pagination** (`parallel/fix-lek-residual`). `LastEvaluatedKey`

@@ -103,17 +103,17 @@ Swap the image and drop the `command:` flags — env vars replace them:
 
 Client code does not change.
 
-### Image tags
+### Building the image
 
-| Tag | What |
-|-----|------|
-| `latest` | Most recent commit on `main` |
-| `vX.Y.Z` | Semver release |
-| `main-<sha>` | Per-commit builds |
+This project does not ship a CI pipeline — there is no auto-published `ghcr.io/...` tag to pull. Build the image locally and push to whatever registry you operate.
 
-The image is multi-stage, runs as a non-root `app` user, ships with a built-in `HEALTHCHECK` against `GET /`, and is built for `linux/amd64` + `linux/arm64` (works on Apple Silicon / AWS Graviton without emulation).
+The Dockerfile is multi-stage, runs as a non-root `app` user, and ships with a built-in `HEALTHCHECK` against `GET /`. Single-arch (host platform):
 
-### Building locally (multi-arch)
+```bash
+docker build -t managed-nosql-store:local .
+```
+
+Multi-arch (works on Apple Silicon / AWS Graviton without emulation):
 
 ```bash
 docker buildx create --use --name multiarch || true
@@ -123,6 +123,8 @@ docker buildx build \
   --load \
   .
 ```
+
+The compose examples reference `ghcr.io/connorhoehn/managed-nosql-store:latest` for convenience — swap that for `managed-nosql-store:local` (or your private registry tag) after building.
 
 ---
 
@@ -347,7 +349,7 @@ npm start                          # runs dist/main.js
 
 ### E2E Docker tests
 
-`test/e2e-docker.test.ts` builds the image and runs the full DDB API surface against it. The suite **skips itself** when no Docker daemon is reachable, so it's safe in any CI.
+`test/e2e-docker.test.ts` builds the image and runs the full DDB API surface against it. The suite **skips itself** when no Docker daemon is reachable, so it's safe to run on machines without Docker.
 
 macOS: the project uses Colima (`brew install colima docker && colima start`).
 
