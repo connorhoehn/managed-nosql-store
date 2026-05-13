@@ -41,6 +41,24 @@ describe('StoreMetrics — distributed-core integration', () => {
     expect(typeof registry.histogram).toBe('function');
   });
 
+  it('dashboardSnapshot exposes min/max/mean/sum alongside percentiles', () => {
+    const m = new StoreMetrics('test-node');
+    // Record a distribution with a clear outlier so max != p99 ≈ p50.
+    for (let i = 0; i < 99; i++) m.recordGetItem(1);
+    m.recordGetItem(100);  // outlier
+
+    const snap = m.dashboardSnapshot();
+    const get = snap.latency.GetItem;
+    expect(get).toBeDefined();
+    expect(get.count).toBe(100);
+    expect(get.min).toBe(1);
+    expect(get.max).toBe(100);
+    expect(get.mean).toBeCloseTo(1.99, 2);
+    expect(get.sum).toBe(199);
+    expect(get.p50).toBeGreaterThan(0);
+    expect(get.p99).toBeGreaterThan(0);
+  });
+
   it('all operation record methods work without error', () => {
     const m = new StoreMetrics('test-node');
     expect(() => {

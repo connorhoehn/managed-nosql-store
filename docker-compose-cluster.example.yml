@@ -1,0 +1,111 @@
+# 3-node Raft cluster for local testing without Kubernetes.
+#
+# Brings up three managed-nosql-store nodes (ddb-0, ddb-1, ddb-2) on a
+# shared user-defined network so each can resolve the others by hostname.
+# Each node gets a named volume for its Raft log + snapshots so data
+# survives `docker compose restart`.
+#
+# Usage:
+#   docker compose -f docker-compose-cluster.example.yml up -d
+#
+# All three nodes expose the DDB HTTP API. Point your client at any one
+# (writes are routed to the leader via NotLeaderException; reads serve
+# from the local state machine):
+#   AWS_ENDPOINT_URL=http://localhost:8000  # ddb-0
+#   AWS_ENDPOINT_URL=http://localhost:8001  # ddb-1
+#   AWS_ENDPOINT_URL=http://localhost:8002  # ddb-2
+#
+# Dashboard:
+#   http://localhost:8000/dashboard
+#
+# Inspect cluster status (which node is leader):
+#   curl http://localhost:8000/cluster/status
+#
+# Tear down (removes containers; keeps named volumes — use `down -v` to
+# wipe Raft state too):
+#   docker compose -f docker-compose-cluster.example.yml down
+
+services:
+  ddb-0:
+    image: ghcr.io/connorhoehn/managed-nosql-store:latest
+    container_name: ddb-0
+    hostname: ddb-0
+    ports:
+      - "8000:8000"
+    environment:
+      PORT: "8000"
+      HOST: "0.0.0.0"
+      NODE_ID: "ddb-0"
+      ANNOUNCE_ADDRESS: "ddb-0"
+      CLUSTER_NODES: "ddb-0,ddb-1,ddb-2"
+      CLUSTER_PORT: "9000"
+      CLUSTER_SEEDS: "ddb-0:9000,ddb-1:9000,ddb-2:9000"
+      DATA_DIR: "/var/lib/ddb/raft"
+    volumes:
+      - ddb-0-data:/var/lib/ddb
+    networks:
+      - ddb-cluster
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8000/cluster/status || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  ddb-1:
+    image: ghcr.io/connorhoehn/managed-nosql-store:latest
+    container_name: ddb-1
+    hostname: ddb-1
+    ports:
+      - "8001:8000"
+    environment:
+      PORT: "8000"
+      HOST: "0.0.0.0"
+      NODE_ID: "ddb-1"
+      ANNOUNCE_ADDRESS: "ddb-1"
+      CLUSTER_NODES: "ddb-0,ddb-1,ddb-2"
+      CLUSTER_PORT: "9000"
+      CLUSTER_SEEDS: "ddb-0:9000,ddb-1:9000,ddb-2:9000"
+      DATA_DIR: "/var/lib/ddb/raft"
+    volumes:
+      - ddb-1-data:/var/lib/ddb
+    networks:
+      - ddb-cluster
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8000/cluster/status || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  ddb-2:
+    image: ghcr.io/connorhoehn/managed-nosql-store:latest
+    container_name: ddb-2
+    hostname: ddb-2
+    ports:
+      - "8002:8000"
+    environment:
+      PORT: "8000"
+      HOST: "0.0.0.0"
+      NODE_ID: "ddb-2"
+      ANNOUNCE_ADDRESS: "ddb-2"
+      CLUSTER_NODES: "ddb-0,ddb-1,ddb-2"
+      CLUSTER_PORT: "9000"
+      CLUSTER_SEEDS: "ddb-0:9000,ddb-1:9000,ddb-2:9000"
+      DATA_DIR: "/var/lib/ddb/raft"
+    volumes:
+      - ddb-2-data:/var/lib/ddb
+    networks:
+      - ddb-cluster
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8000/cluster/status || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  ddb-0-data:
+  ddb-1-data:
+  ddb-2-data:
+
+networks:
+  ddb-cluster:
+    driver: bridge

@@ -86,7 +86,7 @@ services:
       retries: 5
 ```
 
-A ready-to-use example is at `docker-compose.example.yml`.
+A ready-to-use example is at `docker-compose.example.yml`. For a 3-node Raft cluster on your laptop (no Kubernetes), use `docker-compose-cluster.example.yml` — it brings up `ddb-0`/`ddb-1`/`ddb-2` on ports 8000/8001/8002 with persistent volumes for each node's Raft log.
 
 ### Migrating from `amazon/dynamodb-local`
 

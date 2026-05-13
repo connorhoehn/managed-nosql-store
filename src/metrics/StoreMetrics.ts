@@ -43,7 +43,21 @@ export interface DashboardSnapshot {
   uptimeSeconds: number;
   opsTotal: Record<string, number>;
   opsPerSec: number;
-  latency: Record<string, { p50: number; p95: number; p99: number; count: number }>;
+  /**
+   * Per-op latency stats. `min`/`max`/`mean`/`sum` are exposed alongside
+   * percentiles so operators can spot long-tail regressions (a worsening
+   * `max` is the earliest signal before a percentile shifts visibly).
+   */
+  latency: Record<string, {
+    p50: number;
+    p95: number;
+    p99: number;
+    count: number;
+    min: number;
+    max: number;
+    mean: number;
+    sum: number;
+  }>;
   errors: number;
   tables: Record<string, { itemCount: number; estimatedBytes: number; gsiLagMs: number }>;
   /** Throttled requests count (subset of `errors`). Always present. */
@@ -480,18 +494,21 @@ export class StoreMetrics {
       ['Scan', this.scanLatency],
     ];
     const latency: DashboardSnapshot['latency'] = {};
-    for (const [name, h] of histograms) {
-      const snap = h.getSnapshot();
-      if (snap.count > 0) {
-        latency[name] = { p50: snap.p50, p95: snap.p90, p99: snap.p99, count: snap.count };
-      }
-    }
-    for (const [name, h] of this.extraLatencies) {
-      const snap = h.getSnapshot();
-      if (snap.count > 0) {
-        latency[name] = { p50: snap.p50, p95: snap.p90, p99: snap.p99, count: snap.count };
-      }
-    }
+    const captureLatency = (name: string, snap: ReturnType<Histogram['getSnapshot']>): void => {
+      if (snap.count === 0) return;
+      latency[name] = {
+        p50: snap.p50,
+        p95: snap.p90,
+        p99: snap.p99,
+        count: snap.count,
+        min: snap.min,
+        max: snap.max,
+        mean: snap.mean,
+        sum: snap.sum,
+      };
+    };
+    for (const [name, h] of histograms) captureLatency(name, h.getSnapshot());
+    for (const [name, h] of this.extraLatencies) captureLatency(name, h.getSnapshot());
 
     const tables: DashboardSnapshot['tables'] = {};
     for (const [name, gauge] of this.tableItemCount) {
