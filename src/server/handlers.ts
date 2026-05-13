@@ -35,6 +35,8 @@ import {
   buildReadCapacity,
   buildWriteCapacity,
   buildWriteCapacityWithGSIs,
+  scaleConsumedCapacity,
+  TRANSACTION_MULTIPLIER,
 } from '../operations/capacity';
 import { executeStatement, batchExecuteStatement, executeTransaction } from '../operations/partiql';
 import { GlobalTableManager, GlobalTablesError } from '../cluster/GlobalTables';
@@ -662,33 +664,64 @@ async function handleBatchWriteItem(store: ItemStore, body: Record<string, unkno
   // Build ConsumedCapacity per table (only for items that were actually processed)
   const resp: Record<string, unknown> = { UnprocessedItems: wireUnprocessedItems };
   if (returnConsumedCapacity && returnConsumedCapacity !== 'NONE') {
+    // Per-table ConsumedCapacity: each Put is charged at the full GSI-aware
+    // WCU rate (the previous implementation only counted the base-table
+    // write and silently omitted GSI propagation cost). Delete costs a
+    // flat 1 WCU minimum at the table.
     const consumedCapacityList: ConsumedCapacity[] = [];
     for (const [tableName, reqs] of Object.entries(rawRequestItems)) {
-      // Determine how many items were actually processed (not in unprocessed)
       const unprocessedCount = out.unprocessedItems[tableName]?.length ?? 0;
       const processedReqs = reqs.slice(0, reqs.length - unprocessedCount);
-      let totalWcu = 0;
+      const schema = (() => {
+        try { return store.getSchema(tableName); } catch { return undefined; }
+      })();
+      let total: ConsumedCapacity | undefined;
+      const merge = (cc: ConsumedCapacity | undefined): void => {
+        if (!cc) return;
+        if (!total) { total = cc; return; }
+        total.CapacityUnits = (total.CapacityUnits ?? 0) + (cc.CapacityUnits ?? 0);
+        total.WriteCapacityUnits = (total.WriteCapacityUnits ?? 0) + (cc.WriteCapacityUnits ?? 0);
+        if (total.Table && cc.Table) {
+          total.Table.CapacityUnits += cc.Table.CapacityUnits;
+          total.Table.WriteCapacityUnits = (total.Table.WriteCapacityUnits ?? 0) + (cc.Table.WriteCapacityUnits ?? 0);
+        } else if (cc.Table) {
+          total.Table = { ...cc.Table };
+        }
+        if (cc.GlobalSecondaryIndexes) {
+          total.GlobalSecondaryIndexes = total.GlobalSecondaryIndexes ?? {};
+          for (const [name, gsi] of Object.entries(cc.GlobalSecondaryIndexes)) {
+            const prev = total.GlobalSecondaryIndexes[name];
+            total.GlobalSecondaryIndexes[name] = prev
+              ? {
+                  CapacityUnits: prev.CapacityUnits + gsi.CapacityUnits,
+                  WriteCapacityUnits: (prev.WriteCapacityUnits ?? 0) + (gsi.WriteCapacityUnits ?? 0),
+                }
+              : { ...gsi };
+          }
+        }
+      };
       for (const r of processedReqs) {
         if (r?.PutRequest) {
           const item = r.PutRequest.Item as Item;
-          const sizeBytes = calculateItemSizeBytes(item);
-          totalWcu += Math.max(1, Math.ceil(sizeBytes / 1024));
+          merge(
+            schema
+              ? buildWriteCapacityWithGSIs(returnConsumedCapacity, tableName, item, schema)
+              : buildWriteCapacity(returnConsumedCapacity, tableName, item),
+          );
         } else if (r?.DeleteRequest) {
-          // Delete costs at least 1 WCU
-          totalWcu += 1;
+          // Delete costs at least 1 WCU against the table itself.
+          const flat: ConsumedCapacity = {
+            TableName: tableName,
+            CapacityUnits: 1,
+            WriteCapacityUnits: 1,
+          };
+          if (returnConsumedCapacity === 'INDEXES') {
+            flat.Table = { CapacityUnits: 1, WriteCapacityUnits: 1 };
+          }
+          merge(flat);
         }
       }
-      if (totalWcu > 0) {
-        const cc: ConsumedCapacity = {
-          TableName: tableName,
-          CapacityUnits: totalWcu,
-          WriteCapacityUnits: totalWcu,
-        };
-        if (returnConsumedCapacity === 'INDEXES') {
-          cc.Table = { CapacityUnits: totalWcu, WriteCapacityUnits: totalWcu };
-        }
-        consumedCapacityList.push(cc);
-      }
+      if (total) consumedCapacityList.push(total);
     }
     if (consumedCapacityList.length > 0) resp['ConsumedCapacity'] = consumedCapacityList;
   }
@@ -800,37 +833,84 @@ async function handleTransactWriteItems(store: ItemStore, body: Record<string, u
 
   const resp: Record<string, unknown> = {};
   if (returnConsumedCapacity && returnConsumedCapacity !== 'NONE') {
-    // TransactWriteItems returns a list of ConsumedCapacity, one per item in the transaction
-    const consumedCapacityList: ConsumedCapacity[] = [];
-    const tableWcu = new Map<string, number>();
+    // TransactWriteItems returns a list of ConsumedCapacity, one per touched
+    // table. Each Put / Update / Delete is charged at the full GSI-aware
+    // WCU rate, then the whole bill is scaled by the 2× DDB transaction
+    // multiplier. ConditionCheck adds a flat 2 WCU to the table (it costs
+    // capacity even on success, per DDB).
+    const perTableCC = new Map<string, ConsumedCapacity>();
+    const addToTable = (cc: ConsumedCapacity): void => {
+      const existing = perTableCC.get(cc.TableName);
+      if (!existing) {
+        perTableCC.set(cc.TableName, cc);
+        return;
+      }
+      // Sum top-level + Table block + per-GSI breakdown.
+      existing.CapacityUnits = (existing.CapacityUnits ?? 0) + (cc.CapacityUnits ?? 0);
+      existing.WriteCapacityUnits = (existing.WriteCapacityUnits ?? 0) + (cc.WriteCapacityUnits ?? 0);
+      if (existing.Table && cc.Table) {
+        existing.Table.CapacityUnits += cc.Table.CapacityUnits;
+        existing.Table.WriteCapacityUnits = (existing.Table.WriteCapacityUnits ?? 0) + (cc.Table.WriteCapacityUnits ?? 0);
+      } else if (cc.Table) {
+        existing.Table = { ...cc.Table };
+      }
+      if (cc.GlobalSecondaryIndexes) {
+        existing.GlobalSecondaryIndexes = existing.GlobalSecondaryIndexes ?? {};
+        for (const [name, gsi] of Object.entries(cc.GlobalSecondaryIndexes)) {
+          const prev = existing.GlobalSecondaryIndexes[name];
+          existing.GlobalSecondaryIndexes[name] = prev
+            ? {
+                CapacityUnits: prev.CapacityUnits + gsi.CapacityUnits,
+                WriteCapacityUnits: (prev.WriteCapacityUnits ?? 0) + (gsi.WriteCapacityUnits ?? 0),
+              }
+            : { ...gsi };
+        }
+      }
+    };
     for (const t of rawTransactItems) {
-      let tableName: string;
-      let wcu = 1;
       if (t.Put) {
-        tableName = t.Put.TableName;
-        const sizeBytes = calculateItemSizeBytes(t.Put.Item as Item);
-        wcu = Math.max(1, Math.ceil(sizeBytes / 1024));
+        const schema = store.getSchema(t.Put.TableName);
+        const cc = buildWriteCapacityWithGSIs(returnConsumedCapacity, t.Put.TableName, t.Put.Item as Item, schema);
+        if (cc) addToTable(cc);
       } else if (t.Update) {
-        tableName = t.Update.TableName;
+        // For Update, we don't have the pre-image at this point; approximate
+        // with a minimum 1 WCU per item against the table only. (TODO: pull
+        // pre/post image up here for GSI cost accuracy.)
+        const flat: ConsumedCapacity = {
+          TableName: t.Update.TableName,
+          CapacityUnits: 1,
+          WriteCapacityUnits: 1,
+        };
+        if (returnConsumedCapacity === 'INDEXES') {
+          flat.Table = { CapacityUnits: 1, WriteCapacityUnits: 1 };
+        }
+        addToTable(flat);
       } else if (t.Delete) {
-        tableName = t.Delete.TableName;
+        const flat: ConsumedCapacity = {
+          TableName: t.Delete.TableName,
+          CapacityUnits: 1,
+          WriteCapacityUnits: 1,
+        };
+        if (returnConsumedCapacity === 'INDEXES') {
+          flat.Table = { CapacityUnits: 1, WriteCapacityUnits: 1 };
+        }
+        addToTable(flat);
       } else if (t.ConditionCheck) {
-        tableName = t.ConditionCheck.TableName;
-      } else {
-        continue;
+        const flat: ConsumedCapacity = {
+          TableName: t.ConditionCheck.TableName,
+          CapacityUnits: 1,
+          WriteCapacityUnits: 1,
+        };
+        if (returnConsumedCapacity === 'INDEXES') {
+          flat.Table = { CapacityUnits: 1, WriteCapacityUnits: 1 };
+        }
+        addToTable(flat);
       }
-      tableWcu.set(tableName, (tableWcu.get(tableName) ?? 0) + wcu);
     }
-    for (const [tableName, totalWcu] of tableWcu) {
-      const cc: ConsumedCapacity = {
-        TableName: tableName,
-        CapacityUnits: totalWcu,
-        WriteCapacityUnits: totalWcu,
-      };
-      if (returnConsumedCapacity === 'INDEXES') {
-        cc.Table = { CapacityUnits: totalWcu, WriteCapacityUnits: totalWcu };
-      }
-      consumedCapacityList.push(cc);
+    const consumedCapacityList: ConsumedCapacity[] = [];
+    for (const cc of perTableCC.values()) {
+      const scaled = scaleConsumedCapacity(cc, TRANSACTION_MULTIPLIER);
+      if (scaled) consumedCapacityList.push(scaled);
     }
     resp['ConsumedCapacity'] = consumedCapacityList;
   }
@@ -895,12 +975,14 @@ async function handleTransactGetItems(store: ItemStore, body: Record<string, unk
   };
 
   if (returnConsumedCapacity && returnConsumedCapacity !== 'NONE') {
+    // Sum strongly-consistent RCU per table, then apply the 2× DDB
+    // transaction multiplier. (Previously the comment claimed 2× but the
+    // code only applied 1×.)
     const tableRcu = new Map<string, number>();
     for (let i = 0; i < out.responses.length; i++) {
       const tableName = rawTransactItems[i].Get.TableName;
       const item = out.responses[i].item;
       const sizeBytes = calculateItemSizeBytes(item);
-      // TransactGetItems always uses strongly consistent reads (2x cost)
       const rcu = Math.max(1, Math.ceil(sizeBytes / 4096));
       tableRcu.set(tableName, (tableRcu.get(tableName) ?? 0) + rcu);
     }
@@ -914,7 +996,8 @@ async function handleTransactGetItems(store: ItemStore, body: Record<string, unk
       if (returnConsumedCapacity === 'INDEXES') {
         cc.Table = { CapacityUnits: totalRcu, ReadCapacityUnits: totalRcu };
       }
-      consumedCapacityList.push(cc);
+      const scaled = scaleConsumedCapacity(cc, TRANSACTION_MULTIPLIER);
+      if (scaled) consumedCapacityList.push(scaled);
     }
     resp['ConsumedCapacity'] = consumedCapacityList;
   }

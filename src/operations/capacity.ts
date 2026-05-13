@@ -191,6 +191,65 @@ export function buildWriteCapacityWithGSIs(
 }
 
 /**
+ * Multiply every capacity field in a `ConsumedCapacity` by `factor`.
+ *
+ * Used to apply DynamoDB's 2× transactional multiplier: TransactWriteItems
+ * and TransactGetItems consume twice the WCU/RCU of an equivalent non-
+ * transactional operation (the extra cost reflects the second underlying
+ * operation that DDB performs to manage the transaction).
+ *
+ * Returns a new `ConsumedCapacity` — the input is not mutated.
+ */
+export function scaleConsumedCapacity(
+  cc: ConsumedCapacity | undefined,
+  factor: number,
+): ConsumedCapacity | undefined {
+  if (!cc || factor === 1) return cc;
+  const out: ConsumedCapacity = { TableName: cc.TableName };
+  if (cc.CapacityUnits !== undefined) out.CapacityUnits = cc.CapacityUnits * factor;
+  if (cc.ReadCapacityUnits !== undefined) out.ReadCapacityUnits = cc.ReadCapacityUnits * factor;
+  if (cc.WriteCapacityUnits !== undefined) out.WriteCapacityUnits = cc.WriteCapacityUnits * factor;
+  if (cc.Table) {
+    out.Table = {
+      CapacityUnits: cc.Table.CapacityUnits * factor,
+      ...(cc.Table.ReadCapacityUnits !== undefined
+        ? { ReadCapacityUnits: cc.Table.ReadCapacityUnits * factor }
+        : {}),
+      ...(cc.Table.WriteCapacityUnits !== undefined
+        ? { WriteCapacityUnits: cc.Table.WriteCapacityUnits * factor }
+        : {}),
+    };
+  }
+  if (cc.GlobalSecondaryIndexes) {
+    out.GlobalSecondaryIndexes = {};
+    for (const [k, v] of Object.entries(cc.GlobalSecondaryIndexes)) {
+      out.GlobalSecondaryIndexes[k] = {
+        CapacityUnits: v.CapacityUnits * factor,
+        ...(v.ReadCapacityUnits !== undefined ? { ReadCapacityUnits: v.ReadCapacityUnits * factor } : {}),
+        ...(v.WriteCapacityUnits !== undefined ? { WriteCapacityUnits: v.WriteCapacityUnits * factor } : {}),
+      };
+    }
+  }
+  if (cc.LocalSecondaryIndexes) {
+    out.LocalSecondaryIndexes = {};
+    for (const [k, v] of Object.entries(cc.LocalSecondaryIndexes)) {
+      out.LocalSecondaryIndexes[k] = {
+        CapacityUnits: v.CapacityUnits * factor,
+        ...(v.ReadCapacityUnits !== undefined ? { ReadCapacityUnits: v.ReadCapacityUnits * factor } : {}),
+        ...(v.WriteCapacityUnits !== undefined ? { WriteCapacityUnits: v.WriteCapacityUnits * factor } : {}),
+      };
+    }
+  }
+  return out;
+}
+
+/**
+ * DDB's transaction multiplier — TransactWriteItems and TransactGetItems
+ * consume 2× the capacity of an equivalent non-transactional operation.
+ */
+export const TRANSACTION_MULTIPLIER = 2;
+
+/**
  * Legacy synthesized read capacity (kept for backward compatibility with
  * callers that don't use CapacityManager yet, e.g. Query/Scan which pass
  * items through).

@@ -17,10 +17,14 @@ Roughly ordered by priority (top items unblock real users; bottom items are nice
 ### Open
 
 #### Compute `ConsumedCapacity`
-- **Today:** `ReturnConsumedCapacity` is plumbed through Query / Scan / Get / Put / Update / Delete / Batch / Transact. Single-item ops emit synthesized values (`capacity.ts:buildReadCapacity` / `buildWriteCapacityWithGSIs`) but Batch / Transact never charge GSI cost and Transact doesn't apply the 2× multiplier. PartiQL emits no `ConsumedCapacity` at all. `HttpServer.refreshTableStats` uses a divergent sizer (`JSON.stringify(items).length`).
-- **Should:** consolidate behind one `src/capacity/ConsumedCapacityCalculator.ts` that owns the per-op response shape; route all handlers + PartiQL through it; converge `refreshTableStats` onto `calculateItemSizeBytes`.
-- **Design:** complete punch-list of files + insertion points exists from the agent research pass — see "ConsumedCapacity research" notes in this session's commit log. Validation via golden-file tests against AWS SDK + dynamodb-local fixture.
-- **Effort:** ~1 week. Recommended order: GetItem → Put/Update/Delete (wires GSI-touched derivation) → Query/Scan (fix pre-filter slice bug) → Batch → Transact (adds 2× multiplier) → PartiQL → HttpServer convergence.
+- **Today:** `ReturnConsumedCapacity` is plumbed through every op. Single-item ops emit accurate values via `buildWriteCapacityWithGSIs` / `buildReadCapacity`. BatchWriteItem, TransactWriteItems, TransactGetItems now also charge GSI cost and apply the 2× DDB transaction multiplier (`scaleConsumedCapacity` + `TRANSACTION_MULTIPLIER`). Pinned with 8 wire-level assertions in `test/consumed-capacity-fixes.test.ts`.
+- **Still open:**
+  1. **TransactWriteItems Update path** charges a flat 1 WCU placeholder — needs pre/post image + `buildWriteCapacityWithGSIs` for accurate cost.
+  2. **UpdateItem** charges `updatedItem ?? key` size; DDB charges `max(pre, post)`. Pre-image needs to be plumbed.
+  3. **PartiQL** (`ExecuteStatement` / `BatchExecuteStatement` / `ExecuteTransaction`) emits no `ConsumedCapacity` at all.
+  4. **Query/Scan** computes capacity from post-`FilterExpression` items; DDB charges on pre-filter scanned bytes.
+  5. **`refreshTableStats` sizer divergence:** uses `JSON.stringify(items).length` instead of `calculateItemSizeBytes` — dashboard table-size and capacity reports disagree.
+- **Effort to fully close:** ~3-4 days remaining. Validation via golden-file tests against AWS SDK + dynamodb-local fixture.
 
 #### Honest `TransactWriteItems` rollback semantics
 - **Today:** two-phase condition-check-then-apply. Condition failures roll the whole txn back (pre-flight phase). There's no rollback once phase-2 begins; a mid-write throw leaves writes partially applied.
