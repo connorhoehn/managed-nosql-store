@@ -102,7 +102,7 @@ async function main() {
 
     const gracefulShutdown = () => {
       process.stdout.write('Graceful shutdown initiated\n');
-      server.stop().then(() => process.exit(0));
+      server.drain(10_000).then(() => process.exit(0));
     };
     process.on('SIGTERM', gracefulShutdown);
     process.on('SIGINT', gracefulShutdown);

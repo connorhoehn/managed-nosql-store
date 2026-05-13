@@ -127,6 +127,7 @@ export class RaftClusterServer {
   private admission: AdmissionHttpServer | null = null;
   private readonly admissionConfig: ConstructorParameters<typeof AdmissionHttpServer>[0];
   private started = false;
+  private _draining = false;
 
   constructor(config: RaftClusterServerConfig) {
     this.httpPort = config.httpPort ?? 8000;
@@ -233,6 +234,41 @@ export class RaftClusterServer {
     this.started = false;
   }
 
+  /** Whether the server is currently draining (rejecting new requests). */
+  get draining(): boolean { return this._draining; }
+
+  /**
+   * Initiate graceful drain: reject new write/read requests with 503 and
+   * wait for in-flight requests to complete (or timeout). Then calls stop().
+   *
+   * Mirrors `HttpServer.drain()` so SIGTERM in clustered mode has the same
+   * shutdown semantics as standalone. Without this, in-flight `PutItem`
+   * proposals get aborted mid-replication when the Raft node shuts down,
+   * leaving partial commit/apply state.
+   *
+   * The `/cluster/status` endpoint stays available during drain so
+   * operators can monitor in-flight progress.
+   *
+   * @param timeoutMs Maximum time to wait for in-flight requests (default 10000ms).
+   */
+  async drain(timeoutMs = 10_000): Promise<void> {
+    this._draining = true;
+    if (!this.admission) {
+      await this.stop();
+      return;
+    }
+    const deadline = Date.now() + timeoutMs;
+    while (this.admission.inFlightCount() > 0 && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    if (this.admission.inFlightCount() > 0) {
+      process.stderr.write(
+        `Drain timeout: ${this.admission.inFlightCount()} requests still in-flight after ${timeoutMs}ms\n`
+      );
+    }
+    await this.stop();
+  }
+
   /**
    * Get the underlying DistributedRaftNode.
    */
@@ -255,13 +291,24 @@ export class RaftClusterServer {
     res: AdmissionResponse,
     trace: ReturnType<typeof extractTraceContext>,
   ): Promise<void> | void {
-    // Health/status endpoint
+    // Health/status endpoint — stays available during drain so operators
+    // can observe shutdown progress.
     if (req.method === 'GET' && req.url === '/cluster/status') {
       res.json(200, {
         nodeId: this.raftNode.config.nodeId,
         role: this.raftNode.getRole(),
         leader: this.raftNode.getLeaderId(),
         term: this.raftNode.getCurrentTerm(),
+      });
+      return;
+    }
+
+    // Drain guard: once `drain()` has been called, reject new writes/reads
+    // with 503 so the in-flight queue can empty. Without this, SIGTERM
+    // aborts proposals mid-replication.
+    if (this._draining) {
+      res.json(503, { __type: 'ServiceUnavailable', message: 'Server is shutting down' }, {
+        'Content-Type': DDB_CT,
       });
       return;
     }
