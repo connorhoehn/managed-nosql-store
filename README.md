@@ -290,6 +290,7 @@ Two layers of throttling: a global in-flight ceiling that runs pre-parse (DoS pr
 | `BACKPRESSURE_TABLE_<NAME>` | — | Explicit override per table, e.g. `BACKPRESSURE_TABLE_users=128` |
 | `MAX_REQUEST_BODY_BYTES` | `16777216` | 16 MB cap on request body |
 | `REQUEST_READ_TIMEOUT_MS` | `30000` | Slow-loris guard |
+| `CAPACITY_PARTITION_BUCKETS` | `256` | Cap on per-table `PartitionState` allocations (token buckets + load trackers). Hash-key cardinality is bounded via SHA-1 first byte mod N. Set to `0` for unlimited per-key isolation. |
 
 ### Cold-tier storage (optional)
 

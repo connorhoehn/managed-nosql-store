@@ -307,9 +307,52 @@ export class CapacityManager {
   private tables = new Map<string, TableState>();
   /** Clock override for testing. */
   private nowFn: () => number;
+  /**
+   * Cardinality cap for the per-partition `PartitionState` map. When set
+   * to a positive integer N, hash keys are bucketed into [0, N) so the
+   * per-table partition map has at most N entries regardless of how many
+   * unique hash keys arrive. Default: 0 (disabled, one PartitionState
+   * per unique hash key — matches the historical behavior that existing
+   * unit tests rely on).
+   *
+   * Production should set this — without a cap, a workload with random
+   * hash keys (UUIDs, hashes) allocates one token bucket + load tracker
+   * per unique key, growing memory unbounded. Real DynamoDB has a small
+   * fixed number of physical partitions per table; bucketing here is the
+   * local equivalent.
+   *
+   * Bucketing uses the first byte of SHA-1 mod `partitionBuckets`. With
+   * bucketCount=256 and the SHA-1 first byte already uniform, collisions
+   * are P(N²/(2·256)) per pair — fine for production workloads, but two
+   * specific test keys (`pk1`, `pk2`) can occasionally collide and break
+   * tests that assume per-key isolation. Tests that need that assumption
+   * leave the cap disabled (default).
+   */
+  private readonly partitionBuckets: number;
 
-  constructor(options?: { nowFn?: () => number }) {
+  constructor(options?: { nowFn?: () => number; partitionBuckets?: number }) {
     this.nowFn = options?.nowFn ?? (() => Date.now());
+    this.partitionBuckets = options?.partitionBuckets ?? 0;
+    if (this.partitionBuckets < 0) {
+      throw new RangeError(`partitionBuckets must be >= 0, got ${this.partitionBuckets}`);
+    }
+  }
+
+  /**
+   * Hash a raw partition key into a bucket id when bucketing is enabled.
+   * Returns the input unchanged when disabled — so existing tests that
+   * pass `pk1` / `pk2` and expect distinct partitions keep working.
+   */
+  private bucketize(rawKey: string): string {
+    if (this.partitionBuckets === 0) return rawKey;
+    // SHA-1 first byte mod buckets. Avoids importing a heavy crypto API
+    // hot-path: createHash('sha1') is in node:crypto, available without
+    // extra deps. Cost is ~µs per call which is negligible vs the
+    // capacity-bookkeeping work that follows.
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const crypto = require('crypto') as typeof import('crypto');
+    const hash = crypto.createHash('sha1').update(rawKey).digest();
+    return `bkt-${hash[0] % this.partitionBuckets}`;
   }
 
   /**
@@ -582,7 +625,11 @@ export class CapacityManager {
   }
 
   private getOrCreatePartition(state: TableState, partitionKey: string): PartitionState {
-    let partition = state.partitions.get(partitionKey);
+    // Bucket the partition key when cardinality-capping is enabled. The
+    // bucket id becomes the actual map key, so each table has at most
+    // `partitionBuckets` entries regardless of unique hash-key count.
+    const mapKey = this.bucketize(partitionKey);
+    let partition = state.partitions.get(mapKey);
     if (!partition) {
       const throughput = state.config.provisionedThroughput;
       const partitionCount = Math.max(1, state.partitions.size + 1);
@@ -609,7 +656,7 @@ export class CapacityManager {
         effectiveReadRate: readRate,
         effectiveWriteRate: writeRate,
       };
-      state.partitions.set(partitionKey, partition);
+      state.partitions.set(mapKey, partition);
     }
     return partition;
   }

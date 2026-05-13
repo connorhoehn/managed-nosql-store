@@ -162,7 +162,17 @@ export class HttpServer {
   constructor(store?: ItemStore, private options: HttpServerOptions = {}) {
     this.store = store ?? new ItemStore();
     this.metrics = new StoreMetrics();
-    this.capacityManager = options.capacityManager ?? new CapacityManager();
+    // Production CapacityManager opts into cardinality-capped partition
+    // bookkeeping so a workload with high hash-key cardinality (UUIDs,
+    // hashes) doesn't allocate one token bucket per unique key. Default
+    // 256 buckets matches the "small fixed number of physical partitions"
+    // model. Operator can override via `CAPACITY_PARTITION_BUCKETS`; set
+    // to `0` to disable bucketing (per-key isolation, unbounded memory).
+    const envBuckets = process.env['CAPACITY_PARTITION_BUCKETS'];
+    const partitionBuckets = envBuckets !== undefined
+      ? Math.max(0, Number.parseInt(envBuckets, 10) || 0)
+      : 256;
+    this.capacityManager = options.capacityManager ?? new CapacityManager({ partitionBuckets });
     this.dispatchCtx = {
       capacityManager: this.capacityManager,
       crossPartitionCoordinator: options.crossPartitionCoordinator,

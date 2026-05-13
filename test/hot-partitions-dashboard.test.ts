@@ -14,6 +14,7 @@ import { describe, it, expect } from 'vitest';
 import { HttpServer } from '../src/server/HttpServer';
 import { CapacityManager } from '../src/capacity/CapacityManager';
 
+
 describe('CapacityManager.listTables', () => {
   it('returns every registered table name', () => {
     const cm = new CapacityManager();
@@ -37,7 +38,12 @@ describe('DashboardSnapshot.hotPartitions', () => {
   });
 
   it('lists partitions with observable load, ordered hot-to-cold', async () => {
-    const server = new HttpServer(undefined, { port: 0 });
+    // Disable HttpServer's default partition bucketing for this test so
+    // 'hot-pk' and 'cold-pk' remain distinct map entries (rather than
+    // hashing to bucket ids). Production bucketing is exercised
+    // separately in `capacity-cardinality-cap.test.ts`.
+    const customCm = new CapacityManager({ partitionBuckets: 0 });
+    const server = new HttpServer(undefined, { port: 0, capacityManager: customCm });
     await server.start();
     try {
       const cm = server.capacityManager;
