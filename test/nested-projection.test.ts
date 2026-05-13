@@ -44,8 +44,8 @@ beforeEach(() => {
 
 describe('Nested ProjectionExpression', () => {
   describe('GetItem', () => {
-    it('projects top-level attributes', () => {
-      const out = getItem(store, {
+    it('projects top-level attributes', async () => {
+      const out = await getItem(store, {
         tableName: 'docs',
         key: { id: { S: 'doc1' } },
         projectionExpression: 'title',
@@ -55,8 +55,8 @@ describe('Nested ProjectionExpression', () => {
       expect(out.item).not.toHaveProperty('metadata');
     });
 
-    it('projects nested map attributes (a.b)', () => {
-      const out = getItem(store, {
+    it('projects nested map attributes (a.b)', async () => {
+      const out = await getItem(store, {
         tableName: 'docs',
         key: { id: { S: 'doc1' } },
         projectionExpression: 'metadata.author',
@@ -64,8 +64,8 @@ describe('Nested ProjectionExpression', () => {
       expect(out.item!['metadata']).toEqual({ M: { author: { S: 'Alice' } } });
     });
 
-    it('projects deeply nested map attributes (a.b.c)', () => {
-      const out = getItem(store, {
+    it('projects deeply nested map attributes (a.b.c)', async () => {
+      const out = await getItem(store, {
         tableName: 'docs',
         key: { id: { S: 'doc1' } },
         projectionExpression: 'metadata.nested.deep',
@@ -75,8 +75,8 @@ describe('Nested ProjectionExpression', () => {
       });
     });
 
-    it('projects list index (a[0])', () => {
-      const out = getItem(store, {
+    it('projects list index (a[0])', async () => {
+      const out = await getItem(store, {
         tableName: 'docs',
         key: { id: { S: 'doc1' } },
         projectionExpression: 'items[0]',
@@ -86,8 +86,8 @@ describe('Nested ProjectionExpression', () => {
       });
     });
 
-    it('projects list index with nested map (a[1].name)', () => {
-      const out = getItem(store, {
+    it('projects list index with nested map (a[1].name)', async () => {
+      const out = await getItem(store, {
         tableName: 'docs',
         key: { id: { S: 'doc1' } },
         projectionExpression: 'items[1].name',
@@ -97,8 +97,8 @@ describe('Nested ProjectionExpression', () => {
       });
     });
 
-    it('projects map nested list (metadata.tags[0])', () => {
-      const out = getItem(store, {
+    it('projects map nested list (metadata.tags[0])', async () => {
+      const out = await getItem(store, {
         tableName: 'docs',
         key: { id: { S: 'doc1' } },
         projectionExpression: 'metadata.tags[0]',
@@ -108,8 +108,8 @@ describe('Nested ProjectionExpression', () => {
       });
     });
 
-    it('returns empty for non-existent nested path', () => {
-      const out = getItem(store, {
+    it('returns empty for non-existent nested path', async () => {
+      const out = await getItem(store, {
         tableName: 'docs',
         key: { id: { S: 'doc1' } },
         projectionExpression: 'metadata.nonexistent',
@@ -118,8 +118,8 @@ describe('Nested ProjectionExpression', () => {
       expect(out.item).not.toHaveProperty('metadata');
     });
 
-    it('returns empty for out-of-bounds list index', () => {
-      const out = getItem(store, {
+    it('returns empty for out-of-bounds list index', async () => {
+      const out = await getItem(store, {
         tableName: 'docs',
         key: { id: { S: 'doc1' } },
         projectionExpression: 'items[99]',
@@ -127,8 +127,8 @@ describe('Nested ProjectionExpression', () => {
       expect(out.item).not.toHaveProperty('items');
     });
 
-    it('handles multiple nested projections', () => {
-      const out = getItem(store, {
+    it('handles multiple nested projections', async () => {
+      const out = await getItem(store, {
         tableName: 'docs',
         key: { id: { S: 'doc1' } },
         projectionExpression: 'metadata.author, items[0].name, title',
@@ -140,8 +140,8 @@ describe('Nested ProjectionExpression', () => {
       });
     });
 
-    it('supports ExpressionAttributeNames in nested paths', () => {
-      const out = getItem(store, {
+    it('supports ExpressionAttributeNames in nested paths', async () => {
+      const out = await getItem(store, {
         tableName: 'docs',
         key: { id: { S: 'doc1' } },
         projectionExpression: '#m.author',

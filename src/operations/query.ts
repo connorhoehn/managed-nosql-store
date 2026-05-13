@@ -93,7 +93,7 @@ export async function query(store: ItemStore, input: QueryInput): Promise<QueryO
     // Use O(log n) GSI KVStore range scan. GSIs are hot-only — cold-tiering
     // them changes Query semantics and is a v2 concern.
     candidates = store.queryGSI(tableName, input.indexName!, hashKeyValue);
-  } else if (store.hasColdStorage(tableName)) {
+  } else if (store.hasColdStorage?.(tableName)) {
     // Base table on a cold-tier-enabled table: walk hot + cold for matches.
     candidates = await store.queryByHashKeyAllTiers(tableName, hashKeyName, hashKeyValue);
   } else {

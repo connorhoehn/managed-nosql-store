@@ -403,6 +403,31 @@ export class ItemStore {
   }
 
   /**
+   * Async tier-aware sibling to `get`. Returns the hot value if present,
+   * otherwise faults from the cold tier. Falls through to plain sync `get`
+   * when the table has no cold tier — no allocation cost for hot-only paths.
+   *
+   * Used by `GetItem` so single-key reads on cold-tiered tables don't
+   * silently return `undefined` when the key has been evicted.
+   */
+  async getAllTiers(tableName: string, key: Key): Promise<Item | undefined> {
+    const td = this.tables.get(tableName);
+    if (!td) return undefined;
+    const ks = keyString(td.schema, key);
+    const hot = td.items.get(ks);
+    if (hot !== undefined) {
+      td.coldEviction?.onGet(ks);
+      return hot;
+    }
+    if (!td.coldStore) return undefined;
+    try {
+      return await td.coldStore.get(ks);
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
    * Capture a consistent snapshot of the items referenced by `refs` for use
    * across an async boundary. Returns a `PrefetchedView` with synchronous
    * `get` access against the captured state.

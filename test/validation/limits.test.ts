@@ -100,17 +100,17 @@ describe('DynamoDB validation limits (E1-E3)', () => {
       });
   });
 
-  it('E2: BatchGetItem rejects > 100 keys', () => {
+  it('E2: BatchGetItem rejects > 100 keys', async () => {
     const keys = [];
     for (let i = 0; i < 101; i++) {
       keys.push({ id: { S: `item-${i}` } });
     }
 
-    expect(() => batchGetItem(store, {
+    await expect(batchGetItem(store, {
         requestItems: {
           TestTable: { keys },
         },
-      })).toThrow('Too many items requested for the BatchGetItem call');
+      })).rejects.toThrow('Too many items requested for the BatchGetItem call');
   });
 
   it('E2: BatchGetItem allows <= 100 keys', async () => {

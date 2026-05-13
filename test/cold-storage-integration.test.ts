@@ -249,6 +249,35 @@ describe('Scan returns both hot AND cold items', () => {
   });
 });
 
+describe('GetItem reads cold-tier items', () => {
+  it('cold-resident item is returned via store.getAllTiers', async () => {
+    store.enableColdStorage('cold-test', cold, policy);
+    await cold.put('[{"S":"evicted"}]', { pk: { S: 'evicted' }, v: { S: 'cold-value' } });
+    const item = await store.getAllTiers('cold-test', { pk: { S: 'evicted' } });
+    expect(item).toBeDefined();
+    expect((item!.v as { S: string }).S).toBe('cold-value');
+  });
+
+  it('hot item beats cold copy (eviction + re-put case)', async () => {
+    store.enableColdStorage('cold-test', cold, policy);
+    await cold.put('[{"S":"k"}]', { pk: { S: 'k' }, v: { S: 'stale' } });
+    await putItem(store, { tableName: 'cold-test', item: { pk: { S: 'k' }, v: { S: 'fresh' } } });
+    const item = await store.getAllTiers('cold-test', { pk: { S: 'k' } });
+    expect((item!.v as { S: string }).S).toBe('fresh');
+  });
+
+  it('missing key returns undefined (both tiers empty)', async () => {
+    store.enableColdStorage('cold-test', cold, policy);
+    const item = await store.getAllTiers('cold-test', { pk: { S: 'nope' } });
+    expect(item).toBeUndefined();
+  });
+
+  it('hot-only table (no cold storage) returns undefined for missing keys', async () => {
+    const item = await store.getAllTiers('cold-test', { pk: { S: 'never-existed' } });
+    expect(item).toBeUndefined();
+  });
+});
+
 describe('Query returns both hot AND cold items', () => {
   it('hash-key Query on a cold-enabled table surfaces evicted items', async () => {
     // Use the same scannable-cold pattern as the Scan tests.

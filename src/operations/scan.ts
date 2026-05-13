@@ -81,7 +81,7 @@ export async function scan(store: ItemStore, input: ScanInput): Promise<ScanOutp
   // Cold-tier-aware: if the table has a cold store, merge hot + cold;
   // otherwise the fast sync path. Either way the rest of this function
   // operates on a materialized `Item[]`.
-  let candidates = store.hasColdStorage(tableName)
+  let candidates = store.hasColdStorage?.(tableName)
     ? await store.scanAllTiers(tableName)
     : store.scan(tableName);
 

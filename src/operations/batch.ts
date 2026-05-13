@@ -23,7 +23,7 @@ export interface BatchGetItemOutput {
   unprocessedKeys: Record<string, BatchGetRequestTable>;
 }
 
-export function batchGetItem(store: ItemStore, input: BatchGetItemInput): BatchGetItemOutput {
+export async function batchGetItem(store: ItemStore, input: BatchGetItemInput): Promise<BatchGetItemOutput> {
   // E2: BatchGetItem max 100 keys validation
   let totalKeys = 0;
   for (const req of Object.values(input.requestItems)) {
@@ -40,7 +40,7 @@ export function batchGetItem(store: ItemStore, input: BatchGetItemInput): BatchG
   for (const [tableName, req] of Object.entries(input.requestItems)) {
     const items: Item[] = [];
     for (const key of req.keys) {
-      const out = getItem(store, {
+      const out = await getItem(store, {
         tableName,
         key,
         projectionExpression: req.projectionExpression,

@@ -163,10 +163,10 @@ describe('Set 1000 items with TTL, verify they all get swept', () => {
     await sweeper.sweepNow();
 
     // Non-numeric TTL items should remain
-    expect(getItem(store, { tableName: 'ttl-stress', key: { pk: { S: 'badttl' }, sk: { S: '1' } } }).item).toBeDefined();
-    expect(getItem(store, { tableName: 'ttl-stress', key: { pk: { S: 'badttl' }, sk: { S: '2' } } }).item).toBeDefined();
+    expect((await getItem(store, { tableName: 'ttl-stress', key: { pk: { S: 'badttl' }, sk: { S: '1' } } })).item).toBeDefined();
+    expect((await getItem(store, { tableName: 'ttl-stress', key: { pk: { S: 'badttl' }, sk: { S: '2' } } })).item).toBeDefined();
     // Valid expired item should be gone
-    expect(getItem(store, { tableName: 'ttl-stress', key: { pk: { S: 'badttl' }, sk: { S: '3' } } }).item).toBeUndefined();
+    expect((await getItem(store, { tableName: 'ttl-stress', key: { pk: { S: 'badttl' }, sk: { S: '3' } } })).item).toBeUndefined();
   });
 
   it('staggered TTL values — multiple sweeps remove items progressively', async () => {
