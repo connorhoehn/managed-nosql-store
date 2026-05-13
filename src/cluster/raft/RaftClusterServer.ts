@@ -48,6 +48,7 @@ import {
   buildThrottleErrorBody,
   type BodyLimitsEnvConfig,
 } from '../../server/glue';
+import { extractTraceContext } from '../../server/trace';
 import { assertJsonDepthAndKeys } from '../../server/validation';
 import { ValidationException } from '../../errors';
 import type { Item, Key } from '../../types';
@@ -218,6 +219,11 @@ export class RaftClusterServer {
   }
 
   private dispatchRequest(req: AdmissionRequest, res: AdmissionResponse): Promise<void> | void {
+    // Trace context: echo X-Amzn-Trace-Id / traceparent on responses.
+    // Captured here at dispatch entry; threaded to handleWrite/handleRead
+    // so success-path responses correlate with the upstream trace.
+    const trace = extractTraceContext(req.headers);
+
     // Health/status endpoint
     if (req.method === 'GET' && req.url === '/cluster/status') {
       res.json(200, {
@@ -298,11 +304,11 @@ export class RaftClusterServer {
         tableNames.length === 0
           ? 'Server is at capacity for unattributed requests.'
           : `Rate of requests exceeds the allowed throughput for table(s): ${tableNames.join(', ')}`,
-      ), { 'Content-Type': DDB_CT });
+      ), { 'Content-Type': DDB_CT, ...trace.headers });
       return;
     }
 
-    return this.routeOperation(opName, body, res).finally(() => {
+    return this.routeOperation(opName, body, res, trace.headers).finally(() => {
       perTable.release();
       releaseMirror();
     });
@@ -319,16 +325,17 @@ export class RaftClusterServer {
     opName: string,
     body: Record<string, unknown>,
     res: AdmissionResponse,
+    traceHeaders: Record<string, string> = {},
   ): Promise<void> {
     if (WRITE_OPERATIONS.has(opName)) {
-      await this.handleWrite(opName, body, res);
+      await this.handleWrite(opName, body, res, traceHeaders);
     } else if (READ_OPERATIONS.has(opName)) {
-      await this.handleRead(opName, body, res);
+      await this.handleRead(opName, body, res, traceHeaders);
     } else {
       res.json(400, {
         __type: 'UnknownOperationException',
         message: `Unknown operation: ${opName}`,
-      }, { 'Content-Type': DDB_CT });
+      }, { 'Content-Type': DDB_CT, ...traceHeaders });
     }
   }
 
@@ -337,20 +344,26 @@ export class RaftClusterServer {
    * Only the leader can accept writes. If this node is not the leader,
    * return NotLeaderException with a hint about the current leader.
    */
-  private async handleWrite(opName: string, body: Record<string, unknown>, res: AdmissionResponse): Promise<void> {
+  private async handleWrite(
+    opName: string,
+    body: Record<string, unknown>,
+    res: AdmissionResponse,
+    traceHeaders: Record<string, string> = {},
+  ): Promise<void> {
+    const baseHeaders = { 'Content-Type': DDB_CT, ...traceHeaders };
     if (!this.raftNode.isLeader()) {
       const leaderId = this.raftNode.getLeaderId();
       res.json(503, {
         __type: 'NotLeaderException',
         message: `This node is not the leader. Current leader: ${leaderId ?? 'unknown (election in progress)'}`,
         leader: leaderId,
-      }, { 'Content-Type': DDB_CT });
+      }, baseHeaders);
       return;
     }
 
     try {
       const result = await this.proposeWrite(opName, body);
-      res.json(result.status, result.body, { 'Content-Type': DDB_CT });
+      res.json(result.status, result.body, baseHeaders);
     } catch (err: unknown) {
       const e = err as { name?: string; message?: string };
       if (e?.name === 'NotLeaderError' || e?.message?.includes('not the leader')) {
@@ -358,13 +371,15 @@ export class RaftClusterServer {
           __type: 'NotLeaderException',
           message: 'Leadership lost during write. Retry against the new leader.',
           leader: this.raftNode.getLeaderId(),
-        }, { 'Content-Type': DDB_CT });
+        }, baseHeaders);
         return;
       }
+      // L-1: log server-side, don't leak internals.
+      process.stderr.write(`[InternalServerError] ${err instanceof Error ? err.stack ?? err.message : String(err)}\n`);
       res.json(500, {
         __type: 'InternalServerError',
-        message: String(e?.message ?? err),
-      }, { 'Content-Type': DDB_CT });
+        message: 'Internal server error',
+      }, baseHeaders);
     }
   }
 
@@ -454,7 +469,13 @@ export class RaftClusterServer {
    * Handle read operations from the local state machine.
    * ConsistentRead=true triggers a readIndex to ensure linearizability.
    */
-  private async handleRead(opName: string, body: Record<string, unknown>, res: AdmissionResponse): Promise<void> {
+  private async handleRead(
+    opName: string,
+    body: Record<string, unknown>,
+    res: AdmissionResponse,
+    traceHeaders: Record<string, string> = {},
+  ): Promise<void> {
+    const baseHeaders = { 'Content-Type': DDB_CT, ...traceHeaders };
     const store = this.raftNode.getStore();
     const consistentRead = (body as any).ConsistentRead === true;
 
@@ -464,12 +485,12 @@ export class RaftClusterServer {
         __type: 'NotLeaderException',
         message: `Consistent reads must be served by the leader. Current leader: ${leaderId ?? 'unknown'}`,
         leader: leaderId,
-      }, { 'Content-Type': DDB_CT });
+      }, baseHeaders);
       return;
     }
 
     const target = `DynamoDB_20120810.${opName}`;
     const result = await dispatch(store, target, body);
-    res.json(result.status, result.body, { 'Content-Type': DDB_CT });
+    res.json(result.status, result.body, baseHeaders);
   }
 }

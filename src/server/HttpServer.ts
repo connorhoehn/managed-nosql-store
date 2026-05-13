@@ -52,6 +52,7 @@ import {
   buildThrottleErrorBody,
   type BodyLimitsEnvConfig,
 } from './glue';
+import { extractTraceContext } from './trace';
 import { assertJsonDepthAndKeys } from './validation';
 import { ValidationException } from '../errors';
 import { CapacityManager, calculateItemSizeBytes } from '../capacity';
@@ -234,6 +235,11 @@ export class HttpServer {
   }
 
   private async dispatchRequest(req: AdmissionRequest, res: AdmissionResponse): Promise<void> {
+    // Trace context: echo X-Amzn-Trace-Id / traceparent on responses so this
+    // server is a cooperative participant in someone else's distributed
+    // trace. No generation, no exporters — caller-driven only.
+    const trace = extractTraceContext(req.headers);
+
     // ─── Drain guard: reject new requests during graceful shutdown ────────────
     if (this._draining) {
       res.json(503, { __type: 'ServiceUnavailable', message: 'Server is shutting down' }, {
@@ -331,7 +337,7 @@ export class HttpServer {
         tableNames.length === 0
           ? 'Server is at capacity for unattributed requests.'
           : `Rate of requests exceeds the allowed throughput for table(s): ${tableNames.join(', ')}`,
-      ), { 'Content-Type': DDB_CT });
+      ), { 'Content-Type': DDB_CT, ...trace.headers });
       return;
     }
 
@@ -365,7 +371,7 @@ export class HttpServer {
       this.metrics.recordUnknownTarget();
     }
 
-    res.json(dispatched.status, dispatched.body, { 'Content-Type': DDB_CT });
+    res.json(dispatched.status, dispatched.body, { 'Content-Type': DDB_CT, ...trace.headers });
   }
 
   private async refreshTableStats(): Promise<void> {

@@ -121,7 +121,8 @@ The hard ceiling today: every item lives in `MemoryKVStore`. WAL + snapshots sur
 - **Status: shipped.** `DashboardSnapshot.latency[op]` now includes `min` / `max` / `mean` / `sum` alongside `p50` / `p95` / `p99` / `count`. A worsening `max` is the earliest signal of long-tail regression before a percentile shifts visibly. Bucket-array exposure would require a custom client-side histogram (upstream `HistogramSnapshot` only exposes summary stats); the summary fields cover most operator needs.
 
 ### Trace context propagation
-- Inbound `X-Amzn-Trace-Id` / W3C `traceparent` should be honored and forwarded to the dashboard metrics + emitted in logs. Required for anyone running this behind a load balancer with distributed tracing.
+- **Status: shipped.** `src/server/trace.ts` extracts `X-Amzn-Trace-Id` (X-Ray) and W3C `traceparent` / `tracestate` from incoming requests. The headers are echoed on all success-path and throttle-429 responses across both `HttpServer` and `RaftClusterServer`. The server does not *generate* a trace id when none is present — caller-driven only. 9 wire-level assertions in `test/trace-propagation.test.ts`.
+- **Still open:** trace ids are not yet included in structured log lines (the L-1 stderr error path could mention them). Not a blocker — clients with their own tracing already correlate via the echoed response headers.
 
 ### Stabilize flaky tests
 - `test/gsi-performance.test.ts` and `test/raft-partition-scenarios.test.ts` pass in isolation but flake under full-suite load. Likely timing-sensitive thresholds; either widen the bound or move to a dedicated test pool.
@@ -134,7 +135,7 @@ The hard ceiling today: every item lives in `MemoryKVStore`. WAL + snapshots sur
 |------|-------|
 | `DescribeEndpoints` / `DescribeLimits` | Currently wired but return static stubs. Should reflect actual configured limits (`MAX_REQUEST_BODY_BYTES`, throttle ceilings, etc.). |
 | PartiQL coverage audit | `ExecuteStatement` / `BatchExecuteStatement` / `ExecuteTransaction` are wired, but no parity test against real DDB. Add a shadow run that drives the same workload through PartiQL and verifies parity with the Document API. |
-| Multi-arch image | Image is currently amd64-only. Add arm64 build for Apple Silicon dev and Graviton deployments. |
+| ~~Multi-arch image~~ | ✅ CI proposal updated to `platforms: linux/amd64,linux/arm64` via `docker/setup-qemu-action`. README documents the local `docker buildx` invocation. Operator still needs to commit `.planning/ci/github-actions-proposal.yml` → `.github/workflows/ci.yml` for the auto-published images. |
 | ~~Compose example with persistence~~ | ✅ Shipped: `docker-compose-cluster.example.yml` brings up a 3-node Raft cluster with persistent volumes (ddb-0/ddb-1/ddb-2 on ports 8000/8001/8002). |
 
 ---

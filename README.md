@@ -111,7 +111,18 @@ Client code does not change.
 | `vX.Y.Z` | Semver release |
 | `main-<sha>` | Per-commit builds |
 
-The image is multi-stage, runs as a non-root `app` user, and ships with a built-in `HEALTHCHECK` against `GET /`.
+The image is multi-stage, runs as a non-root `app` user, ships with a built-in `HEALTHCHECK` against `GET /`, and is built for `linux/amd64` + `linux/arm64` (works on Apple Silicon / AWS Graviton without emulation).
+
+### Building locally (multi-arch)
+
+```bash
+docker buildx create --use --name multiarch || true
+docker buildx build \
+  --platform linux/amd64,linux/arm64 \
+  -t managed-nosql-store:local \
+  --load \
+  .
+```
 
 ---
 
