@@ -10,3 +10,4 @@ data/
 .agent-hub/*.db-wal
 .agent-hub/*.db-shm
 .claude/worktrees/
+.claude/scheduled_tasks.lock
