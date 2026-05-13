@@ -55,7 +55,7 @@ import {
   type BodyLimitsEnvConfig,
   type ColdStorageEnvConfig,
 } from './glue';
-import { extractTraceContext } from './trace';
+import { extractTraceContext, runWithTrace } from './trace';
 import { LRUBytesPolicy, FaultThresholdPolicy } from '../store/TieredKVStore';
 import { JsonColdStore } from '../store/JsonColdStore';
 import { DiskKVStore } from '../store/lsm/DiskKVStore';
@@ -419,7 +419,17 @@ export class HttpServer {
     // server is a cooperative participant in someone else's distributed
     // trace. No generation, no exporters — caller-driven only.
     const trace = extractTraceContext(req.headers);
+    // Bind the trace context to the async chain so error-mapping and
+    // stderr logs deep in the call stack can correlate without an
+    // explicit parameter on every signature.
+    return runWithTrace(trace, () => this.dispatchRequestInner(req, res, trace));
+  }
 
+  private async dispatchRequestInner(
+    req: AdmissionRequest,
+    res: AdmissionResponse,
+    trace: ReturnType<typeof extractTraceContext>,
+  ): Promise<void> {
     // ─── Drain guard: reject new requests during graceful shutdown ────────────
     if (this._draining) {
       res.json(503, { __type: 'ServiceUnavailable', message: 'Server is shutting down' }, {

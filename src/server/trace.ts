@@ -21,6 +21,60 @@
  */
 
 import type { IncomingHttpHeaders } from 'http';
+import { AsyncLocalStorage } from 'async_hooks';
+
+/**
+ * Request-scoped trace storage. Set by the HTTP dispatcher at request
+ * entry; read by deeper layers (error mappers, stderr logs) without
+ * having to thread `traceHeaders` through every signature.
+ *
+ * Why AsyncLocalStorage: error-logging paths live many call frames below
+ * the HTTP boundary (`mapError` in `handlers.ts`, `ddbErrorEnvelope` in
+ * `glue.ts`). Threading trace context as an explicit parameter to every
+ * one of them — plus all the operation functions in between — was the
+ * alternative and would have added a parameter to ~40 call sites for
+ * the sake of a single stderr log line. AsyncLocalStorage scopes the
+ * context to the request's async chain, so this is invisible to the
+ * call sites that don't care.
+ *
+ * Note: there is no fallback to globals if AsyncLocalStorage isn't
+ * available — Node 12+ ships it; the project targets Node 22.
+ */
+const traceStorage = new AsyncLocalStorage<TraceContext>();
+
+/**
+ * Run `fn` with the given trace context bound to the async chain.
+ * Inner code can read it via `currentTraceId()` without an explicit
+ * parameter.
+ */
+export function runWithTrace<T>(ctx: TraceContext, fn: () => T): T {
+  return traceStorage.run(ctx, fn);
+}
+
+/**
+ * Best-effort trace identifier for the in-flight request. Returns the
+ * first present of:
+ *   - `X-Amzn-Trace-Id` (AWS X-Ray, full string),
+ *   - the trace-id portion of W3C `traceparent` (16 hex chars after the
+ *     version + `-`),
+ *   - `undefined` if neither was sent.
+ *
+ * The returned value is the **id**, not the full header — suitable for
+ * log lines (`[InternalServerError] traceId=Root=1-abc... message=...`).
+ */
+export function currentTraceId(): string | undefined {
+  const ctx = traceStorage.getStore();
+  if (!ctx) return undefined;
+  const xray = ctx.meta['X-Amzn-Trace-Id'];
+  if (xray) return xray;
+  const tp = ctx.meta.traceparent;
+  if (tp) {
+    // `00-<32 hex>-<16 hex>-<flags>` → return the 32-hex trace-id chunk.
+    const parts = tp.split('-');
+    if (parts.length >= 2 && parts[1]) return parts[1];
+  }
+  return undefined;
+}
 
 /**
  * Headers we honor on incoming requests and echo on responses, mapped to

@@ -125,7 +125,7 @@ The hard ceiling today: every item lives in `MemoryKVStore`. WAL + snapshots sur
 
 ### Trace context propagation
 - **Status: shipped.** `src/server/trace.ts` extracts `X-Amzn-Trace-Id` (X-Ray) and W3C `traceparent` / `tracestate` from incoming requests. The headers are echoed on all success-path and throttle-429 responses across both `HttpServer` and `RaftClusterServer`. The server does not *generate* a trace id when none is present — caller-driven only. 9 wire-level assertions in `test/trace-propagation.test.ts`.
-- **Still open:** trace ids are not yet included in structured log lines (the L-1 stderr error path could mention them). Not a blocker — clients with their own tracing already correlate via the echoed response headers.
+- **Status:** ✅ fully closed. The L-1 stderr error paths now include `traceId=<id>` in their log lines (both `mapError` in `handlers.ts` and `ddbErrorEnvelope` in `glue.ts`, plus the Raft cluster path's InternalServerError fallback). Threaded via `AsyncLocalStorage` so the call sites deep in the stack don't need an extra parameter. `currentTraceId()` prefers X-Amzn-Trace-Id, falls back to the 32-hex portion of W3C `traceparent`.
 
 ### Stabilize flaky tests
 - `test/gsi-performance.test.ts` and `test/raft-partition-scenarios.test.ts` pass in isolation but flake under full-suite load. Likely timing-sensitive thresholds; either widen the bound or move to a dedicated test pool.

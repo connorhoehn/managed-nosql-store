@@ -40,6 +40,7 @@ import {
 } from '../operations/capacity';
 import { executeStatement, batchExecuteStatement, executeTransaction } from '../operations/partiql';
 import { CrossPartitionTransactionCoordinator } from '../cluster/CrossPartitionTransaction';
+import { currentTraceId } from './trace';
 
 // ─── Operation Timeout ─────────────────────────────────────────────────────────
 
@@ -108,8 +109,12 @@ function mapError(err: unknown): { status: number; body: object } {
   // L-1: log the real error server-side; return a generic message to the
   // client. `String(err)` previously leaked internal class names / stack
   // fragments for any unmapped throw, which is mild info disclosure.
+  // Includes the request's trace id (when present) so operators can
+  // correlate the stderr line with the upstream distributed trace.
+  const traceId = currentTraceId();
+  const traceTag = traceId ? `traceId=${traceId} ` : '';
   process.stderr.write(
-    `[InternalServerError] ${err instanceof Error ? err.stack ?? err.message : String(err)}\n`
+    `[InternalServerError] ${traceTag}${err instanceof Error ? err.stack ?? err.message : String(err)}\n`
   );
   return { status: 500, body: { __type: 'InternalServerError', message: 'Internal server error' } };
 }

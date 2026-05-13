@@ -30,6 +30,7 @@ import {
   TransactionCanceledException,
   ProvisionedThroughputExceededException,
 } from '../errors';
+import { currentTraceId } from './trace';
 
 // ─── env-var loaders (preserved from RequestThrottle.ts / RequestBodyReader.ts) ─
 
@@ -189,8 +190,10 @@ export function ddbErrorEnvelope(err: Error): { status: number; body: object } {
     return { status: 400, body: { __type: 'ValidationException', message: err.message } };
   }
   // L-1: log details server-side; return a generic message to the client.
+  const traceId = currentTraceId();
+  const traceTag = traceId ? `traceId=${traceId} ` : '';
   process.stderr.write(
-    `[InternalServerError] ${err.stack ?? err.message ?? String(err)}\n`
+    `[InternalServerError] ${traceTag}${err.stack ?? err.message ?? String(err)}\n`
   );
   return { status: 500, body: { __type: 'InternalServerError', message: 'Internal server error' } };
 }

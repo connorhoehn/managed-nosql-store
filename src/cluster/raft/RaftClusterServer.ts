@@ -49,7 +49,7 @@ import {
   buildThrottleErrorBody,
   type BodyLimitsEnvConfig,
 } from '../../server/glue';
-import { extractTraceContext } from '../../server/trace';
+import { extractTraceContext, runWithTrace, currentTraceId } from '../../server/trace';
 import { assertJsonDepthAndKeys } from '../../server/validation';
 import { ValidationException } from '../../errors';
 import type { Item, Key } from '../../types';
@@ -243,9 +243,18 @@ export class RaftClusterServer {
   private dispatchRequest(req: AdmissionRequest, res: AdmissionResponse): Promise<void> | void {
     // Trace context: echo X-Amzn-Trace-Id / traceparent on responses.
     // Captured here at dispatch entry; threaded to handleWrite/handleRead
-    // so success-path responses correlate with the upstream trace.
+    // so success-path responses correlate with the upstream trace, and
+    // bound to the async chain so error-mapping deep in the stack can log
+    // the trace id without an explicit parameter.
     const trace = extractTraceContext(req.headers);
+    return runWithTrace(trace, () => this.dispatchRequestInner(req, res, trace));
+  }
 
+  private dispatchRequestInner(
+    req: AdmissionRequest,
+    res: AdmissionResponse,
+    trace: ReturnType<typeof extractTraceContext>,
+  ): Promise<void> | void {
     // Health/status endpoint
     if (req.method === 'GET' && req.url === '/cluster/status') {
       res.json(200, {
@@ -396,8 +405,11 @@ export class RaftClusterServer {
         }, baseHeaders);
         return;
       }
-      // L-1: log server-side, don't leak internals.
-      process.stderr.write(`[InternalServerError] ${err instanceof Error ? err.stack ?? err.message : String(err)}\n`);
+      // L-1: log server-side, don't leak internals. Trace id tag lets
+      // operators correlate with the upstream distributed trace.
+      const traceId = currentTraceId();
+      const traceTag = traceId ? `traceId=${traceId} ` : '';
+      process.stderr.write(`[InternalServerError] ${traceTag}${err instanceof Error ? err.stack ?? err.message : String(err)}\n`);
       res.json(500, {
         __type: 'InternalServerError',
         message: 'Internal server error',
