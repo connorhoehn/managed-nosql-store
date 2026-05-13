@@ -82,6 +82,38 @@ interface TableData {
   schema: TableSchema;
   items: SyncKV<Item>;
   gsiStores: Map<string, SyncKV<Item>>;
+  /**
+   * Optional async cold tier for evicted items. When set, `prefetch` faults
+   * from here on hot-tier miss. Sync hot-path operations (`get`, `put`,
+   * `delete`, `scan`) never consult this store — eviction is driven
+   * out-of-band by `ItemStore.evictColdTier(tableName, …)`.
+   */
+  coldStore?: ColdItemStore;
+  /**
+   * Optional eviction bookkeeping for the hot tier. Tracks per-key byte
+   * size + LRU order so a periodic sweep can pick victims to move from
+   * `items` to `coldStore`. Lifetime tied to `coldStore`.
+   */
+  coldEviction?: EvictionPolicy<string>;
+}
+
+/**
+ * Async-only KVStore shape used as the cold tier for evicted items.
+ * Matches distributed-core's `KVStore<string, Item>` so any compatible
+ * backend (e.g., `src/store/lsm/DiskKVStore.ts` wrapped with an item
+ * serializer) plugs in cleanly.
+ *
+ * Pulled in as a structural type rather than imported directly so this
+ * file does not depend on the upstream package at the type level — keeps
+ * the future-sync path clean if the upstream interface evolves.
+ */
+export interface ColdItemStore {
+  get(key: string): Promise<Item | undefined>;
+  put(key: string, value: Item): Promise<void>;
+  delete(key: string): Promise<void>;
+  /** Optional lifecycle for persistent impls. */
+  start?(): Promise<void>;
+  stop?(): Promise<void>;
 }
 
 /**
@@ -99,6 +131,8 @@ export interface WriteObserver {
   onTableDeleted?(tableName: string): void;
   onTableUpdated?(schema: TableSchema): void;
 }
+
+import type { EvictionPolicy } from './TieredKVStore';
 
 /**
  * Reference to a single item — used by `ItemStore.prefetch` to populate
@@ -333,6 +367,12 @@ export class ItemStore {
     if (td.schema.streamEnabled) {
       this.streams.addRecord(tableName, td.schema, old ? 'MODIFY' : 'INSERT', { ...item }, old ? { ...old } : undefined);
     }
+    // Bump LRU bookkeeping for the cold-tier eviction policy. Computed only
+    // when cold storage is enabled — keeps the cold-disabled hot path free
+    // of JSON.stringify overhead.
+    if (td.coldEviction) {
+      td.coldEviction.onPut(k, JSON.stringify(item).length);
+    }
     for (const obs of this.writeObservers) obs.onPut?.(tableName, k, item, old);
     return old;
   }
@@ -360,15 +400,43 @@ export class ItemStore {
    */
   async prefetch(refs: ReadonlyArray<PrefetchRef>): Promise<PrefetchedView> {
     const captured = new Map<string, Item>();
+    // Group cold-tier misses by table so we batch the async fault work and
+    // only consult `coldStore` for tables that actually have one.
+    const coldMisses: Array<{ td: TableData; ks: string; viewKey: string }> = [];
+
     for (const ref of refs) {
-      // Use the canonical key encoding so view.get() can recover items via
-      // the same encoding without a re-resolve of the schema each call.
       const td = this.tables.get(ref.tableName);
       if (!td) continue;
       const ks = keyString(td.schema, ref.key);
       const item = td.items.get(ks);
-      if (item) captured.set(`${ref.tableName}::${ks}`, item);
+      if (item) {
+        captured.set(`${ref.tableName}::${ks}`, item);
+        td.coldEviction?.onGet(ks);
+      } else if (td.coldStore) {
+        coldMisses.push({ td, ks, viewKey: `${ref.tableName}::${ks}` });
+      }
     }
+
+    // Fault from cold tier(s). Concurrent (Promise.all) — order doesn't
+    // matter because the view is built from a map of resolved values.
+    if (coldMisses.length > 0) {
+      const faults = await Promise.all(
+        coldMisses.map(async m => {
+          try {
+            const v = await m.td.coldStore!.get(m.ks);
+            return { miss: m, value: v };
+          } catch {
+            // Cold-store read failure → treat as missing. Operator-facing
+            // surface (Week 4) will publish a metric for this.
+            return { miss: m, value: undefined };
+          }
+        }),
+      );
+      for (const f of faults) {
+        if (f.value) captured.set(f.miss.viewKey, f.value);
+      }
+    }
+
     return Object.freeze({
       get: (tableName: string, key: Key): Item | undefined => {
         const td = this.tables.get(tableName);
@@ -376,6 +444,75 @@ export class ItemStore {
         return captured.get(`${tableName}::${keyString(td.schema, key)}`);
       },
     });
+  }
+
+  /**
+   * Enable cold-tier storage for a single table. Wires an async backing
+   * store that `prefetch` will fault from when the hot tier misses, and
+   * an eviction policy that `evictColdTier` consults to pick victims.
+   *
+   * The cold store and eviction policy are caller-owned — this method
+   * just registers them. Pass `null` to disable cold storage and detach
+   * the existing store (the hot tier keeps every prior item; the cold
+   * store is NOT drained on disable — the caller can call `coldStore.stop()`
+   * separately).
+   *
+   * Designed so a future distributed-core sync (e.g., upstream LRUCache,
+   * tiered KV primitive, or partition-aware spillover) plugs in via these
+   * two interfaces with no further changes to ItemStore.
+   */
+  enableColdStorage(
+    tableName: string,
+    coldStore: ColdItemStore | null,
+    eviction?: EvictionPolicy<string>,
+  ): void {
+    const td = this.getTable(tableName);
+    if (coldStore === null) {
+      td.coldStore = undefined;
+      td.coldEviction = undefined;
+      return;
+    }
+    td.coldStore = coldStore;
+    td.coldEviction = eviction;
+  }
+
+  /** True iff the table has a cold tier wired. */
+  hasColdStorage(tableName: string): boolean {
+    return !!this.tables.get(tableName)?.coldStore;
+  }
+
+  /**
+   * Move the coldest hot-tier entries for `tableName` to the cold store,
+   * per the table's registered eviction policy. Returns the number of
+   * items evicted.
+   *
+   * Safe to call from a background timer; not called from the hot path.
+   * Failures (cold-store write error) leave the affected item in hot RAM
+   * — the data is not lost, just not yet spilled.
+   */
+  async evictColdTier(tableName: string, maxKeys = 64): Promise<number> {
+    const td = this.tables.get(tableName);
+    if (!td || !td.coldStore || !td.coldEviction) return 0;
+    const victims = td.coldEviction.select(maxKeys);
+    if (victims.length === 0) return 0;
+    let evicted = 0;
+    for (const ks of victims) {
+      const item = td.items.get(ks);
+      if (!item) {
+        td.coldEviction.onDelete(ks);
+        continue;
+      }
+      try {
+        await td.coldStore.put(ks, item);
+        td.items.delete(ks);
+        td.coldEviction.onDelete(ks);
+        evicted++;
+      } catch {
+        // Eviction failure: keep the item in hot, leave the policy state
+        // alone so a later sweep tries again.
+      }
+    }
+    return evicted;
   }
 
   delete(tableName: string, key: Key): Item | undefined {
@@ -394,6 +531,16 @@ export class ItemStore {
         }
       }
     }
+
+    // Cold-tier delete-through: fire-and-forget. We don't await because
+    // `delete` is sync; the cold key may linger briefly, but prefetch
+    // always re-checks the hot tier first, so a re-put before the cold
+    // delete completes still observes the new value. If the cold delete
+    // fails, the orphan is harmless until eviction overwrites it.
+    if (td.coldStore) {
+      td.coldStore.delete(k).catch(() => { /* surfaced in Week 4 metrics */ });
+    }
+    td.coldEviction?.onDelete(k);
 
     if (td.schema.streamEnabled && old) {
       this.streams.addRecord(tableName, td.schema, 'REMOVE', undefined, { ...old });

@@ -1,0 +1,173 @@
+/**
+ * Tiered cold-storage integration — wire-level end-to-end.
+ *
+ * Verifies the Week 3 plumbing:
+ *   1. `enableColdStorage(table, store, policy)` registers a cold tier.
+ *   2. `prefetch` faults from cold when hot misses.
+ *   3. `evictColdTier` moves overflow hot items to cold.
+ *   4. `delete` propagates to cold (delete-through).
+ *   5. Transactional reads via `transactGetItems` see cold-faulted items
+ *      consistently (the prefetch path is the only async surface).
+ */
+import { describe, it, expect, beforeEach } from 'vitest';
+import { ItemStore, ColdItemStore } from '../src/store/ItemStore';
+import { LRUBytesPolicy } from '../src/store/TieredKVStore';
+import { createTable } from '../src/operations/create-table';
+import { putItem } from '../src/operations/put-item';
+import { transactGetItems } from '../src/operations/transact';
+import type { Item } from '../src/types';
+
+/**
+ * Test-only cold store backed by an in-memory Map. Stand-in for a real
+ * DiskKVStore — proves the wiring without touching disk in unit tests.
+ */
+class FakeColdStore implements ColdItemStore {
+  private data = new Map<string, Item>();
+  /** Test hook: how many `get` calls landed here. */
+  faults = 0;
+  /** Test hook: items currently in the cold tier. */
+  size(): number { return this.data.size; }
+
+  async get(key: string): Promise<Item | undefined> {
+    this.faults++;
+    const v = this.data.get(key);
+    return v ? { ...v } : undefined;
+  }
+  async put(key: string, value: Item): Promise<void> {
+    this.data.set(key, { ...value });
+  }
+  async delete(key: string): Promise<void> {
+    this.data.delete(key);
+  }
+}
+
+let store: ItemStore;
+let cold: FakeColdStore;
+let policy: LRUBytesPolicy<string>;
+
+beforeEach(async () => {
+  store = new ItemStore();
+  cold = new FakeColdStore();
+  policy = new LRUBytesPolicy<string>(80);  // tight budget so we can drive eviction
+  await createTable(store, { tableName: 'cold-test', hashKey: { name: 'pk', type: 'S' } });
+});
+
+describe('ItemStore.enableColdStorage', () => {
+  it('registers a cold tier; hasColdStorage reflects it', () => {
+    expect(store.hasColdStorage('cold-test')).toBe(false);
+    store.enableColdStorage('cold-test', cold, policy);
+    expect(store.hasColdStorage('cold-test')).toBe(true);
+  });
+
+  it('passing null detaches the cold tier', () => {
+    store.enableColdStorage('cold-test', cold, policy);
+    expect(store.hasColdStorage('cold-test')).toBe(true);
+    store.enableColdStorage('cold-test', null);
+    expect(store.hasColdStorage('cold-test')).toBe(false);
+  });
+});
+
+describe('prefetch faults from cold tier on hot miss', () => {
+  it('cold item visible via prefetched view after a hot-miss', async () => {
+    store.enableColdStorage('cold-test', cold, policy);
+    await cold.put('[{"S":"foo"}]', { pk: { S: 'foo' }, v: { S: 'from-cold' } });
+
+    const view = await store.prefetch([
+      { tableName: 'cold-test', key: { pk: { S: 'foo' } } },
+    ]);
+    const item = view.get('cold-test', { pk: { S: 'foo' } });
+    expect(item).toBeDefined();
+    expect((item!.v as { S: string }).S).toBe('from-cold');
+    expect(cold.faults).toBe(1);
+  });
+
+  it('hot hit short-circuits — cold is NOT consulted', async () => {
+    store.enableColdStorage('cold-test', cold, policy);
+    await putItem(store, { tableName: 'cold-test', item: { pk: { S: 'hot' }, v: { S: 'from-hot' } } });
+
+    const view = await store.prefetch([
+      { tableName: 'cold-test', key: { pk: { S: 'hot' } } },
+    ]);
+    const item = view.get('cold-test', { pk: { S: 'hot' } });
+    expect((item!.v as { S: string }).S).toBe('from-hot');
+    expect(cold.faults).toBe(0);
+  });
+
+  it('cold lookup batches misses across refs', async () => {
+    store.enableColdStorage('cold-test', cold, policy);
+    await cold.put('[{"S":"a"}]', { pk: { S: 'a' }, v: { S: 'A' } });
+    await cold.put('[{"S":"b"}]', { pk: { S: 'b' }, v: { S: 'B' } });
+
+    const view = await store.prefetch([
+      { tableName: 'cold-test', key: { pk: { S: 'a' } } },
+      { tableName: 'cold-test', key: { pk: { S: 'b' } } },
+    ]);
+    expect(view.get('cold-test', { pk: { S: 'a' } })).toBeDefined();
+    expect(view.get('cold-test', { pk: { S: 'b' } })).toBeDefined();
+    expect(cold.faults).toBe(2);
+  });
+});
+
+describe('evictColdTier moves overflow to cold', () => {
+  it('writes a victim to cold and removes from hot', async () => {
+    store.enableColdStorage('cold-test', cold, policy);
+    // Push three items past the budget. Items are ~30 bytes each by
+    // JSON.stringify, so two fit and the third overflows.
+    await putItem(store, { tableName: 'cold-test', item: { pk: { S: 'a' }, v: { S: 'AAAAAAAA' } } });
+    await putItem(store, { tableName: 'cold-test', item: { pk: { S: 'b' }, v: { S: 'BBBBBBBB' } } });
+    await putItem(store, { tableName: 'cold-test', item: { pk: { S: 'c' }, v: { S: 'CCCCCCCC' } } });
+
+    const evicted = await store.evictColdTier('cold-test');
+    expect(evicted).toBeGreaterThan(0);
+    expect(cold.size()).toBeGreaterThan(0);
+
+    // The evicted item still resolves via prefetch (cold fault).
+    const view = await store.prefetch([
+      { tableName: 'cold-test', key: { pk: { S: 'a' } } },
+    ]);
+    expect(view.get('cold-test', { pk: { S: 'a' } })).toBeDefined();
+  });
+
+  it('eviction is a no-op when cold storage is not configured', async () => {
+    // No enableColdStorage call.
+    await putItem(store, { tableName: 'cold-test', item: { pk: { S: 'a' }, v: { S: 'a'.repeat(1000) } } });
+    expect(await store.evictColdTier('cold-test')).toBe(0);
+  });
+
+  it('eviction is a no-op when policy reports no victims', async () => {
+    store.enableColdStorage('cold-test', cold, policy);
+    await putItem(store, { tableName: 'cold-test', item: { pk: { S: 'tiny' }, v: { S: 't' } } });
+    expect(await store.evictColdTier('cold-test')).toBe(0);
+  });
+});
+
+describe('delete propagates to cold tier', () => {
+  it('delete clears the key from cold even if it was evicted', async () => {
+    store.enableColdStorage('cold-test', cold, policy);
+    await cold.put('[{"S":"x"}]', { pk: { S: 'x' }, v: { S: 'old' } });
+    // Delete via the schema-aware path.
+    store.delete('cold-test', { pk: { S: 'x' } });
+    // Allow the fire-and-forget cold delete to drain.
+    await new Promise(r => setImmediate(r));
+    expect(await cold.get('[{"S":"x"}]')).toBeUndefined();
+  });
+});
+
+describe('TransactGetItems observes cold-faulted items consistently', () => {
+  it('reads of A (hot) and B (cold) in one transaction both succeed', async () => {
+    store.enableColdStorage('cold-test', cold, policy);
+    await putItem(store, { tableName: 'cold-test', item: { pk: { S: 'A' }, v: { S: 'hot' } } });
+    await cold.put('[{"S":"B"}]', { pk: { S: 'B' }, v: { S: 'cold' } });
+
+    const out = await transactGetItems(store, {
+      transactItems: [
+        { tableName: 'cold-test', key: { pk: { S: 'A' } } },
+        { tableName: 'cold-test', key: { pk: { S: 'B' } } },
+      ],
+    });
+
+    expect(out.responses).toHaveLength(2);
+    expect((out.responses[0].item!.v as { S: string }).S).toBe('hot');
+    expect((out.responses[1].item!.v as { S: string }).S).toBe('cold');
+  });
+});
