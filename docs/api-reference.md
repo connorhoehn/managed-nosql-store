@@ -242,7 +242,9 @@ Up to 25 put/delete requests per call.
 
 ### TransactWriteItems
 
-All-or-nothing across up to 100 items (4MB total). Supports `ConditionCheck`, `Put`, `Update`, `Delete`.
+Up to 100 items / 4 MB total. Supports `ConditionCheck`, `Put`, `Update`, `Delete`.
+
+Pre-flight evaluates every `ConditionExpression` and aborts the whole transaction (no writes applied) if any check fails. Once writes begin they are applied synchronously against the in-memory store — there is no journaled undo path, so a hypothetical mid-write throw is not rolled back. This is safe in practice because the underlying `Map` writes don't throw; treat the semantics as "atomic pre-flight, best-effort apply" rather than full ACID.
 
 ```json
 {

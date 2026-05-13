@@ -36,9 +36,16 @@ import {
   RequestThrottleConfig,
 } from '../../server/RequestThrottle';
 import {
+  PerTableThrottle,
+  PerTableThrottleConfig,
+  loadPerTableThrottleConfigFromEnv,
+  extractTableNames,
+} from '../../server/PerTableThrottle';
+import {
   loadThrottleConfigFromEnv,
   loadBodyLimitsFromEnv,
   ddbErrorEnvelope,
+  buildThrottleErrorBody,
   type BodyLimitsEnvConfig,
 } from '../../server/glue';
 import { assertJsonDepthAndKeys } from '../../server/validation';
@@ -91,6 +98,16 @@ export interface RaftClusterServerConfig {
    * env vars (MAX_REQUEST_BODY_BYTES, REQUEST_READ_TIMEOUT_MS).
    */
   bodyLimits?: Partial<BodyLimitsEnvConfig>;
+  /**
+   * Override per-table backpressure settings. Defaults are read from env
+   * vars (BACKPRESSURE_PER_TABLE_ENABLED, BACKPRESSURE_TABLE_DEFAULT,
+   * BACKPRESSURE_TABLE_UNKNOWN, BACKPRESSURE_TABLE_<NAME>).
+   *
+   * Role-aware: on followers, the throttle only gates READ operations
+   * (writes bounce to the leader with NotLeaderException — throttling
+   * would just waste the slot). On leaders it gates everything.
+   */
+  perTableThrottle?: Partial<PerTableThrottleConfig>;
 }
 
 /**
@@ -103,6 +120,7 @@ export class RaftClusterServer {
   private readonly raftNode: DistributedRaftNode;
   private readonly throttleMirror: RequestThrottle;
   private readonly throttleEnabled: boolean;
+  private readonly perTableThrottle: PerTableThrottle;
   private admission: AdmissionHttpServer | null = null;
   private readonly admissionConfig: ConstructorParameters<typeof AdmissionHttpServer>[0];
   private started = false;
@@ -119,6 +137,12 @@ export class RaftClusterServer {
     const cfg: RequestThrottleConfig = { ...envCfg, ...(config.throttle ?? {}) };
     this.throttleEnabled = cfg.enabled !== false;
     this.throttleMirror = new RequestThrottle(cfg);
+
+    const envPerTableCfg = loadPerTableThrottleConfigFromEnv();
+    this.perTableThrottle = new PerTableThrottle({
+      ...envPerTableCfg,
+      ...(config.perTableThrottle ?? {}),
+    });
 
     const envLimits = loadBodyLimitsFromEnv();
     const limits = { ...envLimits, ...(config.bodyLimits ?? {}) };
@@ -142,6 +166,8 @@ export class RaftClusterServer {
 
   /** Exposed for tests + diagnostics. */
   get requestThrottle(): RequestThrottle { return this.throttleMirror; }
+  /** Exposed for tests + admin overrides. */
+  get perTableBackpressure(): PerTableThrottle { return this.perTableThrottle; }
   /** Underlying Node HTTP server (kept for back-compat). */
   get httpServer(): http.Server | null {
     return this.admission ? this.admission.nodeServer : null;
@@ -252,7 +278,34 @@ export class RaftClusterServer {
     };
 
     const opName = target.split('.').pop() ?? '';
-    return this.routeOperation(opName, body, res).finally(releaseMirror);
+
+    // Per-table backpressure. Role-aware: writes on a follower will bounce
+    // to the leader via NotLeaderException — there's no point consuming a
+    // per-table slot for work we won't perform. So followers only throttle
+    // reads. Leaders throttle everything.
+    const skipPerTable = WRITE_OPERATIONS.has(opName) && !this.raftNode.isLeader();
+    const tableNames = skipPerTable ? [] : extractTableNames(body);
+    const perTable = skipPerTable
+      ? { admitted: true, release: (): void => undefined }
+      : tableNames.length === 0
+        ? this.perTableThrottle.tryAcquire(null)
+        : tableNames.length === 1
+          ? this.perTableThrottle.tryAcquire(tableNames[0])
+          : this.perTableThrottle.tryAcquireMulti(tableNames);
+    if (!perTable.admitted) {
+      releaseMirror();
+      res.json(429, buildThrottleErrorBody(
+        tableNames.length === 0
+          ? 'Server is at capacity for unattributed requests.'
+          : `Rate of requests exceeds the allowed throughput for table(s): ${tableNames.join(', ')}`,
+      ), { 'Content-Type': DDB_CT });
+      return;
+    }
+
+    return this.routeOperation(opName, body, res).finally(() => {
+      perTable.release();
+      releaseMirror();
+    });
   }
 
   /**

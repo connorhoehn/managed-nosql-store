@@ -100,14 +100,14 @@ The hard ceiling today: every item lives in `MemoryKVStore`. WAL + snapshots sur
 - Initial step: surface per-partition load in the dashboard so operators can spot hot keys. Splitting comes after the disk-backed store lands (splitting an in-memory partition is a different problem).
 
 ### Per-table backpressure
-- **Status: shipped for the standalone HttpServer.** `src/server/PerTableThrottle.ts` implements a post-parse per-table in-flight ceiling. Saturating one table no longer blocks any other. Over-quota returns HTTP 429 `ProvisionedThroughputExceededException` (matches DDB; AWS SDKs auto-retry).
-- **Configuration:** `BACKPRESSURE_PER_TABLE_ENABLED`, `BACKPRESSURE_TABLE_DEFAULT`, `BACKPRESSURE_TABLE_UNKNOWN`, `BACKPRESSURE_TABLE_<NAME>` env vars. Programmatic API via `HttpServer.perTableBackpressure.setQuota` / `removeQuota`.
-- **Tests:** 14 unit tests in `test/per-table-throttle.test.ts`, 4 wire-level integration tests in `test/per-table-throttle-integration.test.ts` (incl. the headline starvation property + Batch/Transact multi-acquire roll-back).
+- **Status: shipped for both `HttpServer` and `RaftClusterServer`.** `src/server/PerTableThrottle.ts` implements a post-parse per-table in-flight ceiling. Saturating one table no longer blocks any other. Over-quota returns HTTP 429 `ProvisionedThroughputExceededException` (matches DDB; AWS SDKs auto-retry).
+- **Cluster mode is role-aware:** followers skip the per-table throttle for write ops (they'd bounce to the leader with NotLeaderException anyway) and apply it to read ops. Leaders gate both.
+- **Configuration:** `BACKPRESSURE_PER_TABLE_ENABLED`, `BACKPRESSURE_TABLE_DEFAULT`, `BACKPRESSURE_TABLE_UNKNOWN`, `BACKPRESSURE_TABLE_<NAME>` env vars. Programmatic API via `HttpServer.perTableBackpressure.setQuota` / `removeQuota` (mirrored on `RaftClusterServer`).
+- **Dashboard:** `GET /dashboard/metrics` returns `perTableBackpressure: { enabled, unknown, perTable }` with per-table inFlight / totalAccepted / totalRejected / maxInFlight.
+- **Tests:** 14 unit tests (`test/per-table-throttle.test.ts`), 4 wire-level integration tests (`test/per-table-throttle-integration.test.ts`), 2 Raft role-aware tests (`test/raft-per-table-throttle.test.ts`).
 - **Still open:**
-  1. Wire into `RaftClusterServer.dispatchRequest` (only `READ_OPERATIONS` on followers).
-  2. Derive ceilings from `CreateTable` / `UpdateTable` `ProvisionedThroughput` automatically.
-  3. Admin API for runtime quota changes (`PUT /admin/quota/:table`), Raft-replicated on cluster mode.
-  4. Per-table stats in `dashboardSnapshot` (currently exposed only via the programmatic getter).
+  1. Derive ceilings from `CreateTable` / `UpdateTable` `ProvisionedThroughput` automatically.
+  2. Admin API for runtime quota changes (`PUT /admin/quota/:table`), Raft-replicated on cluster mode.
 
 ---
 

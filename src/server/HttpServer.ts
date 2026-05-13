@@ -43,6 +43,7 @@ import {
   PerTableThrottle,
   PerTableThrottleConfig,
   loadPerTableThrottleConfigFromEnv,
+  extractTableNames,
 } from './PerTableThrottle';
 import {
   loadThrottleConfigFromEnv,
@@ -168,6 +169,7 @@ export class HttpServer {
     const limits = { ...envLimits, ...(options.bodyLimits ?? {}) };
 
     this.metrics.setBackpressureProvider(() => this.throttleMirror.stats());
+    this.metrics.setPerTableBackpressureProvider(() => this.perTableThrottle.stats());
 
     this.admission = new AdmissionHttpServer({
       port: options.port ?? 8000,
@@ -395,47 +397,3 @@ export class HttpServer {
   }
 }
 
-/**
- * Extract every table name a request body touches, in deterministic order.
- *
- * - Single-table ops have `TableName` at the top level (`PutItem`,
- *   `GetItem`, `Query`, `Scan`, `CreateTable`, etc.).
- * - Multi-table ops use `RequestItems: { [tableName]: ... }` for Batch*,
- *   `TransactItems: [{ Put|Update|Delete|Get: { TableName, ... } }]` for
- *   Transact*.
- *
- * Returns an empty array for table-less ops (`ListTables`,
- * `DescribeEndpoints`, etc.) — the dispatcher will treat those as the
- * shared "unknown" bucket.
- *
- * Defensive: every field is type-checked before use; a malformed body
- * just yields an empty list rather than throwing (the dispatch path will
- * surface the validation error with proper DDB error shaping).
- */
-function extractTableNames(body: Record<string, unknown>): string[] {
-  const out = new Set<string>();
-  if (typeof body.TableName === 'string') out.add(body.TableName);
-
-  // BatchGetItem / BatchWriteItem: RequestItems is { [table]: ... }
-  const requestItems = body.RequestItems;
-  if (requestItems && typeof requestItems === 'object' && !Array.isArray(requestItems)) {
-    for (const k of Object.keys(requestItems)) {
-      if (k.length > 0) out.add(k);
-    }
-  }
-
-  // TransactWriteItems: TransactItems is [{ Put|Update|Delete|ConditionCheck: { TableName } }]
-  // TransactGetItems:   TransactItems is [{ Get: { TableName } }]
-  const txn = body.TransactItems;
-  if (Array.isArray(txn)) {
-    for (const op of txn) {
-      if (!op || typeof op !== 'object') continue;
-      const inner = (Object.values(op) as unknown[]).find(
-        v => v && typeof v === 'object' && typeof (v as { TableName?: unknown }).TableName === 'string',
-      ) as { TableName: string } | undefined;
-      if (inner) out.add(inner.TableName);
-    }
-  }
-
-  return Array.from(out);
-}

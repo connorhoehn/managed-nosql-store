@@ -52,6 +52,14 @@ export interface DashboardSnapshot {
   unknownTarget: number;
   /** Live throttle/backpressure stats. Present when a provider is registered. */
   backpressure?: BackpressureSnapshot;
+  /** Live per-table throttle stats. Present when a provider is registered. */
+  perTableBackpressure?: PerTableBackpressureSnapshot;
+}
+
+export interface PerTableBackpressureSnapshot {
+  enabled: boolean;
+  unknown: { inFlight: number; totalAccepted: number; totalRejected: number; maxInFlight: number };
+  perTable: Record<string, { inFlight: number; totalAccepted: number; totalRejected: number; maxInFlight: number }>;
 }
 
 const RPS_WINDOW_SECONDS = 60;
@@ -150,6 +158,7 @@ export class StoreMetrics {
 
   // Live backpressure stats (registered by HttpServer)
   private backpressureProvider: (() => BackpressureSnapshot) | null = null;
+  private perTableBackpressureProvider: (() => PerTableBackpressureSnapshot) | null = null;
 
   constructor(nodeId = 'managed-nosql-store') {
     this.registry = new MetricsRegistry(nodeId, {
@@ -376,6 +385,13 @@ export class StoreMetrics {
     this.backpressureProvider = provider;
   }
 
+  /** Register a callback returning live per-table throttle stats. */
+  setPerTableBackpressureProvider(
+    provider: (() => PerTableBackpressureSnapshot) | null,
+  ): void {
+    this.perTableBackpressureProvider = provider;
+  }
+
   // Per-table metrics
   setTableItemCount(tableName: string, count: number): void {
     if (!this.tableItemCount.has(tableName)) {
@@ -499,6 +515,9 @@ export class StoreMetrics {
     };
     if (this.backpressureProvider) {
       out.backpressure = this.backpressureProvider();
+    }
+    if (this.perTableBackpressureProvider) {
+      out.perTableBackpressure = this.perTableBackpressureProvider();
     }
     return out;
   }
