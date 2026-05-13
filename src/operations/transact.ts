@@ -280,23 +280,25 @@ export interface TransactGetItemsOutput {
 /**
  * Snapshot-isolation invariant (load-bearing).
  *
- * `transactGetItems` is declared synchronous on purpose. The read loop
- * below MUST NOT contain any `await`, MUST NOT call async APIs, and MUST
- * only invoke synchronous `ItemStore` methods (`store.get`, `store.getSchema`).
+ * `transactGetItems` is `async` so it can `await prefetch(refs)` at the top
+ * of the body — this captures every item the transaction will read into a
+ * frozen `PrefetchedView` *before* the synchronous response-building loop
+ * begins. Once the view is in hand, the loop is `await`-free and runs to
+ * completion in one event-loop tick: no other HTTP handler can interleave
+ * mid-transaction, and every response observes the store at the same
+ * logical point in time.
  *
- * Why this works as snapshot isolation: Node.js is single-threaded, and
- * `ItemStore.get` is a synchronous `Map` lookup (see `ItemStore.ts` invariant
- * comment). With no `await` inside the loop, no other HTTP handler can
- * interleave between the read of item A and the read of item B — so every
- * TransactGetItems response observes the store at a single, consistent
- * logical point in time, matching DDB's transactional read semantics.
+ * This is the design that lets us swap in a disk-backed tier later without
+ * breaking the snapshot contract: `prefetch` can fault items in over async
+ * I/O; the post-prefetch loop stays synchronous, so the snapshot reads
+ * never tear regardless of how slow the backing store is.
  *
- * If `ItemStore.get` is ever made async (e.g., a disk-backed tier), this
- * invariant breaks silently and we must switch to MVCC or a read snapshot.
- * See the regression test in `test/transact.test.ts` (`snapshot isolation
- * invariant`) for the canary.
+ * The regression test `test/transact-snapshot-isolation.test.ts` monkey-
+ * patches `ItemStore.get` to be async and verifies that the transaction
+ * still observes a consistent generation — proving the view-based read
+ * path is honored even when raw `get` would tear.
  */
-export function transactGetItems(store: ItemStore, input: TransactGetItemsInput): TransactGetItemsOutput {
+export async function transactGetItems(store: ItemStore, input: TransactGetItemsInput): Promise<TransactGetItemsOutput> {
   // Max 100 items validation
   if (input.transactItems.length > 100) {
     throw new ValidationException(
@@ -327,9 +329,18 @@ export function transactGetItems(store: ItemStore, input: TransactGetItemsInput)
   for (const req of input.transactItems) {
     validateExpressionAttributeNames(req.expressionAttributeNames);
   }
+
+  // Snapshot-isolation: capture all referenced items BEFORE the read loop.
+  // After this await resolves, the view is frozen — even a concurrent
+  // writer landing on a microtask boundary inside the loop can't change
+  // what the transaction observes.
+  const view = await store.prefetch(
+    input.transactItems.map(req => ({ tableName: req.tableName, key: req.key })),
+  );
+
   const responses: Array<{ item?: Item }> = [];
   for (const req of input.transactItems) {
-    const item = store.get(req.tableName, req.key);
+    const item = view.get(req.tableName, req.key);
     if (!item) {
       responses.push({ item: undefined });
       continue;

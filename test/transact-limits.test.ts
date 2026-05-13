@@ -84,56 +84,55 @@ describe('TransactWriteItems limits', () => {
 });
 
 describe('TransactGetItems limits', () => {
-  it('rejects more than 100 items', () => {
+  it('rejects more than 100 items', async () => {
     const transactItems = Array.from({ length: 101 }, (_, i) => ({
       tableName: 'items',
       key: { id: { S: `item-${i}` } },
     }));
-    expect(() => transactGetItems(store, { transactItems })).toThrow(ValidationException);
-    expect(() => transactGetItems(store, { transactItems })).toThrow(
+    await expect(transactGetItems(store, { transactItems })).rejects.toThrow(ValidationException);
+    await expect(transactGetItems(store, { transactItems })).rejects.toThrow(
       'Member must have length less than or equal to 100'
     );
   });
 
-  it('accepts exactly 100 items', () => {
+  it('accepts exactly 100 items', async () => {
     const transactItems = Array.from({ length: 100 }, (_, i) => ({
       tableName: 'items',
       key: { id: { S: `item-${i}` } },
     }));
-    expect(() => transactGetItems(store, { transactItems })).not.toThrow();
+    await expect(transactGetItems(store, { transactItems })).resolves.toBeDefined();
   });
 
-  it('rejects duplicate item keys', () => {
-    expect(() =>
+  it('rejects duplicate item keys', async () => {
+    await expect(
       transactGetItems(store, {
         transactItems: [
           { tableName: 'items', key: { id: { S: 'same' } } },
           { tableName: 'items', key: { id: { S: 'same' } } },
         ],
       })
-    ).toThrow('Transaction request cannot include multiple operations on one item');
+    ).rejects.toThrow('Transaction request cannot include multiple operations on one item');
   });
 
-  it('allows different keys', () => {
-    expect(() =>
+  it('allows different keys', async () => {
+    await expect(
       transactGetItems(store, {
         transactItems: [
           { tableName: 'items', key: { id: { S: 'a' } } },
           { tableName: 'items', key: { id: { S: 'b' } } },
         ],
       })
-    ).not.toThrow();
+    ).resolves.toBeDefined();
   });
 
-  it('rejects aggregate payload exceeding 4MB', () => {
-    // Create keys with long string values to exceed 4MB
+  it('rejects aggregate payload exceeding 4MB', async () => {
     const bigKey = 'x'.repeat(500_000);
     const transactItems = Array.from({ length: 10 }, (_, i) => ({
       tableName: 'items',
       key: { id: { S: `${bigKey}-${i}` } },
     }));
-    expect(() => transactGetItems(store, { transactItems })).toThrow(ValidationException);
-    expect(() => transactGetItems(store, { transactItems })).toThrow(
+    await expect(transactGetItems(store, { transactItems })).rejects.toThrow(ValidationException);
+    await expect(transactGetItems(store, { transactItems })).rejects.toThrow(
       'Member must have length less than or equal to 4194304'
     );
   });

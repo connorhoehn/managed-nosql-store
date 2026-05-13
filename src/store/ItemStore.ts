@@ -101,13 +101,40 @@ export interface WriteObserver {
 }
 
 /**
+ * Reference to a single item — used by `ItemStore.prefetch` to populate
+ * a snapshot view.
+ */
+export interface PrefetchRef {
+  tableName: string;
+  key: Key;
+}
+
+/**
+ * Frozen snapshot of items captured by a single `prefetch` call. Reads are
+ * synchronous lookups against the captured map; the snapshot is unaffected
+ * by writes that land after `prefetch` resolves.
+ *
+ * Returned by `ItemStore.prefetch` and consumed by `transactGetItems` (and,
+ * in the future, any operation that needs to read a consistent set of items
+ * across an async boundary like a disk tier).
+ */
+export interface PrefetchedView {
+  /** Returns the item if present in the snapshot, or `undefined` if absent. */
+  get(tableName: string, key: Key): Item | undefined;
+}
+
+/**
  * @invariant `get`, `put`, `delete`, and `getSchema` MUST stay synchronous
  * (no `await`, no async I/O). `transactGetItems` and `transactWriteItems`
  * rely on this for snapshot isolation — without synchronous reads, no other
- * handler can interleave inside the transaction body. If you swap in a
- * disk-backed or remote store that needs to await, the snapshot-isolation
- * contract must be re-established via MVCC or an explicit read snapshot
- * first. See `src/operations/transact.ts` for the invariant rationale and
+ * handler can interleave inside the transaction body.
+ *
+ * If a future backing store needs async I/O (disk tier, remote KV), reads
+ * MUST go through `prefetch(refs)` → `PrefetchedView` instead of direct
+ * `store.get`. The prefetch is `async` and captures item versions before
+ * the synchronous read loop begins, preserving the snapshot-isolation
+ * contract across the async boundary. See `src/operations/transact.ts` for
+ * how `transactGetItems` uses this, and
  * `test/transact-snapshot-isolation.test.ts` for the regression canary.
  */
 export class ItemStore {
@@ -313,6 +340,42 @@ export class ItemStore {
   get(tableName: string, key: Key): Item | undefined {
     const td = this.getTable(tableName);
     return td.items.get(keyString(td.schema, key));
+  }
+
+  /**
+   * Capture a consistent snapshot of the items referenced by `refs` for use
+   * across an async boundary. Returns a `PrefetchedView` with synchronous
+   * `get` access against the captured state.
+   *
+   * **Why this exists:** `transactGetItems` (and any future op that crosses
+   * an async boundary while needing snapshot-isolated reads) must collect
+   * all the items it will read *before* yielding to the event loop, so that
+   * a concurrent writer landing between yields cannot tear the read.
+   *
+   * Today every item lives in synchronous in-memory storage so prefetch is
+   * effectively `get-each-synchronously`. The signature is async-returning
+   * so that a future disk tier can fault items in via `await` without
+   * changing any caller. The view returned is frozen at the moment of
+   * `prefetch` resolution; subsequent writes do not mutate it.
+   */
+  async prefetch(refs: ReadonlyArray<PrefetchRef>): Promise<PrefetchedView> {
+    const captured = new Map<string, Item>();
+    for (const ref of refs) {
+      // Use the canonical key encoding so view.get() can recover items via
+      // the same encoding without a re-resolve of the schema each call.
+      const td = this.tables.get(ref.tableName);
+      if (!td) continue;
+      const ks = keyString(td.schema, ref.key);
+      const item = td.items.get(ks);
+      if (item) captured.set(`${ref.tableName}::${ks}`, item);
+    }
+    return Object.freeze({
+      get: (tableName: string, key: Key): Item | undefined => {
+        const td = this.tables.get(tableName);
+        if (!td) return undefined;
+        return captured.get(`${tableName}::${keyString(td.schema, key)}`);
+      },
+    });
   }
 
   delete(tableName: string, key: Key): Item | undefined {

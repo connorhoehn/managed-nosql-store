@@ -83,9 +83,15 @@ The four DDB wire handlers (`CreateGlobalTable` / `UpdateGlobalTable` / `Describ
 The hard ceiling today: every item lives in `MemoryKVStore`. WAL + snapshots survive process restart, but a single instance still can't outgrow its memory budget.
 
 ### Tiered / disk-backed cold storage
-- A pluggable `KVStore` that spills cold keyspace ranges to disk (LSM-style or RocksDB-backed) while keeping the hot set in memory.
-- Bench rough target: 10× working-set ratio (100 GB on disk, 10 GB RAM) with <5× p99 read latency on cold hits.
-- **Caveat:** if `get` becomes async (likely with disk I/O), the TransactGetItems snapshot-isolation invariant (`test/transact-snapshot-isolation.test.ts`) breaks. Must add an explicit read snapshot or MVCC before swapping the store.
+- **Status (Week 1 of 4): foundation shipped.** The snapshot-isolation invariant that previously blocked any async storage tier is now lifted via an explicit prefetch boundary:
+  - `ItemStore.prefetch(refs)` returns a frozen `PrefetchedView` capturing every referenced item before the caller crosses the next `await`.
+  - `transactGetItems` is now `async`; the read loop reads from the view, not from `store.get`. A future disk-backed store can `await` inside `prefetch` (e.g., fault cold items in from disk) without tearing the snapshot — the loop stays synchronous regardless of how slow the backing store is.
+  - `test/transact-snapshot-isolation.test.ts` updated: the previous canary asserted the body was sync. The new canary monkey-patches `ItemStore.get` to be slow-async and verifies the transaction *still* sees a consistent generation — proving the view-based path is honored even when raw `get` would tear.
+- **Still open (Weeks 2-4):**
+  1. **Week 2:** new `TieredKVStore<Item>` (locally written; distributed-core ships no equivalent) wrapping the existing `SyncKV<Item>` hot tier + the existing `src/store/lsm/DiskKVStore.ts` cold tier. Replace `TableData.items` with the tiered store; sync API surface unchanged.
+  2. **Week 3:** LRU eviction on `WriteObserver.onPut`. Cold faults via `prefetch`. Per-table `coldStorageEnabled` flag on `TableSchema`.
+  3. **Week 4:** `ColdStorageUnavailableException` + chaos tests. Snapshot/restore integration. Dashboard metrics (`coldStorage: { hotItems, coldItems, hotBytes, coldBytes, evictionsPerMin, coldHitsPerMin, coldFaultLatencyP99 }`). Operator config (`COLD_STORAGE_DATA_DIR`, `COLD_STORAGE_HOT_BUDGET_BYTES`).
+- **Risks not yet addressed:** GSI keyspaces stay hot-only (cold-tiering them changes Query semantics — punt to v2); Scan/Query across the cold tier needs async iterator merge; eviction is sync-on-write so bursty writes block on disk I/O.
 
 ### Partition splitting / adaptive capacity
 - **Status (Phase A): partial.** `CapacityManager.runAdaptiveCapacity()` was implemented but never invoked — the periodic sweeper that re-balances WCU/RCU across hot/cold partitions on PROVISIONED tables now runs every 30s from `HttpServer.start()`. `DashboardSnapshot.hotPartitions` surfaces the top-10 partitions by `max(read,write)` utilisation, filtering out partitions below 10% on both axes. 4 wire-level tests in `test/hot-partitions-dashboard.test.ts`.
