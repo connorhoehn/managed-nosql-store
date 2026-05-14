@@ -189,7 +189,7 @@ export function extractPartitionKeyString(store: ItemStore, tableName: string, k
 /**
  * Build an ItemCollectionMetrics response for write operations on tables with LSIs.
  */
-function buildItemCollectionMetrics(
+export function buildItemCollectionMetrics(
   store: ItemStore,
   tableName: string,
   keyOrItem: Item | Key,
@@ -247,7 +247,7 @@ function buildAttributeDefinitions(schema: import('../types').TableSchema): Arra
  * @param store   – optional; when provided GSI/LSI live stats are filled in
  * @param globalTablesRegistry – optional; when provided Replicas block is filled
  */
-function buildTableDescription(
+export function buildTableDescription(
   schema: import('../types').TableSchema,
   status: 'ACTIVE' | 'CREATING' | 'UPDATING' | 'DELETING',
   itemCount: number,

@@ -498,4 +498,99 @@ describe('Cluster schema-mutation replication', () => {
     expect(res.status).toBe(503);
     expect(res.body.__type).toBe('NotLeaderException');
   }, TIMEOUT_MS);
+
+  // ── 12. CreateTable with all optional fields replicates correctly (bug 3 + 4) ─
+
+  it('CreateTable with GSI, LSI, BillingMode=PROVISIONED, Tags, DeletionProtectionEnabled, TableClass, SSESpecification replicates to all nodes', async () => {
+    servers = createCluster(3);
+    await Promise.all(servers.map(s => s.start()));
+    const leader = await findLeader(servers);
+    const leaderPort = getPort(leader);
+
+    const createRes = await post(leaderPort, 'CreateTable', {
+      TableName: 'full-schema-table',
+      KeySchema: [
+        { AttributeName: 'pk', KeyType: 'HASH' },
+        { AttributeName: 'sk', KeyType: 'RANGE' },
+      ],
+      AttributeDefinitions: [
+        { AttributeName: 'pk', AttributeType: 'S' },
+        { AttributeName: 'sk', AttributeType: 'S' },
+        { AttributeName: 'gsi_pk', AttributeType: 'S' },
+        { AttributeName: 'lsi_sk', AttributeType: 'S' },
+      ],
+      GlobalSecondaryIndexes: [{
+        IndexName: 'gsi_pk-index',
+        KeySchema: [{ AttributeName: 'gsi_pk', KeyType: 'HASH' }],
+        Projection: { ProjectionType: 'ALL' },
+      }],
+      LocalSecondaryIndexes: [{
+        IndexName: 'lsi_sk-index',
+        KeySchema: [
+          { AttributeName: 'pk', KeyType: 'HASH' },
+          { AttributeName: 'lsi_sk', KeyType: 'RANGE' },
+        ],
+        Projection: { ProjectionType: 'KEYS_ONLY' },
+      }],
+      BillingMode: 'PROVISIONED',
+      ProvisionedThroughput: { ReadCapacityUnits: 10, WriteCapacityUnits: 10 },
+      Tags: [{ Key: 'env', Value: 'test' }],
+      DeletionProtectionEnabled: true,
+      TableClass: 'STANDARD_INFREQUENT_ACCESS',
+      SSESpecification: { Enabled: true, SSEType: 'AES256' },
+    });
+    expect(createRes.status).toBe(200);
+    // Bug 4 check: response must include full TableDescription (not a stub)
+    const td = createRes.body.TableDescription;
+    expect(td).toBeDefined();
+    expect(td.TableName).toBe('full-schema-table');
+    expect(td.TableStatus).toBe('CREATING');
+    // Must include LSI in the response
+    const lsis: any[] = td.LocalSecondaryIndexes ?? [];
+    expect(lsis.some((l: any) => l.IndexName === 'lsi_sk-index')).toBe(true);
+    // Must include GSI in the response
+    const gsis: any[] = td.GlobalSecondaryIndexes ?? [];
+    expect(gsis.some((g: any) => g.IndexName === 'gsi_pk-index')).toBe(true);
+
+    await waitApply();
+
+    // Every node must reflect ALL fields via DescribeTable
+    for (const s of servers) {
+      const desc = await post(getPort(s), 'DescribeTable', { TableName: 'full-schema-table' });
+      expect(desc.status).toBe(200);
+      const t = desc.body.Table;
+      expect(t).toBeDefined();
+
+      // GSI
+      const nodeGsis: any[] = t.GlobalSecondaryIndexes ?? [];
+      expect(nodeGsis.some((g: any) => g.IndexName === 'gsi_pk-index')).toBe(true);
+
+      // LSI — must NOT be empty (was hardcoded to [] before bug 3 fix)
+      const nodeLsis: any[] = t.LocalSecondaryIndexes ?? [];
+      expect(nodeLsis.some((l: any) => l.IndexName === 'lsi_sk-index')).toBe(true);
+
+      // BillingMode
+      expect(t.BillingModeSummary?.BillingMode).toBe('PROVISIONED');
+      expect(t.ProvisionedThroughput?.ReadCapacityUnits).toBe(10);
+      expect(t.ProvisionedThroughput?.WriteCapacityUnits).toBe(10);
+
+      // DeletionProtectionEnabled
+      expect(t.DeletionProtectionEnabled).toBe(true);
+
+      // TableClass
+      expect(t.TableClassSummary?.TableClass).toBe('STANDARD_INFREQUENT_ACCESS');
+
+      // SSESpecification
+      expect(t.SSEDescription?.Status).toBe('ENABLED');
+    }
+
+    // Tags must be present on all nodes via ListTagsOfResource
+    const tableArn = `arn:aws:dynamodb:local:000000000000:table/full-schema-table`;
+    for (const s of servers) {
+      const tagsRes = await post(getPort(s), 'ListTagsOfResource', { ResourceArn: tableArn });
+      expect(tagsRes.status).toBe(200);
+      const tags: any[] = tagsRes.body.Tags ?? [];
+      expect(tags.some((t: any) => t.Key === 'env' && t.Value === 'test')).toBe(true);
+    }
+  }, TIMEOUT_MS);
 });
