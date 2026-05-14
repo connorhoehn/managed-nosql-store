@@ -1,9 +1,11 @@
 /**
- * PartiQL v2 parser grammar coverage.
+ * PartiQL parser grammar coverage.
  *
- * Runs with PARTIQL_V2_PARSER=1.  The v2 parser is a strict superset of
- * v1, so all v1 test cases must continue to pass.  This file additionally
- * covers:
+ * The Pratt / recursive-descent parser is now the only parser.  This file
+ * covers both the base feature set (point-reads, hash-key queries, all
+ * comparison operators, BETWEEN, IN, BEGINS_WITH, contains,
+ * attribute_exists / attribute_not_exists, UPDATE REMOVE, parameterized
+ * queries) and the richer constructs that required v2:
  *
  *   - OR in WHERE
  *   - NOT in WHERE
@@ -14,32 +16,12 @@
  *   - RETURNING ALL OLD on DELETE
  *   - RETURNING ALL NEW on DELETE is rejected
  *   - INSERT VALUE ? with an M-type parameter
- *
- * A subset of representative v1 cases is re-run here to prove v2 is a
- * strict superset and that the flag does not regress existing behaviour.
  */
-import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach } from 'vitest';
 import { ItemStore } from '../src/store/ItemStore';
 import { createTable } from '../src/operations/create-table';
 import { putItem } from '../src/operations/put-item';
 import { executeStatement } from '../src/operations/partiql';
-
-// ── Enable v2 for the whole test module ──────────────────────────────────────
-
-let originalFlag: string | undefined;
-
-beforeAll(() => {
-  originalFlag = process.env.PARTIQL_V2_PARSER;
-  process.env.PARTIQL_V2_PARSER = '1';
-});
-
-afterAll(() => {
-  if (originalFlag === undefined) {
-    delete process.env.PARTIQL_V2_PARSER;
-  } else {
-    process.env.PARTIQL_V2_PARSER = originalFlag;
-  }
-});
 
 // ── Shared store setup ────────────────────────────────────────────────────────
 
@@ -85,10 +67,10 @@ beforeEach(async () => {
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
-// ── V1 parity: representative v1 cases re-run under v2 ───────────────────────
+// ── Base feature set (was v1 parity) ─────────────────────────────────────────
 // ─────────────────────────────────────────────────────────────────────────────
 
-describe('v2 parses all v1 constructs unchanged', () => {
+describe('parser handles all base PartiQL constructs', () => {
   it('point read (pk + sk equality)', () => {
     const out = executeStatement(store, {
       Statement: `SELECT * FROM "records" WHERE pk = 'p1' AND sk = 'a'`,
