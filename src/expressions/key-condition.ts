@@ -136,9 +136,17 @@ function buildSortFilter(
       case '>': return compareAttrs(av, value!) > 0;
       case '>=': return compareAttrs(av, value!) >= 0;
       case '<>': return compareAttrs(av, value!) !== 0;
-      case 'begins_with':
+      case 'begins_with': {
         if ('S' in av && value && 'S' in value) return av.S.startsWith(value.S);
+        if ('B' in av && value && 'B' in value) {
+          // Binary prefix match: convert base64 to Buffer and check prefix bytes
+          const bufV = av.B instanceof Uint8Array ? Buffer.from(av.B) : Buffer.from(av.B as unknown as string, 'base64');
+          const bufP = value.B instanceof Uint8Array ? Buffer.from(value.B) : Buffer.from(value.B as unknown as string, 'base64');
+          if (bufP.length > bufV.length) return false;
+          return Buffer.compare(bufV.subarray(0, bufP.length), bufP) === 0;
+        }
         return false;
+      }
       case 'BETWEEN':
         return compareAttrs(av, value!) >= 0 && compareAttrs(av, value2!) <= 0;
       default: throw new ValidationException(`Unknown sort key op: ${op}`);

@@ -273,3 +273,74 @@ describe('UpdateItem — nested document paths (data-corruption regression)', ()
     ).not.toThrow();
   });
 });
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Bug fix: ADD BS+BS (binary set union) — Wave 8 missed this branch
+// ─────────────────────────────────────────────────────────────────────────────
+describe('ADD BS (binary set) union', () => {
+  const bsKey = { roomId: { S: 'r1' }, postId: { S: 'p1' } };
+
+  // BS elements are Uint8Array per the AttributeValue type
+  const aBuf = new Uint8Array([0x61, 0x61, 0x61]); // 'aaa'
+  const bBuf = new Uint8Array([0x62, 0x62, 0x62]); // 'bbb'
+  const cBuf = new Uint8Array([0x63, 0x63, 0x63]); // 'ccc'
+
+  it('ADD on a missing BS attribute initialises it (regression)', async () => {
+    await updateItem(store, {
+      tableName: 'posts',
+      key: bsKey,
+      updateExpression: 'ADD blobs :bs',
+      expressionAttributeValues: { ':bs': { BS: [aBuf] } },
+    });
+    const item = (await getItem(store, { tableName: 'posts', key: bsKey })).item!;
+    const bs = (item['blobs'] as { BS: Uint8Array[] }).BS;
+    expect(bs).toHaveLength(1);
+    expect(Buffer.from(bs[0]).equals(Buffer.from(aBuf))).toBe(true);
+  });
+
+  it('ADD on an existing BS merges with byte-wise deduplication', async () => {
+    // Set initial BS attribute with two elements
+    await updateItem(store, {
+      tableName: 'posts',
+      key: bsKey,
+      updateExpression: 'ADD blobs :init',
+      expressionAttributeValues: { ':init': { BS: [aBuf, bBuf] } },
+    });
+
+    // Union with a delta that includes one duplicate and one new element
+    await updateItem(store, {
+      tableName: 'posts',
+      key: bsKey,
+      updateExpression: 'ADD blobs :delta',
+      expressionAttributeValues: { ':delta': { BS: [bBuf, cBuf] } },
+    });
+
+    const item = (await getItem(store, { tableName: 'posts', key: bsKey })).item!;
+    const bs = (item['blobs'] as { BS: Uint8Array[] }).BS;
+    // Should have exactly 3 distinct elements: aBuf, bBuf, cBuf
+    expect(bs).toHaveLength(3);
+    const asSortedHex = bs.map(u => Buffer.from(u).toString('hex')).sort();
+    expect(asSortedHex).toEqual(
+      [aBuf, bBuf, cBuf].map(u => Buffer.from(u).toString('hex')).sort()
+    );
+  });
+
+  it('ADD BS+N throws ValidationException (type mismatch)', async () => {
+    // First put a BS attribute
+    await updateItem(store, {
+      tableName: 'posts',
+      key: bsKey,
+      updateExpression: 'ADD blobs :init',
+      expressionAttributeValues: { ':init': { BS: [aBuf] } },
+    });
+    // Now try to ADD a number to the BS attribute — should throw
+    await expect(async () =>
+      updateItem(store, {
+        tableName: 'posts',
+        key: bsKey,
+        updateExpression: 'ADD blobs :n',
+        expressionAttributeValues: { ':n': { N: '5' } },
+      })
+    ).rejects.toThrow(ValidationException);
+  });
+});
