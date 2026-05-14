@@ -311,8 +311,8 @@ describe.skipIf(!STRESS)(`${NODE_COUNT}-node Raft cluster — network partition 
         AttributeDefinitions: [{ AttributeName: 'pk', AttributeType: 'S' }],
       }, 10_000);
       if (cr.status === 200) break;
-      // ResourceInUseException = already created on a previous attempt that 500'd post-commit.
-      if (cr.data?.__type === 'ResourceInUseException') { cr.status = 200; break; }
+      // TableAlreadyExistsException = already created on a previous attempt that 500'd post-commit.
+      if (cr.data?.__type === 'TableAlreadyExistsException' || cr.data?.__type === 'ResourceInUseException') { cr.status = 200; break; }
       console.warn(`CreateTable attempt ${attempt + 1} failed: ${cr.status} ${JSON.stringify(cr.data)}; retrying`);
       await new Promise(r => setTimeout(r, 2000));
     }

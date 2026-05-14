@@ -1,6 +1,7 @@
 import { AttributeValue, Item, ExpressionContext } from '../types';
 import { ValidationException } from '../errors';
 import { assertSafeExpressionName } from './attribute-name-validator';
+import { compareDecimalStrings } from './decimal';
 
 function resolveValue(placeholder: string, ctx: ExpressionContext): AttributeValue {
   const v = ctx.expressionAttributeValues?.[placeholder];
@@ -31,7 +32,12 @@ function getAttr(item: Item, name: string): AttributeValue | undefined {
 
 function compareAttrs(a: AttributeValue, b: AttributeValue): number {
   if ('S' in a && 'S' in b) return a.S < b.S ? -1 : a.S > b.S ? 1 : 0;
-  if ('N' in a && 'N' in b) return parseFloat(a.N) < parseFloat(b.N) ? -1 : parseFloat(a.N) > parseFloat(b.N) ? 1 : 0;
+  if ('N' in a && 'N' in b) return compareDecimalStrings(a.N, b.N);
+  if ('B' in a && 'B' in b) {
+    const bufA = Buffer.from(a.B instanceof Uint8Array ? a.B : Buffer.from(a.B as unknown as string, 'base64'));
+    const bufB = Buffer.from(b.B instanceof Uint8Array ? b.B : Buffer.from(b.B as unknown as string, 'base64'));
+    return Buffer.compare(bufA, bufB);
+  }
   throw new ValidationException('Cannot compare these types');
 }
 
@@ -62,6 +68,10 @@ export function parseKeyCondition(
   for (const part of parts) {
     const parsed = parseOnePredicate(part.trim(), ctx);
     if (!hashResult) {
+      // Bug #1: AWS requires hash key to use only `=` operator.
+      if (parsed.op !== '=') {
+        throw new ValidationException('Query key condition not supported');
+      }
       hashResult = { hashKeyName: parsed.attrName, hashKeyValue: parsed.value!, sortKeyFilter: undefined };
     } else {
       sortFilter = buildSortFilter(parsed.attrName, parsed.op, parsed.value, parsed.value2, ctx);

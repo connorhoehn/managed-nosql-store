@@ -9,16 +9,18 @@ export type EventName = 'INSERT' | 'MODIFY' | 'REMOVE';
  * distinguish TTL evictions from user-initiated DeleteItem calls (different
  * downstream handling, often: archival vs. cleanup). See AWS docs:
  * https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/howitworks-ttl.html#howitworks-ttl-streams
+ *
+ * AWS emits PascalCase field names: `Type` and `PrincipalId`.
  */
 export interface StreamUserIdentity {
-  type: 'Service';
-  principalId: 'dynamodb.amazonaws.com';
+  Type: 'Service';
+  PrincipalId: 'dynamodb.amazonaws.com';
 }
 
 /** Singleton used by TTLSweeper. Exported so callers can pass-by-reference. */
 export const TTL_USER_IDENTITY: StreamUserIdentity = Object.freeze({
-  type: 'Service',
-  principalId: 'dynamodb.amazonaws.com',
+  Type: 'Service',
+  PrincipalId: 'dynamodb.amazonaws.com',
 }) as StreamUserIdentity;
 
 export interface ChangeFeedEntry {

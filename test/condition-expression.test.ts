@@ -9,8 +9,9 @@ import { putItem } from '../src/operations/put-item';
 import { updateItem } from '../src/operations/update-item';
 import { deleteItem } from '../src/operations/delete-item';
 import { query } from '../src/operations/query';
-import { ConditionalCheckFailedException } from '../src/errors';
+import { ConditionalCheckFailedException, ValidationException } from '../src/errors';
 import { HttpServer } from '../src/server/HttpServer';
+import { evaluateCondition } from '../src/expressions/condition';
 
 let store: ItemStore;
 
@@ -673,5 +674,145 @@ describe('ReturnValuesOnConditionCheckFailure', () => {
     expect(res.status).toBe(400);
     expect(res.body.__type).toBe('ConditionalCheckFailedException');
     expect(res.body.Item).toBeUndefined();
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Bug fix tests: begins_with(B), contains(BS), IN cap, size() on missing attr
+// ─────────────────────────────────────────────────────────────────────────────
+describe('begins_with: Binary type support (Bug #3)', () => {
+  it('begins_with on Binary attribute with matching prefix returns true', () => {
+    // "hello" = 68 65 6c 6c 6f; prefix "hel" = 68 65 6c
+    const item = { id: { S: 'b1' }, data: { B: Buffer.from('hello').toString('base64') } };
+    const ctx = { expressionAttributeValues: { ':pfx': { B: Buffer.from('hel').toString('base64') } } };
+    const result = evaluateCondition('begins_with(data, :pfx)', item, ctx);
+    expect(result).toBe(true);
+  });
+
+  it('begins_with on Binary attribute with non-matching prefix returns false', () => {
+    const item = { id: { S: 'b2' }, data: { B: Buffer.from('hello').toString('base64') } };
+    const ctx = { expressionAttributeValues: { ':pfx': { B: Buffer.from('world').toString('base64') } } };
+    const result = evaluateCondition('begins_with(data, :pfx)', item, ctx);
+    expect(result).toBe(false);
+  });
+
+  it('begins_with on Binary: prefix longer than value returns false', () => {
+    const item = { id: { S: 'b3' }, data: { B: Buffer.from('hi').toString('base64') } };
+    const ctx = { expressionAttributeValues: { ':pfx': { B: Buffer.from('hihihi').toString('base64') } } };
+    const result = evaluateCondition('begins_with(data, :pfx)', item, ctx);
+    expect(result).toBe(false);
+  });
+
+  it('begins_with on Binary: empty prefix matches any value', () => {
+    const item = { id: { S: 'b4' }, data: { B: Buffer.from('anything').toString('base64') } };
+    const ctx = { expressionAttributeValues: { ':pfx': { B: Buffer.from('').toString('base64') } } };
+    const result = evaluateCondition('begins_with(data, :pfx)', item, ctx);
+    expect(result).toBe(true);
+  });
+});
+
+describe('contains: Binary Set type support (Bug #4)', () => {
+  it('contains on BS attribute with present value returns true', () => {
+    const valA = Buffer.from('apple').toString('base64');
+    const valB = Buffer.from('banana').toString('base64');
+    const item = { id: { S: 'bs1' }, tags: { BS: [valA, valB] } };
+    const ctx = { expressionAttributeValues: { ':v': { B: valA } } };
+    const result = evaluateCondition('contains(tags, :v)', item, ctx);
+    expect(result).toBe(true);
+  });
+
+  it('contains on BS attribute with absent value returns false', () => {
+    const valA = Buffer.from('apple').toString('base64');
+    const valC = Buffer.from('cherry').toString('base64');
+    const item = { id: { S: 'bs2' }, tags: { BS: [valA] } };
+    const ctx = { expressionAttributeValues: { ':v': { B: valC } } };
+    const result = evaluateCondition('contains(tags, :v)', item, ctx);
+    expect(result).toBe(false);
+  });
+});
+
+describe('IN operator >100 values cap (Bug #7)', () => {
+  it('IN with exactly 100 values is allowed', () => {
+    putItem(store, {
+      tableName: 'cond-test',
+      item: { id: { S: 'in-100' }, val: { N: '50' } },
+    });
+    // Build 100 placeholders
+    const eav: Record<string, { N: string }> = {};
+    const placeholders: string[] = [];
+    for (let i = 1; i <= 100; i++) {
+      eav[`:v${i}`] = { N: String(i) };
+      placeholders.push(`:v${i}`);
+    }
+    // val=50 is in the list (position :v50), so condition succeeds and item is overwritten
+    expect(() => putItem(store, {
+      tableName: 'cond-test',
+      item: { id: { S: 'in-100' }, val: { N: '999' } },
+      conditionExpression: `val IN (${placeholders.join(', ')})`,
+      expressionAttributeValues: eav,
+    })).not.toThrow();
+  });
+
+  it('IN with 101 values throws ValidationException', () => {
+    putItem(store, {
+      tableName: 'cond-test',
+      item: { id: { S: 'in-101' }, val: { N: '50' } },
+    });
+    const eav: Record<string, { N: string }> = {};
+    const placeholders: string[] = [];
+    for (let i = 1; i <= 101; i++) {
+      eav[`:v${i}`] = { N: String(i) };
+      placeholders.push(`:v${i}`);
+    }
+    expect(() => putItem(store, {
+      tableName: 'cond-test',
+      item: { id: { S: 'in-101' }, val: { N: '999' } },
+      conditionExpression: `val IN (${placeholders.join(', ')})`,
+      expressionAttributeValues: eav,
+    })).toThrow(ValidationException);
+  });
+});
+
+describe('size() on missing attribute (Bug #8)', () => {
+  it('size(missing-attr) > :n returns false (does not crash or return true)', () => {
+    putItem(store, {
+      tableName: 'cond-test',
+      item: { id: { S: 'size-miss' } },
+      // no 'data' attribute
+    });
+    // size(data) > :n — data is missing, should return false (condition fails → throws)
+    expect(() => putItem(store, {
+      tableName: 'cond-test',
+      item: { id: { S: 'size-miss' }, marker: { S: 'updated' } },
+      conditionExpression: 'size(data) > :n',
+      expressionAttributeValues: { ':n': { N: '0' } },
+    })).toThrow(ConditionalCheckFailedException);
+  });
+
+  it('size(missing-attr) = :zero returns false (undefined != {N:0})', () => {
+    putItem(store, {
+      tableName: 'cond-test',
+      item: { id: { S: 'size-miss2' } },
+    });
+    // Should fail: size of missing attribute is undefined, not 0
+    expect(() => putItem(store, {
+      tableName: 'cond-test',
+      item: { id: { S: 'size-miss2' }, marker: { S: 'updated' } },
+      conditionExpression: 'size(data) = :zero',
+      expressionAttributeValues: { ':zero': { N: '0' } },
+    })).toThrow(ConditionalCheckFailedException);
+  });
+
+  it('size(present-attr) > :n returns true when size is greater', () => {
+    putItem(store, {
+      tableName: 'cond-test',
+      item: { id: { S: 'size-pres' }, data: { S: 'hello world' } },
+    });
+    expect(() => putItem(store, {
+      tableName: 'cond-test',
+      item: { id: { S: 'size-pres' }, marker: { S: 'updated' } },
+      conditionExpression: 'size(data) > :n',
+      expressionAttributeValues: { ':n': { N: '5' } },
+    })).not.toThrow();
   });
 });

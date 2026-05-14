@@ -174,15 +174,24 @@ export function validateAttributeValueShape(av: unknown, path = 'value'): void {
       if (!Array.isArray(v) || !v.every(s => typeof s === 'string')) {
         throw new ValidationException(`${path}.SS must be an array of strings`);
       }
+      if ((v as unknown[]).length === 0) {
+        throw new ValidationException('An String Set may not be empty');
+      }
       break;
     case 'NS':
       if (!Array.isArray(v) || !v.every(s => typeof s === 'string' && Number.isFinite(Number(s)))) {
         throw new ValidationException(`${path}.NS must be an array of numeric strings`);
       }
+      if ((v as unknown[]).length === 0) {
+        throw new ValidationException('An Number Set may not be empty');
+      }
       break;
     case 'BS':
       if (!Array.isArray(v)) {
         throw new ValidationException(`${path}.BS must be an array`);
+      }
+      if ((v as unknown[]).length === 0) {
+        throw new ValidationException('An Binary Set may not be empty');
       }
       break;
     case 'L':

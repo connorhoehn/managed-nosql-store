@@ -1,7 +1,7 @@
 import { randomUUID } from 'crypto';
 import { MemoryKVStore } from 'distributed-core';
 import { AttributeValue, Item, Key, TableSchema, GSISchema, BillingMode, ProvisionedThroughput } from '../types';
-import { ResourceNotFoundException, ResourceInUseException, ValidationException } from '../errors';
+import { ResourceNotFoundException, ResourceInUseException, ValidationException, TableAlreadyExistsException } from '../errors';
 import { StreamManager } from '../streams/StreamManager';
 import { TTL_USER_IDENTITY } from '../streams/projections';
 
@@ -281,7 +281,9 @@ export class ItemStore {
 
   createTable(schema: TableSchema): void {
     if (this.tables.has(schema.tableName)) {
-      throw new ResourceInUseException(schema.tableName);
+      // Bug #9: AWS throws TableAlreadyExistsException for ACTIVE tables,
+      // ResourceInUseException is reserved for CREATING/DELETING state.
+      throw new TableAlreadyExistsException(schema.tableName);
     }
     // Set createdAt timestamp and generate tableId
     const schemaWithTimestamp: TableSchema = {

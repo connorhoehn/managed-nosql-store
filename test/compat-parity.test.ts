@@ -133,7 +133,9 @@ describe('CreateTable — response shape', () => {
       AttributeDefinitions: [{ AttributeName: 'pk', AttributeType: 'S' }],
     });
     expect(res.status).toBe(400);
-    expect(res.body).toHaveProperty('__type', 'ResourceInUseException');
+    // Bug #9 fix: AWS throws TableAlreadyExistsException for ACTIVE tables.
+    // ResourceInUseException is reserved for CREATING/DELETING state.
+    expect(res.body).toHaveProperty('__type', 'TableAlreadyExistsException');
     expect(res.body).toHaveProperty('message');
     expect(typeof res.body.message).toBe('string');
   });
