@@ -66,6 +66,7 @@ import { CapacityManager, calculateItemSizeBytes } from '../capacity';
 import { CrossPartitionTransactionCoordinator } from '../cluster/CrossPartitionTransaction';
 import { AuditLog } from '../audit/AuditLog';
 import { readAuditTail } from '../audit/auditTail';
+import { SchemaPersistence } from '../store/SchemaPersistence';
 
 export interface HttpServerOptions {
   port?: number;
@@ -103,6 +104,14 @@ export interface HttpServerOptions {
    * consumers can detect that Global Tables aren't configured.
    */
   globalTablesRegistry?: import('../global-tables/GlobalTablesRegistry').GlobalTablesRegistry;
+  /**
+   * Directory for durable storage (cold-tier item data + schema persistence).
+   * When set, table schemas are persisted to `<dataDir>/schemas.json` on every
+   * schema mutation so they survive a process restart. Defaults to the
+   * `DATA_DIR` environment variable, then `./data`. Set to empty string `''`
+   * to explicitly disable persistence.
+   */
+  dataDir?: string;
 }
 
 // Map X-Amz-Target action names to OperationName enum values. Keep this in
@@ -194,11 +203,25 @@ export class HttpServer {
   private readonly dispatchCtx: DispatchContext;
   /** Audit log instance. Active only when MNS_AUDIT_LOG_PATH is set. */
   private readonly auditLog: AuditLog;
+  /** Schema persistence instance. Active when dataDir is set. */
+  private readonly schemaPersistence: SchemaPersistence | undefined;
   /** When true, new requests are rejected with 503. */
   private _draining = false;
 
   constructor(store?: ItemStore, private options: HttpServerOptions = {}) {
-    this.store = store ?? new ItemStore();
+    // Resolve dataDir: explicit option > DATA_DIR env > undefined (disabled).
+    // An empty string or undefined opts out of persistence (legacy behavior).
+    const rawDataDir = options.dataDir !== undefined
+      ? options.dataDir
+      : process.env['DATA_DIR'];
+    if (rawDataDir && !store) {
+      // Only create schema persistence for the store we own. When a caller
+      // passes in an explicit `store`, they own its lifecycle and persistence
+      // setup — we don't touch it. This keeps the cluster path (which passes
+      // its own ItemStore) free of standalone schema persistence.
+      this.schemaPersistence = new SchemaPersistence({ dataDir: rawDataDir });
+    }
+    this.store = store ?? new ItemStore(undefined, this.schemaPersistence);
     this.metrics = new StoreMetrics();
     // Production CapacityManager opts into cardinality-capped partition
     // bookkeeping so a workload with high hash-key cardinality (UUIDs,
@@ -365,7 +388,18 @@ export class HttpServer {
   /** Underlying Node HTTP server (kept for back-compat with tests reading `.server.address()`). */
   get server(): http.Server { return this.admission.nodeServer; }
 
-  start(): Promise<void> {
+  async start(): Promise<void> {
+    // Schema recovery: load persisted schemas before any write observers or
+    // sweepers start. This ensures tables are visible to all subsequent
+    // operations without any race between schema load and new writes.
+    if (this.schemaPersistence) {
+      await this.schemaPersistence.initialize();
+      const state = await this.schemaPersistence.load();
+      if (state) {
+        this.store.loadSchemaState(state);
+      }
+    }
+
     const sweepInterval = (this.options.ttlSweepIntervalSeconds ?? 300) * 1000;
     if (sweepInterval > 0) {
       this.ttlSweeper = new TTLSweeper(this.store, {
