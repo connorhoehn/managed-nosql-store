@@ -41,6 +41,25 @@ function createCluster(count: number, prefix: string): RaftClusterServer[] {
   }));
 }
 
+/** Like createCluster but every node requires a shared adminToken. */
+function createClusterWithToken(count: number, prefix: string, adminToken: string): RaftClusterServer[] {
+  const nodeIds = Array.from({ length: count }, (_, i) => `${prefix}-${i}`);
+  return nodeIds.map(nodeId => new RaftClusterServer({
+    httpPort: 0,
+    httpHost: '127.0.0.1',
+    adminToken,
+    raft: {
+      nodeId,
+      peers: nodeIds.filter(id => id !== nodeId),
+      useInMemoryTransport: true,
+      dataDir: `/tmp/raft-mem-${Date.now()}-${nodeId}`,
+      electionTimeoutMinMs: 150,
+      electionTimeoutMaxMs: 300,
+      heartbeatIntervalMs: 50,
+    },
+  }));
+}
+
 /**
  * Build a single node that is NOT in the initial BASE cluster's Raft config.
  *
@@ -131,15 +150,20 @@ function membershipRequest(
   port: number,
   action: 'add' | 'remove',
   nodeId: string,
+  authToken?: string,
 ): Promise<{ status: number; body: any }> {
   return new Promise((resolve, reject) => {
     const data = JSON.stringify({ nodeId });
+    const extraHeaders: Record<string, string | number> = authToken
+      ? { Authorization: `Bearer ${authToken}` }
+      : {};
     const req = http.request({
       hostname: '127.0.0.1', port, method: 'POST',
       path: `/cluster/membership/${action}`,
       headers: {
         'Content-Type': 'application/json',
         'Content-Length': Buffer.byteLength(data),
+        ...extraHeaders,
       },
     }, (res) => {
       let raw = '';
@@ -410,5 +434,65 @@ describe('Dynamic Raft membership', () => {
       TableName: 'tbl-roundtrip', Item: { pk: { S: 'after-remove' } },
     });
     expect(putRes.status).toBe(200);
+  }, TIMEOUT_MS);
+
+  // ── Auth: missing token → 401 ─────────────────────────────────────────────
+  it('Admin auth: missing Authorization header returns 401 when adminToken is set', async () => {
+    const prefix = makePrefix();
+    servers = createClusterWithToken(3, prefix, 'secret-token');
+    await Promise.all(servers.map(s => s.start()));
+    const leader = await findLeader(servers);
+    const leaderPort = getPort(leader);
+
+    // No token in the request — should be rejected.
+    const res = await membershipRequest(leaderPort, 'add', `${prefix}-999`);
+    expect(res.status).toBe(401);
+    expect(res.body.__type).toBe('AccessDeniedException');
+  }, TIMEOUT_MS);
+
+  // ── Auth: wrong token → 401 ───────────────────────────────────────────────
+  it('Admin auth: wrong Authorization token returns 401 when adminToken is set', async () => {
+    const prefix = makePrefix();
+    servers = createClusterWithToken(3, prefix, 'real-token');
+    await Promise.all(servers.map(s => s.start()));
+    const leader = await findLeader(servers);
+    const leaderPort = getPort(leader);
+
+    const res = await membershipRequest(leaderPort, 'add', `${prefix}-999`, 'wrong-token');
+    expect(res.status).toBe(401);
+    expect(res.body.__type).toBe('AccessDeniedException');
+  }, TIMEOUT_MS);
+
+  // ── Auth: correct token → succeeds ───────────────────────────────────────
+  it('Admin auth: correct Authorization token is accepted when adminToken is set', async () => {
+    const prefix = makePrefix();
+    const newId = `${prefix}-3`;
+    const baseIds = [`${prefix}-0`, `${prefix}-1`, `${prefix}-2`];
+    servers = createClusterWithToken(3, prefix, 'my-secret');
+    await Promise.all(servers.map(s => s.start()));
+    const leader = await findLeader(servers);
+    const leaderPort = getPort(leader);
+
+    // Start a 4th node so addServer has a valid target.
+    const node4 = new RaftClusterServer({
+      httpPort: 0,
+      httpHost: '127.0.0.1',
+      adminToken: 'my-secret',
+      raft: {
+        nodeId: newId,
+        peers: baseIds,
+        useInMemoryTransport: true,
+        dataDir: `/tmp/raft-mem-${Date.now()}-${newId}`,
+        electionTimeoutMinMs: 150,
+        electionTimeoutMaxMs: 300,
+        heartbeatIntervalMs: 50,
+      },
+    });
+    servers.push(node4);
+    await node4.start();
+
+    const res = await membershipRequest(leaderPort, 'add', newId, 'my-secret');
+    expect(res.status).toBe(200);
+    expect(res.body.added).toBe(newId);
   }, TIMEOUT_MS);
 });

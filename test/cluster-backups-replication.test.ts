@@ -393,6 +393,79 @@ describe('Snapshot replication — cross-leader backup/restore', () => {
     }
   }, TIMEOUT_MS);
 
+  // ─── Auth: token gating on snapshot endpoints ─────────────────────────────
+
+  it('6: snapshot-replicate rejects push without token; correct token accepted', async () => {
+    // Build a single node with an adminToken so the snapshot endpoints are gated.
+    const prefix = `rep-t${testCounter++}`;
+    const server = new RaftClusterServer({
+      httpPort: 0,
+      httpHost: '127.0.0.1',
+      adminToken: 'snap-secret',
+      raft: {
+        nodeId: `${prefix}-0`,
+        peers: [],
+        useInMemoryTransport: true,
+        dataDir: `/tmp/raft-rep-auth-${Date.now()}-${prefix}`,
+        electionTimeoutMinMs: 150,
+        electionTimeoutMaxMs: 300,
+        heartbeatIntervalMs: 50,
+      },
+    });
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `rep-auth-snap-${prefix}-`));
+    tmpDirs.push(tmpDir);
+    (server as any)._snapMgr = new SnapshotManager({ backupDir: tmpDir });
+    (server as any)._tmpDir = tmpDir;
+    servers.push(server);
+    await server.start();
+    wireBackups(server);
+
+    const port = getPort(server);
+    const fakeBytes = Buffer.from(JSON.stringify({ tables: [] }));
+    const checksum = crypto.createHash('sha256').update(fakeBytes).digest('hex');
+    const payload = JSON.stringify({
+      backupArn: 'arn:aws:dynamodb:local:000000000000:table/auth-test/backup/fake',
+      snapshotId: 'snapshot-auth-test-id',
+      bytes: fakeBytes.toString('base64'),
+      checksum,
+    });
+
+    // Push without Authorization → 401.
+    const noAuthRes = await rawRequest(
+      {
+        hostname: '127.0.0.1',
+        port,
+        method: 'POST',
+        path: '/backup/snapshot-replicate',
+        headers: {
+          'Content-Type': 'application/json',
+          'Content-Length': Buffer.byteLength(payload),
+        },
+      },
+      payload,
+    );
+    expect(noAuthRes.status).toBe(401);
+    const noAuthBody = JSON.parse(noAuthRes.body);
+    expect(noAuthBody.__type).toBe('AccessDeniedException');
+
+    // Push with correct Authorization → 200.
+    const authRes = await rawRequest(
+      {
+        hostname: '127.0.0.1',
+        port,
+        method: 'POST',
+        path: '/backup/snapshot-replicate',
+        headers: {
+          'Content-Type': 'application/json',
+          'Content-Length': Buffer.byteLength(payload),
+          Authorization: 'Bearer snap-secret',
+        },
+      },
+      payload,
+    );
+    expect(authRes.status).toBe(200);
+  }, TIMEOUT_MS);
+
   // ─── 5. Receive-endpoint is idempotent ───────────────────────────────────
 
   it('5: pushing the same snapshot twice does not corrupt anything', async () => {
