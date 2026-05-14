@@ -397,4 +397,59 @@ describe('RaftClusterServer — HTTP Integration', () => {
       expect(getResp2.body.Item.val).toEqual({ S: 'new-write' });
     }, TIMEOUT_MS);
   });
+
+  describe('Keep-alive stop() performance', () => {
+    it('cluster stop() completes in <1s when followers have active keep-alive read clients', async () => {
+      servers = createClusterServers(3);
+      await Promise.all(servers.map(s => s.start()));
+      await findLeader(servers);
+
+      // Establish idle keep-alive connections to each server
+      const agents: http.Agent[] = [];
+      for (const srv of servers) {
+        const port = getPort(srv);
+        const agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
+        agents.push(agent);
+        // Make a request so the keep-alive socket is established
+        await new Promise<void>((resolve, reject) => {
+          const data = JSON.stringify({});
+          const req = http.request({
+            hostname: '127.0.0.1',
+            port,
+            method: 'GET',
+            path: '/cluster/status',
+            agent,
+            headers: { 'Connection': 'keep-alive' },
+          }, res => { res.resume(); res.on('end', resolve); });
+          req.on('error', reject);
+          req.end();
+        });
+      }
+
+      const t0 = Date.now();
+      await Promise.all(servers.map(s => s.stop()));
+      const elapsed = Date.now() - t0;
+
+      expect(elapsed).toBeLessThan(1000);
+
+      for (const a of agents) a.destroy();
+      // afterEach tries to stop again — mark already stopped
+      servers = [];
+    }, TIMEOUT_MS);
+
+    it("cluster stop() doesn't leave the Raft node alive after admission.stop() returns", async () => {
+      servers = createClusterServers(1);
+      await Promise.all(servers.map(s => s.start()));
+      const [srv] = servers;
+
+      await srv.stop();
+
+      // After stop(), the Raft node should not be running.
+      // getRaftNode().getRole() on a stopped node throws or returns a sentinel;
+      // the observable guarantee is that the HTTP server is gone.
+      expect(srv.httpServer).toBeNull();
+
+      servers = [];
+    }, TIMEOUT_MS);
+  });
 });

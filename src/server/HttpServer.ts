@@ -425,7 +425,15 @@ export class HttpServer {
     });
   }
 
-  async stop(): Promise<void> {
+  /**
+   * Stop the server.
+   *
+   * @param opts.forceCloseConnections When `true`, calls `closeAllConnections()`
+   *   before closing the listener — terminates even mid-request sockets
+   *   immediately. Use for test teardown or kill-signal equivalents.
+   *   Default: close idle keep-alive sockets only (no in-flight impact).
+   */
+  async stop(opts?: { forceCloseConnections?: boolean }): Promise<void> {
     if (this.ttlSweeper) { this.ttlSweeper.stop(); this.ttlSweeper = undefined; }
     if (this.coldStorageSweepTimer) {
       clearInterval(this.coldStorageSweepTimer);
@@ -441,6 +449,14 @@ export class HttpServer {
       this.adaptiveCapacityTimer = undefined;
     }
     this.auditLog.close();
+    // Drop keep-alive sockets BEFORE calling admission.stop() so
+    // nodeServer.close() is not held open by idle connections.
+    // Node 18.2+ (guaranteed by engines: >=20) ships both APIs.
+    if (opts?.forceCloseConnections) {
+      this.admission.nodeServer.closeAllConnections();
+    } else {
+      this.admission.nodeServer.closeIdleConnections();
+    }
     await this.admission.stop();
   }
 
@@ -474,6 +490,9 @@ export class HttpServer {
    */
   async drain(timeoutMs = 10_000): Promise<void> {
     this._draining = true;
+    // Drop idle keep-alive sockets immediately — they're not in-flight and
+    // would otherwise hold nodeServer.close() open until their idle timeout.
+    this.admission.nodeServer.closeIdleConnections();
     const deadline = Date.now() + timeoutMs;
     while (this.admission.inFlightCount() > 0 && Date.now() < deadline) {
       await new Promise(resolve => setTimeout(resolve, 100));
@@ -483,7 +502,9 @@ export class HttpServer {
         `Drain timeout: ${this.admission.inFlightCount()} requests still in-flight after ${timeoutMs}ms\n`
       );
     }
-    await this.stop();
+    // After the timeout window, force-close any remaining connections so
+    // admission.stop() doesn't hang on stragglers.
+    await this.stop({ forceCloseConnections: true });
   }
 
   private async dispatchRequest(req: AdmissionRequest, res: AdmissionResponse): Promise<void> {
