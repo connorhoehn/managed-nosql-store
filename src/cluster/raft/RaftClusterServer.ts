@@ -612,6 +612,17 @@ export class RaftClusterServer {
       return;
     }
 
+    // Cross-region replication ingress — peer regions POST ReplicationEvents here.
+    // Mirrors the same endpoint in HttpServer so Global Tables work in cluster mode.
+    // Inbound events are applied directly on every node (idempotent store.put/delete
+    // with originRegion set), bypassing Raft consensus — the originating cluster
+    // already serialised the write through its own Raft log, so we don't need to
+    // re-serialise on the receiving side. This also avoids a latency amplification
+    // loop where replication would stall waiting for a remote Raft majority.
+    if (req.method === 'POST' && req.url === '/replication/inbound') {
+      return this.handleReplicationInbound(req, res);
+    }
+
     // Dynamic Raft membership — leader-only admin endpoints.
     // Joint-consensus protocol is handled by RaftMembershipManager (distributed-core).
     if (req.method === 'POST' && (req.url === '/cluster/membership/add' || req.url === '/cluster/membership/remove')) {
@@ -814,6 +825,36 @@ export class RaftClusterServer {
       res.json(500, { __type: 'InternalServerError', message: 'Membership change failed' });
     } finally {
       this.membershipChangeInProgress = false;
+    }
+  }
+
+  /**
+   * Receive an inbound replication event from a peer region.
+   *
+   * Applies directly on every node — idempotent store.put/delete with originRegion
+   * set so the local WriteObserver won't re-ship (loop prevention). Bypasses Raft
+   * because the originating cluster already serialised the write through its own log.
+   */
+  private async handleReplicationInbound(req: AdmissionRequest, res: AdmissionResponse): Promise<void> {
+    if (!this.globalTablesRegistry) {
+      res.json(404, { error: 'global-tables-not-enabled' });
+      return;
+    }
+    let event: import('../../cluster/GlobalTables').ReplicationEvent;
+    try {
+      event = JSON.parse(req.body ?? '');
+    } catch {
+      res.json(400, { error: 'malformed-replication-event' });
+      return;
+    }
+    try {
+      await this.globalTablesRegistry.applyInbound(event);
+      res.json(200, { ok: true });
+    } catch (err) {
+      res.json(500, {
+        error: 'replication-apply-failed',
+        message: err instanceof Error ? err.message : String(err),
+      });
     }
   }
 
