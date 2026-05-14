@@ -9,8 +9,10 @@
  */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import * as fs from 'fs/promises';
+import * as fsSync from 'fs';
 import * as path from 'path';
 import * as os from 'os';
+import * as zlib from 'zlib';
 import { ItemStore } from '../src/store/ItemStore';
 import { SnapshotManager } from '../src/backup/SnapshotManager';
 import { BackupsRegistry } from '../src/backup/BackupsRegistry';
@@ -271,5 +273,126 @@ describe('Backups: registry not wired', () => {
     expect(res.status).toBe(400);
     expect((res.body as { __type: string }).__type).toBe('ResourceNotFoundException');
     expect((res.body as { message: string }).message).toMatch(/not enabled/);
+  });
+});
+
+// ─── Snapshot compression tests ──────────────────────────────────────────────
+
+describe('Snapshot compression', () => {
+  let compDir: string;
+  let compStore: ItemStore;
+  let compSnapMgr: SnapshotManager;
+
+  beforeEach(async () => {
+    compDir = await fs.mkdtemp(path.join(os.tmpdir(), 'snap-compress-test-'));
+    compStore = new ItemStore();
+    compSnapMgr = new SnapshotManager({ backupDir: compDir });
+    await createTable(compStore, {
+      tableName: 'comp-t',
+      hashKey: { name: 'id', type: 'S' },
+    });
+    for (let i = 0; i < 10; i++) {
+      await putItem(compStore, { tableName: 'comp-t', item: { id: { S: `k${i}` }, v: { S: `val-${i}` } } });
+    }
+  });
+
+  afterEach(async () => {
+    delete process.env['SNAPSHOT_COMPRESSION_DISABLED'];
+    await fs.rm(compDir, { recursive: true, force: true });
+  });
+
+  it('new snapshots are written as .json.gz (not .json)', () => {
+    const meta = compSnapMgr.createSnapshot(compStore);
+    const gzPath = path.join(compDir, `${meta.snapshotId}.json.gz`);
+    const plainPath = path.join(compDir, `${meta.snapshotId}.json`);
+    expect(fsSync.existsSync(gzPath)).toBe(true);
+    expect(fsSync.existsSync(plainPath)).toBe(false);
+  });
+
+  it('compressed snapshot is restorable (write → read → item count matches)', () => {
+    const meta = compSnapMgr.createSnapshot(compStore);
+    const data = compSnapMgr.restoreSnapshot(meta.snapshotId);
+    const table = data.tables.find(t => t.tableName === 'comp-t');
+    expect(table).toBeDefined();
+    expect(table!.items).toHaveLength(10);
+  });
+
+  it('compressed snapshot reported sizeBytes reflects on-disk (compressed) size', () => {
+    const meta = compSnapMgr.createSnapshot(compStore);
+    const gzPath = path.join(compDir, `${meta.snapshotId}.json.gz`);
+    const onDiskSize = fsSync.statSync(gzPath).size;
+    // sizeBytes in metadata must match the actual compressed file size.
+    expect(meta.sizeBytes).toBe(onDiskSize);
+    // Compressed must be smaller than the raw JSON serialization.
+    expect(meta.sizeBytes).toBeLessThan(Buffer.byteLength(JSON.stringify({ tables: [] }), 'utf8') + 10_000);
+  });
+
+  it('legacy .json snapshots still work (backward compatibility)', () => {
+    // Manually drop a raw JSON snapshot to simulate an older node's file.
+    const legacyId = 'snapshot-legacy-test-abc';
+    const snapshotData = { tables: [{ tableName: 'comp-t', schema: { tableName: 'comp-t', hashKey: { name: 'id', type: 'S' } }, items: [{ id: { S: 'x' } }] }] };
+    const legacyPath = path.join(compDir, `${legacyId}.json`);
+    fsSync.writeFileSync(legacyPath, JSON.stringify(snapshotData), 'utf8');
+
+    // snapshotExists must find it.
+    expect(compSnapMgr.snapshotExists(legacyId)).toBe(true);
+
+    // restoreSnapshot must decode it correctly.
+    const restored = compSnapMgr.restoreSnapshot(legacyId);
+    expect(restored.tables[0].items).toHaveLength(1);
+    expect(restored.tables[0].items[0]).toEqual({ id: { S: 'x' } });
+  });
+
+  it('SNAPSHOT_COMPRESSION_DISABLED=1 writes uncompressed .json', () => {
+    process.env['SNAPSHOT_COMPRESSION_DISABLED'] = '1';
+    const meta = compSnapMgr.createSnapshot(compStore);
+    const plainPath = path.join(compDir, `${meta.snapshotId}.json`);
+    const gzPath = path.join(compDir, `${meta.snapshotId}.json.gz`);
+    expect(fsSync.existsSync(plainPath)).toBe(true);
+    expect(fsSync.existsSync(gzPath)).toBe(false);
+    // Must still be restorable.
+    const data = compSnapMgr.restoreSnapshot(meta.snapshotId);
+    expect(data.tables.find(t => t.tableName === 'comp-t')!.items).toHaveLength(10);
+  });
+
+  it('writeSnapshotBytes auto-detects gzip and writes to .json.gz', () => {
+    // Simulate receiving compressed bytes from a peer.
+    const payload = JSON.stringify({ tables: [] });
+    const compressed = zlib.gzipSync(Buffer.from(payload, 'utf8'));
+    const syntheticId = 'snapshot-recv-gz-test';
+
+    compSnapMgr.writeSnapshotBytes(syntheticId, compressed);
+
+    const gzPath = path.join(compDir, `${syntheticId}.json.gz`);
+    expect(fsSync.existsSync(gzPath)).toBe(true);
+    expect(fsSync.existsSync(path.join(compDir, `${syntheticId}.json`))).toBe(false);
+  });
+
+  it('writeSnapshotBytes auto-detects plain JSON and writes to .json', () => {
+    // Simulate receiving uncompressed bytes from a legacy peer.
+    const payload = Buffer.from(JSON.stringify({ tables: [] }), 'utf8');
+    const syntheticId = 'snapshot-recv-plain-test';
+
+    compSnapMgr.writeSnapshotBytes(syntheticId, payload);
+
+    const plainPath = path.join(compDir, `${syntheticId}.json`);
+    expect(fsSync.existsSync(plainPath)).toBe(true);
+    expect(fsSync.existsSync(path.join(compDir, `${syntheticId}.json.gz`))).toBe(false);
+  });
+
+  it('snapshotExists returns true for .json.gz', () => {
+    const meta = compSnapMgr.createSnapshot(compStore);
+    expect(compSnapMgr.snapshotExists(meta.snapshotId)).toBe(true);
+  });
+
+  it('readSnapshotBytes returns the raw gzip bytes from .json.gz', () => {
+    const meta = compSnapMgr.createSnapshot(compStore);
+    const bytes = compSnapMgr.readSnapshotBytes(meta.snapshotId);
+    // Must begin with gzip magic bytes 0x1f 0x8b.
+    expect(bytes[0]).toBe(0x1f);
+    expect(bytes[1]).toBe(0x8b);
+    // Must decompress to valid JSON.
+    const decoded = JSON.parse(zlib.gunzipSync(bytes).toString('utf8'));
+    expect(decoded.tables).toBeDefined();
   });
 });

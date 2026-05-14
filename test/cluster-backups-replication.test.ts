@@ -20,6 +20,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
 import * as crypto from 'crypto';
+import * as zlib from 'zlib';
 import { RaftClusterServer } from '../src/cluster/raft/RaftClusterServer';
 import { BackupsRegistry } from '../src/backup/BackupsRegistry';
 import { SnapshotManager } from '../src/backup/SnapshotManager';
@@ -276,8 +277,12 @@ describe('Snapshot replication — cross-leader backup/restore', () => {
     const reg = (follower as any).backupsRegistry as BackupsRegistry;
     const record = (reg as any).backups.get(arn) as { snapshotId: string };
     const snapDir: string = (follower as any)._tmpDir;
-    const snapFile = path.join(snapDir, `${record.snapshotId}.json`);
-    if (fs.existsSync(snapFile)) fs.unlinkSync(snapFile);
+    // Remove both variants — snapshots may be .json.gz (compressed) or .json
+    // (legacy). We want to simulate a node that never received the file.
+    for (const ext of ['.json.gz', '.json']) {
+      const p = path.join(snapDir, `${record.snapshotId}${ext}`);
+      if (fs.existsSync(p)) fs.unlinkSync(p);
+    }
     expect(reg.snapshotExists(arn)).toBe(false);
 
     // RestoreTableFromBackup on the follower (not the leader — demonstrate
@@ -468,5 +473,87 @@ describe('Snapshot replication — cross-leader backup/restore', () => {
     });
     expect(rRes.status).toBe(200);
     expect(rRes.body.TableDescription.TableName).toBe('idem-restored');
+  }, TIMEOUT_MS);
+
+  // ─── 6. Compressed snapshot replicates correctly ──────────────────────────
+
+  it('6: CreateBackup produces .json.gz; peers receive gzip bytes and can restore', async () => {
+    const c = createCluster(3);
+    servers = c.servers;
+    tmpDirs = c.tmpDirs;
+    await Promise.all(servers.map(s => s.start()));
+    c.updatePeerEndpoints();
+    servers.forEach(wireBackups);
+
+    const leader = await findLeader(servers);
+    const lPort = getPort(leader);
+
+    await ddbRequest(lPort, 'CreateTable', {
+      TableName: 'gz-table',
+      KeySchema: [{ AttributeName: 'pk', KeyType: 'HASH' }],
+      AttributeDefinitions: [{ AttributeName: 'pk', AttributeType: 'S' }],
+    });
+    await ddbRequest(lPort, 'PutItem', {
+      TableName: 'gz-table',
+      Item: { pk: { S: 'gz-item-1' }, data: { S: 'hello-gzip' } },
+    });
+    await new Promise(r => setTimeout(r, 200));
+
+    const bRes = await ddbRequest(lPort, 'CreateBackup', {
+      TableName: 'gz-table',
+      BackupName: 'gz-backup',
+    });
+    expect(bRes.status).toBe(200);
+    const arn: string = bRes.body.BackupDetails.BackupArn;
+
+    // Allow async push to all peers.
+    await new Promise(r => setTimeout(r, 600));
+
+    // Every node must have received the snapshot file.
+    for (const s of servers) {
+      const reg = (s as any).backupsRegistry as BackupsRegistry;
+      expect(reg.snapshotExists(arn)).toBe(true);
+    }
+
+    // Verify the leader wrote a .json.gz file (not plain .json).
+    const leaderSnapMgr: SnapshotManager = (leader as any)._snapMgr;
+    const leaderReg = (leader as any).backupsRegistry as BackupsRegistry;
+    const record = (leaderReg as any).backups.get(arn) as { snapshotId: string };
+    const snapDir: string = (leader as any)._tmpDir;
+    const gzPath = path.join(snapDir, `${record.snapshotId}.json.gz`);
+    expect(fs.existsSync(gzPath)).toBe(true);
+
+    // The bytes shipped over the wire must have gzip magic bytes.
+    const bytes = leaderSnapMgr.readSnapshotBytes(record.snapshotId);
+    expect(bytes[0]).toBe(0x1f);
+    expect(bytes[1]).toBe(0x8b);
+
+    // Each peer must also have stored the .json.gz variant.
+    for (const s of servers.filter(s => s !== leader)) {
+      const peerSnapDir: string = (s as any)._tmpDir;
+      const peerGzPath = path.join(peerSnapDir, `${record.snapshotId}.json.gz`);
+      expect(fs.existsSync(peerGzPath)).toBe(true);
+      // Peer's copy decompresses to valid JSON.
+      const peerBytes = fs.readFileSync(peerGzPath);
+      const decoded = JSON.parse(zlib.gunzipSync(peerBytes).toString('utf8'));
+      expect(decoded.tables).toBeDefined();
+    }
+
+    // RestoreTableFromBackup on any peer must succeed.
+    await leader.stop();
+    servers = servers.filter(s => s !== leader);
+    const newLeader = await findLeader(servers);
+    const nlPort = getPort(newLeader);
+
+    const rRes = await ddbRequest(nlPort, 'RestoreTableFromBackup', {
+      BackupArn: arn,
+      TargetTableName: 'gz-restored',
+    });
+    expect(rRes.status).toBe(200);
+    expect(rRes.body.TableDescription.TableName).toBe('gz-restored');
+
+    const scan = await ddbRequest(nlPort, 'Scan', { TableName: 'gz-restored' });
+    expect(scan.status).toBe(200);
+    expect(scan.body.Count).toBeGreaterThanOrEqual(1);
   }, TIMEOUT_MS);
 });
