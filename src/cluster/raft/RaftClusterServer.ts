@@ -202,6 +202,12 @@ export interface RaftClusterServerConfig {
    * one-line stderr warning at start() so operators see it.
    */
   adminToken?: string;
+  /**
+   * Optional metrics sink. When provided, membership add/remove outcomes
+   * and backup-retention prune counts are forwarded to Prometheus.
+   * Defaults to `undefined` (no metrics recorded).
+   */
+  metrics?: import('../../metrics/StoreMetrics').StoreMetrics;
 }
 
 /**
@@ -277,6 +283,8 @@ export class RaftClusterServer {
   private adminToken = '';
   /** Raw value from the config object — resolved at start() once env is ready. */
   private readonly _configAdminToken: string | undefined;
+  /** Optional metrics sink — records membership + backup events. */
+  private readonly clusterMetrics: import('../../metrics/StoreMetrics').StoreMetrics | undefined;
 
   constructor(config: RaftClusterServerConfig) {
     this.httpPort = config.httpPort ?? 8000;
@@ -309,6 +317,7 @@ export class RaftClusterServer {
     // Stash the config-level token so start() can resolve it once (env may
     // not be fully populated at construction time in some test harnesses).
     this._configAdminToken = config.adminToken;
+    this.clusterMetrics = config.metrics;
 
     const envLimits = loadBodyLimitsFromEnv();
     const limits = { ...envLimits, ...(config.bodyLimits ?? {}) };
@@ -824,10 +833,22 @@ export class RaftClusterServer {
       } else {
         await this.membershipManager.removeServer(nodeId, adapter);
       }
+      // Record successful membership change for Prometheus alerting.
+      if (isAdd) {
+        this.clusterMetrics?.recordMembershipAdd(true);
+      } else {
+        this.clusterMetrics?.recordMembershipRemove(true);
+      }
       const config = adapter.getClusterConfig();
       res.json(200, { [isAdd ? 'added' : 'removed']: nodeId, config: { members: config.members } });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
+      // Record failure before returning so the counter updates even on 409.
+      if (isAdd) {
+        this.clusterMetrics?.recordMembershipAdd(false);
+      } else {
+        this.clusterMetrics?.recordMembershipRemove(false);
+      }
       // "already a member" / "not a member" → 409 so callers can treat
       // double-add / double-remove as idempotent at the client level.
       if (/already a member|not a member/i.test(msg)) {
@@ -1345,6 +1366,9 @@ export class RaftClusterServer {
           snapshotId: record.snapshotId,
         });
 
+        // Record successful backup creation for Prometheus alerting.
+        this.clusterMetrics?.recordBackupCreated(record.backupSizeBytes);
+
         // Best-effort push to every peer. We do this AFTER the Raft proposal
         // commits so the registry record is visible on all nodes before the
         // file lands. Unreachable peers are logged but don't fail the request.
@@ -1520,6 +1544,8 @@ export class RaftClusterServer {
         process.stderr.write(`[BackupRetention] failed to delete ${arn}: ${err instanceof Error ? err.message : String(err)}\n`);
       }
     }
+    // Record pruned count for Prometheus alerting.
+    this.clusterMetrics?.recordBackupRetentionPruned(arns.length);
     return arns.length;
   }
 
@@ -1703,11 +1729,16 @@ export class RaftClusterServer {
       peerEntries.map(([nodeId, baseUrl]) =>
         this.postToPeer(baseUrl, '/backup/snapshot-replicate', payload, PUSH_TIMEOUT_MS)
           .then(({ status }) => {
-            if (status !== 200) {
+            const ok = status === 200;
+            // Record push outcome for Prometheus replication error alerting.
+            this.clusterMetrics?.recordBackupReplicationPush(ok);
+            if (!ok) {
               process.stderr.write(`[SnapshotReplication] peer ${nodeId} responded ${status} for arn=${backupArn}\n`);
             }
           })
           .catch(err => {
+            // Network-level failure counts as a push failure.
+            this.clusterMetrics?.recordBackupReplicationPush(false);
             process.stderr.write(`[SnapshotReplication] push to ${nodeId} (${baseUrl}) failed: ${err instanceof Error ? err.message : String(err)}\n`);
           }),
       ),
@@ -1762,8 +1793,12 @@ export class RaftClusterServer {
         }
 
         (this.backupsRegistry as any).snapshotManager.writeSnapshotBytes(snapshotId, buf);
+        // Record successful pull for Prometheus alerting.
+        this.clusterMetrics?.recordBackupReplicationPull(true);
         return true;
       } catch (err) {
+        // Network or write failure: record as a pull failure.
+        this.clusterMetrics?.recordBackupReplicationPull(false);
         process.stderr.write(`[SnapshotReplication] pull from ${nodeId} (${baseUrl}) failed: ${err instanceof Error ? err.message : String(err)}\n`);
       }
     }

@@ -1,6 +1,7 @@
 import { InMemoryTTLStore } from 'distributed-core';
 import { ItemStore, WriteObserver } from '../store/ItemStore';
 import { Item, Key, TableSchema } from '../types';
+import type { StoreMetrics } from '../metrics/StoreMetrics';
 
 
 export interface TTLSweeperConfig {
@@ -26,6 +27,11 @@ export interface TTLSweeperConfig {
    * directly (standalone behavior).
    */
   deleteFn?: (tableName: string, key: Key) => void | Promise<void>;
+  /**
+   * Optional metrics sink. When provided, each sweep tick records cycle
+   * count and eviction count via `metrics.recordTtlSweepCycle()`.
+   */
+  metrics?: StoreMetrics;
 }
 
 /**
@@ -178,6 +184,8 @@ export class TTLSweeper {
     // the underlying iterator is undefined behaviour.
     const expired = Array.from(this.index.expiredKeys(nowMs));
 
+    let evictedThisTick = 0;
+
     for (const indexKey of expired) {
       const parsed = parseIndexKey(indexKey);
       if (!parsed) continue;
@@ -234,10 +242,15 @@ export class TTLSweeper {
         this.store.delete(tableName, key, { deletedBy: 'ttl' });
       }
 
+      evictedThisTick++;
+
       if (this.config.onItemExpired) {
         this.config.onItemExpired(tableName, item);
       }
     }
+
+    // Record sweep cycle + evictions for Prometheus alerting.
+    this.config.metrics?.recordTtlSweepCycle(evictedThisTick);
   }
 
   // Manual sweep for testing. Returns a promise so async deleteFn waits.

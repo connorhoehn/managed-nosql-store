@@ -357,7 +357,10 @@ export class HttpServer {
   start(): Promise<void> {
     const sweepInterval = (this.options.ttlSweepIntervalSeconds ?? 300) * 1000;
     if (sweepInterval > 0) {
-      this.ttlSweeper = new TTLSweeper(this.store, { sweepIntervalMs: sweepInterval });
+      this.ttlSweeper = new TTLSweeper(this.store, {
+        sweepIntervalMs: sweepInterval,
+        metrics: this.metrics,
+      });
       this.ttlSweeper.start();
     }
     // After admission.start() resolves, the server has bound a port; capture
@@ -632,6 +635,13 @@ export class HttpServer {
       const isError = dispatched.status >= 400;
       this.metrics.record(op, latencyMs, isError);
 
+      // Per-error-type counter so operators can alert on e.g.
+      // ConditionalCheckFailedException spikes without joining op-level data.
+      if (isError) {
+        const errorType = (dispatched.body as { __type?: string }).__type;
+        if (errorType) this.metrics.recordErrorByType(errorType);
+      }
+
       // Refresh per-table stats after write operations
       if (['PutItem', 'UpdateItem', 'DeleteItem', 'BatchWriteItem', 'TransactWriteItems', 'CreateTable', 'DeleteTable'].includes(op)) {
         await this.refreshTableStats();
@@ -646,6 +656,9 @@ export class HttpServer {
     ) {
       this.metrics.recordUnknownTarget();
     }
+
+    // Track HTTP response status-class distribution for error-rate dashboards.
+    this.metrics.recordHttpResponse(dispatched.status);
 
     res.json(dispatched.status, dispatched.body, { 'Content-Type': DDB_CT, ...trace.headers });
   }
