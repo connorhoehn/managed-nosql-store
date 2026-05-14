@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { ItemStore } from '../src/store/ItemStore';
 import { createTable } from '../src/operations/create-table';
 import { putItem } from '../src/operations/put-item';
@@ -336,6 +336,150 @@ describe('UpdateTable HTTP wire shape', () => {
       });
       expect(records.status).toBe(200);
       expect(Array.isArray(records.data.Records)).toBe(true);
+    } finally {
+      await srv.stop();
+    }
+  });
+});
+
+// ─── UpdateTable.StreamSpecification tests (Item 7) ───────────────────────────
+
+describe('UpdateTable StreamSpecification', () => {
+  let streamStore: ItemStore;
+
+  beforeEach(async () => {
+    streamStore = new ItemStore();
+    await createTable(streamStore, {
+      tableName: 'ss-table',
+      hashKey: { name: 'pk', type: 'S' },
+    });
+  });
+
+  it('enables a stream on a table that has no stream', async () => {
+    // Verify no stream yet
+    expect(streamStore.describeTable('ss-table').streamEnabled).toBeFalsy();
+
+    await updateTable(streamStore, {
+      tableName: 'ss-table',
+      streamSpecification: { streamEnabled: true, streamViewType: 'NEW_IMAGE' },
+    });
+
+    const schema = streamStore.describeTable('ss-table');
+    expect(schema.streamEnabled).toBe(true);
+    expect(schema.streamViewType).toBe('NEW_IMAGE');
+    // StreamManager must have the stream ARN registered
+    expect(streamStore.streams.getStreamArn('ss-table')).toBeDefined();
+  });
+
+  it('enabling a stream already enabled with the same view type is idempotent', async () => {
+    await updateTable(streamStore, {
+      tableName: 'ss-table',
+      streamSpecification: { streamEnabled: true, streamViewType: 'KEYS_ONLY' },
+    });
+    // Second call — same view type, should not throw
+    expect(() => updateTable(streamStore, {
+      tableName: 'ss-table',
+      streamSpecification: { streamEnabled: true, streamViewType: 'KEYS_ONLY' },
+    })).not.toThrow();
+  });
+
+  it('enabling a stream already enabled with a different view type throws ValidationException', async () => {
+    await updateTable(streamStore, {
+      tableName: 'ss-table',
+      streamSpecification: { streamEnabled: true, streamViewType: 'NEW_IMAGE' },
+    });
+    expect(() =>
+      updateTable(streamStore, {
+        tableName: 'ss-table',
+        streamSpecification: { streamEnabled: true, streamViewType: 'OLD_IMAGE' },
+      }),
+    ).toThrow(ValidationException);
+  });
+
+  it('disabling a stream removes it from the schema and the StreamManager', async () => {
+    await updateTable(streamStore, {
+      tableName: 'ss-table',
+      streamSpecification: { streamEnabled: true, streamViewType: 'NEW_AND_OLD_IMAGES' },
+    });
+    expect(streamStore.describeTable('ss-table').streamEnabled).toBe(true);
+
+    await updateTable(streamStore, {
+      tableName: 'ss-table',
+      streamSpecification: { streamEnabled: false },
+    });
+
+    const schema = streamStore.describeTable('ss-table');
+    expect(schema.streamEnabled).toBeFalsy();
+    expect(streamStore.streams.getStreamArn('ss-table')).toBeUndefined();
+  });
+});
+
+describe('UpdateTable StreamSpecification HTTP wire shape', () => {
+  it('enable stream via UpdateTable and verify DescribeTable reflects it', async () => {
+    const { HttpServer } = await import('../src/server/HttpServer');
+    const http = await import('http');
+
+    const srv = new HttpServer(undefined, { port: 0 });
+    await srv.start();
+    const addr = (srv as any).server.address();
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    const post = (target: string, body: object): Promise<{ status: number; data: any }> =>
+      new Promise((resolve, reject) => {
+        const payload = JSON.stringify(body);
+        const url = new URL(baseUrl);
+        const req = http.request({
+          hostname: url.hostname,
+          port: parseInt(url.port),
+          path: '/',
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/x-amz-json-1.0',
+            'X-Amz-Target': `DynamoDB_20120810.${target}`,
+            'Content-Length': Buffer.byteLength(payload),
+          },
+        }, res => {
+          let raw = '';
+          res.on('data', d => { raw += d; });
+          res.on('end', () => resolve({ status: res.statusCode ?? 0, data: JSON.parse(raw) }));
+        });
+        req.on('error', reject);
+        req.write(payload);
+        req.end();
+      });
+
+    try {
+      await post('CreateTable', {
+        TableName: 'wire-ss-table',
+        KeySchema: [{ AttributeName: 'id', KeyType: 'HASH' }],
+        AttributeDefinitions: [{ AttributeName: 'id', AttributeType: 'S' }],
+      });
+
+      // Enable stream
+      const enableRes = await post('UpdateTable', {
+        TableName: 'wire-ss-table',
+        StreamSpecification: { StreamEnabled: true, StreamViewType: 'NEW_IMAGE' },
+      });
+      expect(enableRes.status).toBe(200);
+
+      const descEnabled = await post('DescribeTable', { TableName: 'wire-ss-table' });
+      expect(descEnabled.status).toBe(200);
+      const ssEnabled = descEnabled.data.Table?.StreamSpecification;
+      expect(ssEnabled?.StreamEnabled).toBe(true);
+      expect(ssEnabled?.StreamViewType).toBe('NEW_IMAGE');
+
+      // Disable stream
+      const disableRes = await post('UpdateTable', {
+        TableName: 'wire-ss-table',
+        StreamSpecification: { StreamEnabled: false },
+      });
+      expect(disableRes.status).toBe(200);
+
+      const descDisabled = await post('DescribeTable', { TableName: 'wire-ss-table' });
+      expect(descDisabled.status).toBe(200);
+      expect(descDisabled.data.Table?.StreamSpecification?.StreamEnabled).not.toBe(true);
+
+      await post('DeleteTable', { TableName: 'wire-ss-table' });
     } finally {
       await srv.stop();
     }

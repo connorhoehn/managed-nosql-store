@@ -718,6 +718,46 @@ function isPureKeyEquality(
 // ─── executeStatement ────────────────────────────────────────────────────────
 // ─────────────────────────────────────────────────────────────────────────────
 
+// ─────────────────────────────────────────────────────────────────────────────
+// ─── NextToken encoding / decoding ───────────────────────────────────────────
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Build a stable hash for a PartiQL statement so tokens issued for one
+ * query cannot be replayed against another. SHA-256 would be ideal but
+ * we keep this dep-free: a 32-bit Bernstein djb2 hash encoded as an 8-char
+ * hex string is more than sufficient as a binding check — its purpose is
+ * detecting accidental token reuse across different statements, not
+ * cryptographic security.
+ */
+function statementHash(statement: string): string {
+  let h = 5381;
+  for (let i = 0; i < statement.length; i++) {
+    h = (((h << 5) + h) ^ statement.charCodeAt(i)) >>> 0;
+  }
+  return h.toString(16).padStart(8, '0');
+}
+
+function encodeNextToken(offset: number, statement: string): string {
+  return Buffer.from(JSON.stringify({ offset, statementHash: statementHash(statement) })).toString('base64');
+}
+
+function decodeNextToken(token: string, statement: string): number {
+  let parsed: { offset?: number; statementHash?: string };
+  try {
+    parsed = JSON.parse(Buffer.from(token, 'base64').toString('utf8'));
+  } catch {
+    throw new ValidationException('Invalid NextToken');
+  }
+  if (typeof parsed.offset !== 'number' || typeof parsed.statementHash !== 'string') {
+    throw new ValidationException('Invalid NextToken');
+  }
+  if (parsed.statementHash !== statementHash(statement)) {
+    throw new ValidationException('NextToken was issued for a different statement');
+  }
+  return parsed.offset;
+}
+
 export function executeStatement(store: ItemStore, input: ExecuteStatementInput): ExecuteStatementOutput {
   const parsed = parseStatement(input.Statement, input.Parameters ? [...input.Parameters] : undefined);
   const rcc = input.ReturnConsumedCapacity;
@@ -733,13 +773,37 @@ export function executeStatement(store: ItemStore, input: ExecuteStatementInput)
       const schema = store.getSchema(parsed.tableName);
       const where = parsed.where;
 
+      // Resolve pagination offset from NextToken if provided.
+      const pageOffset = input.NextToken
+        ? decodeNextToken(input.NextToken, input.Statement)
+        : 0;
+      const pageLimit = input.Limit; // undefined = no limit
+
+      /**
+       * Apply post-filter pagination: slice [offset, offset+limit) from the
+       * full filtered result set, emit NextToken when there are more rows.
+       * AWS applies Limit AFTER the filter pass.
+       */
+      const paginateResult = (filteredItems: Item[], scannedForCC: Item[]): ExecuteStatementOutput => {
+        const sliced = pageLimit !== undefined
+          ? filteredItems.slice(pageOffset, pageOffset + pageLimit)
+          : filteredItems.slice(pageOffset);
+        const nextOffset = pageOffset + sliced.length;
+        const hasMore = pageLimit !== undefined && nextOffset < filteredItems.length;
+        const nextToken = hasMore ? encodeNextToken(nextOffset, input.Statement) : undefined;
+        const cc = buildReadCapacity(rcc, parsed.tableName, scannedForCC, consistentRead);
+        return {
+          Items: sliced,
+          ...(nextToken ? { NextToken: nextToken } : {}),
+          ...(cc ? { ConsumedCapacity: cc } : {}),
+        };
+      };
+
       if (where === null) {
         // No WHERE clause — full scan
         const scanned = store.scan(parsed.tableName);
-        let items = scanned as Item[];
-        items = applyProjections(items, parsed.projections);
-        const cc = buildReadCapacity(rcc, parsed.tableName, scanned, consistentRead);
-        return { Items: items, ...(cc ? { ConsumedCapacity: cc } : {}) };
+        let items = applyProjections(scanned as Item[], parsed.projections);
+        return paginateResult(items, scanned);
       }
 
       const keyEqualities = extractKeyEqualities(where, schema.hashKey.name, schema.sortKey?.name);
@@ -748,7 +812,7 @@ export function executeStatement(store: ItemStore, input: ExecuteStatementInput)
       const pureKey = where ? isPureKeyEquality(where, schema.hashKey.name, schema.sortKey?.name) : false;
 
       if (hasHashKey && hasSortKey && pureKey) {
-        // Point read
+        // Point read — at most 1 item, pagination trivially applies
         const item = store.get(parsed.tableName, keyEqualities!);
         if (!item) return attachReadCC([]);
         const items = applyProjections([item], parsed.projections);
@@ -760,15 +824,13 @@ export function executeStatement(store: ItemStore, input: ExecuteStatementInput)
         const scanned = store.queryByHashKey(parsed.tableName, schema.hashKey.name, hashKeyValue);
         let items = scanned.filter(item => evaluateTree(where, item));
         items = applyProjections(items, parsed.projections);
-        const cc = buildReadCapacity(rcc, parsed.tableName, scanned, consistentRead);
-        return { Items: items, ...(cc ? { ConsumedCapacity: cc } : {}) };
+        return paginateResult(items, scanned);
       } else {
         // Full scan with tree-based filter
         const scanned = store.scan(parsed.tableName);
         let items = scanned.filter(item => evaluateTree(where, item));
         items = applyProjections(items, parsed.projections);
-        const cc = buildReadCapacity(rcc, parsed.tableName, scanned, consistentRead);
-        return { Items: items, ...(cc ? { ConsumedCapacity: cc } : {}) };
+        return paginateResult(items, scanned);
       }
     }
 

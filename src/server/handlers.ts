@@ -1290,11 +1290,22 @@ async function handleUpdateTable(store: ItemStore, body: Record<string, unknown>
     throw new ValidationException('GlobalSecondaryIndexUpdate must specify Create, Update, or Delete');
   });
 
+  // Map StreamSpecification from the wire body into the UpdateTableInput type.
+  const streamSpec = b.StreamSpecification && typeof b.StreamSpecification === 'object'
+    ? (b.StreamSpecification as { StreamEnabled?: boolean; StreamViewType?: string })
+    : undefined;
+
   const out = await updateTable(store, {
     tableName: TableName,
     gsiUpdates,
     billingMode: b.BillingMode,
     provisionedThroughput: b.ProvisionedThroughput,
+    ...(streamSpec !== undefined ? {
+      streamSpecification: {
+        streamEnabled: !!streamSpec.StreamEnabled,
+        ...(streamSpec.StreamViewType ? { streamViewType: streamSpec.StreamViewType as any } : {}),
+      },
+    } : {}),
   });
 
   // Apply previously-PARTIAL UpdateTable fields directly on the schema.
@@ -1302,14 +1313,6 @@ async function handleUpdateTable(store: ItemStore, body: Record<string, unknown>
   // these are small, sync edits.
   if (typeof b.DeletionProtectionEnabled === 'boolean') {
     store.setDeletionProtection(TableName, b.DeletionProtectionEnabled);
-  }
-  if (b.StreamSpecification && typeof b.StreamSpecification === 'object') {
-    const ss = b.StreamSpecification as { StreamEnabled?: boolean; StreamViewType?: string };
-    if (ss.StreamEnabled === true) {
-      store.enableStream(TableName, ss.StreamViewType);
-    } else if (ss.StreamEnabled === false) {
-      store.disableStream(TableName);
-    }
   }
   if (b.TableClass) {
     store.setTableClass(TableName, b.TableClass);

@@ -54,9 +54,13 @@ export function getShardIterator(store: ItemStore, body: Record<string, unknown>
 
 export function getRecords(store: ItemStore, body: Record<string, unknown>): object {
   const { ShardIterator, Limit } = body as { ShardIterator: string; Limit?: number };
+  // Pass undefined so StreamManager falls back to stream.streamViewType — the
+  // stream's own configured view type. Passing a hardcoded 'NEW_AND_OLD_IMAGES'
+  // override would silently return full images even for KEYS_ONLY/NEW_IMAGE/OLD_IMAGE
+  // streams, which diverges from AWS behaviour.
   const { records, nextShardIterator } = store.streams.getRecords(
     ShardIterator,
-    'NEW_AND_OLD_IMAGES' as StreamViewType,
+    undefined as unknown as StreamViewType,
     Limit ?? 1000,
   );
 

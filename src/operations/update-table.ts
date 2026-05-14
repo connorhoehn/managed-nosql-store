@@ -26,6 +26,18 @@ export interface UpdateTableInput {
   gsiUpdates?: GSIUpdate[];
   billingMode?: BillingMode;
   provisionedThroughput?: ProvisionedThroughput;
+  /**
+   * Enable, disable, or change the view type of the table's DynamoDB Stream.
+   * Matches AWS UpdateTable.StreamSpecification semantics:
+   *   - Enabling a stream that is already enabled with the SAME view type is
+   *     idempotent (no-op).
+   *   - Enabling with a DIFFERENT view type throws ValidationException — AWS
+   *     requires you to disable first then re-enable.
+   */
+  streamSpecification?: {
+    streamEnabled: boolean;
+    streamViewType?: 'NEW_IMAGE' | 'OLD_IMAGE' | 'KEYS_ONLY' | 'NEW_AND_OLD_IMAGES';
+  };
 }
 
 export interface UpdateTableOutput {
@@ -105,6 +117,25 @@ export function updateTable(store: ItemStore, input: UpdateTableInput): UpdateTa
       }
     }
     store.updateBillingMode(input.tableName, input.billingMode, input.provisionedThroughput);
+  }
+
+  // Handle stream specification changes
+  if (input.streamSpecification !== undefined) {
+    const ss = input.streamSpecification;
+    if (ss.streamEnabled) {
+      const requestedViewType = ss.streamViewType ?? 'NEW_AND_OLD_IMAGES';
+      // AWS rejects enabling a stream that is already enabled with a different
+      // view type. The caller must disable first then re-enable.
+      if (schema.streamEnabled && schema.streamViewType !== undefined && schema.streamViewType !== requestedViewType) {
+        throw new ValidationException(
+          `Stream is already enabled on table '${input.tableName}' with StreamViewType '${schema.streamViewType}'. ` +
+          `Disable the stream first before changing the StreamViewType.`,
+        );
+      }
+      store.enableStream(input.tableName, requestedViewType);
+    } else {
+      store.disableStream(input.tableName);
+    }
   }
 
   return {

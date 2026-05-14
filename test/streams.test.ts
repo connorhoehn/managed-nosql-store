@@ -5,6 +5,7 @@ import { putItem } from '../src/operations/put-item';
 import { updateItem } from '../src/operations/update-item';
 import { deleteItem } from '../src/operations/delete-item';
 import { StreamViewType } from '../src/streams/StreamManager';
+import { getRecords as getRecordsOp, getShardIterator as getShardIteratorOp } from '../src/operations/streams';
 
 let store: ItemStore;
 
@@ -255,5 +256,100 @@ describe('DescribeStream + GetRecords', () => {
   it('expired shard iterator throws', () => {
     store.streams.getShardIterator(getStreamArn(), getFirstShardId(), 'LATEST');
     expect(() => store.streams.getRecords('bad-iterator-id', 'NEW_AND_OLD_IMAGES')).toThrow();
+  });
+});
+
+// ─── GetRecords operation respects stream-configured StreamViewType ────────────
+// Tests that src/operations/streams.ts:getRecords passes undefined (not a
+// hardcoded 'NEW_AND_OLD_IMAGES') so StreamManager uses stream.streamViewType.
+
+describe('GetRecords op respects configured StreamViewType (parity fix)', () => {
+  /**
+   * Helper: create a single-shard stream-enabled table, write an item,
+   * then call the operation-level getRecords and return the first record.
+   */
+  async function setupStreamAndWriteItem(viewType: StreamViewType) {
+    const localStore = new ItemStore();
+    localStore.streams.defaultInitialShards = 1;
+    await createTable(localStore, {
+      tableName: 'svt',
+      hashKey: { name: 'pk', type: 'S' },
+      sortKey: { name: 'sk', type: 'S' },
+      streamEnabled: true,
+      streamViewType: viewType,
+    });
+    return localStore;
+  }
+
+  it('KEYS_ONLY stream: GetRecords returns Keys only — no NewImage/OldImage', async () => {
+    const s = await setupStreamAndWriteItem('KEYS_ONLY');
+    await putItem(s, { tableName: 'svt', item: { pk: { S: 'k1' }, sk: { S: 's1' }, extra: { S: 'hidden' } } });
+
+    const arn = s.streams.getStreamArn('svt')!;
+    const shardId = s.streams.describeStream(arn).streamDescription.shards[0].shardId;
+    const { ShardIterator } = getShardIteratorOp(s, { StreamArn: arn, ShardId: shardId, ShardIteratorType: 'TRIM_HORIZON' }) as any;
+    const result = getRecordsOp(s, { ShardIterator }) as any;
+
+    expect(result.Records).toHaveLength(1);
+    const rec = result.Records[0];
+    expect(rec.dynamodb.NewImage).toBeUndefined();
+    expect(rec.dynamodb.OldImage).toBeUndefined();
+    expect(rec.dynamodb.Keys['pk']).toBeDefined();
+    expect(rec.dynamodb.Keys['sk']).toBeDefined();
+  });
+
+  it('NEW_IMAGE stream: GetRecords returns NewImage, no OldImage', async () => {
+    const s = await setupStreamAndWriteItem('NEW_IMAGE');
+    // Write first version then update so there IS an old image in the event store
+    await putItem(s, { tableName: 'svt', item: { pk: { S: 'k1' }, sk: { S: 's1' }, v: { S: 'a' } } });
+    await putItem(s, { tableName: 'svt', item: { pk: { S: 'k1' }, sk: { S: 's1' }, v: { S: 'b' } } });
+
+    const arn = s.streams.getStreamArn('svt')!;
+    const shardId = s.streams.describeStream(arn).streamDescription.shards[0].shardId;
+    const { ShardIterator } = getShardIteratorOp(s, { StreamArn: arn, ShardId: shardId, ShardIteratorType: 'TRIM_HORIZON' }) as any;
+    const result = getRecordsOp(s, { ShardIterator }) as any;
+
+    const modifyRec = result.Records.find((r: any) => r.eventName === 'MODIFY');
+    expect(modifyRec).toBeDefined();
+    expect(modifyRec.dynamodb.NewImage).toBeDefined();
+    expect(modifyRec.dynamodb.OldImage).toBeUndefined();
+  });
+
+  it('OLD_IMAGE stream: UpdateItem → GetRecords returns OldImage, no NewImage', async () => {
+    const s = await setupStreamAndWriteItem('OLD_IMAGE');
+    await putItem(s, { tableName: 'svt', item: { pk: { S: 'k1' }, sk: { S: 's1' }, v: { S: 'orig' } } });
+    await updateItem(s, {
+      tableName: 'svt',
+      key: { pk: { S: 'k1' }, sk: { S: 's1' } },
+      updateExpression: 'SET v = :new',
+      expressionAttributeValues: { ':new': { S: 'updated' } },
+    });
+
+    const arn = s.streams.getStreamArn('svt')!;
+    const shardId = s.streams.describeStream(arn).streamDescription.shards[0].shardId;
+    const { ShardIterator } = getShardIteratorOp(s, { StreamArn: arn, ShardId: shardId, ShardIteratorType: 'TRIM_HORIZON' }) as any;
+    const result = getRecordsOp(s, { ShardIterator }) as any;
+
+    const modifyRec = result.Records.find((r: any) => r.eventName === 'MODIFY');
+    expect(modifyRec).toBeDefined();
+    expect(modifyRec.dynamodb.OldImage).toBeDefined();
+    expect(modifyRec.dynamodb.OldImage.v).toEqual({ S: 'orig' });
+    expect(modifyRec.dynamodb.NewImage).toBeUndefined();
+  });
+
+  it('NEW_AND_OLD_IMAGES stream: existing behavior preserved', async () => {
+    const s = await setupStreamAndWriteItem('NEW_AND_OLD_IMAGES');
+    await putItem(s, { tableName: 'svt', item: { pk: { S: 'k1' }, sk: { S: 's1' }, v: { S: 'a' } } });
+    await putItem(s, { tableName: 'svt', item: { pk: { S: 'k1' }, sk: { S: 's1' }, v: { S: 'b' } } });
+
+    const arn = s.streams.getStreamArn('svt')!;
+    const shardId = s.streams.describeStream(arn).streamDescription.shards[0].shardId;
+    const { ShardIterator } = getShardIteratorOp(s, { StreamArn: arn, ShardId: shardId, ShardIteratorType: 'TRIM_HORIZON' }) as any;
+    const result = getRecordsOp(s, { ShardIterator }) as any;
+
+    const modifyRec = result.Records.find((r: any) => r.eventName === 'MODIFY');
+    expect(modifyRec).toBeDefined();
+    expect(modifyRec.dynamodb.NewImage).toBeDefined();
+    expect(modifyRec.dynamodb.OldImage).toBeDefined();
   });
 });
