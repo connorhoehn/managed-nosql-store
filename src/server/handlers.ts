@@ -923,9 +923,23 @@ async function handleTransactWriteItems(store: ItemStore, body: Record<string, u
     throw new ValidationException('Invalid TransactWriteItem');
   });
 
+  // Capture pre-images for Update entries BEFORE the transaction mutates
+  // the store. DDB charges TWI Update WCU on max(pre, post) image — we need
+  // both images (and their GSI projections) to mirror the single-op
+  // UpdateItem capacity flow. Indexed by position in rawTransactItems so we
+  // can pair with post-images after execution.
+  const updatePreImages = new Map<number, Item | undefined>();
+  for (let i = 0; i < rawTransactItems.length; i++) {
+    const t = rawTransactItems[i];
+    if (t.Update) {
+      updatePreImages.set(i, store.get(t.Update.TableName, t.Update.Key as Key));
+    }
+  }
+
   // Consume write capacity for each write operation in the transaction
   if (capacityManager) {
-    for (const t of rawTransactItems) {
+    for (let i = 0; i < rawTransactItems.length; i++) {
+      const t = rawTransactItems[i];
       if (t.Put) {
         const item = t.Put.Item as Item;
         const pk = extractPartitionKeyString(store, t.Put.TableName, item);
@@ -934,8 +948,13 @@ async function handleTransactWriteItems(store: ItemStore, body: Record<string, u
       } else if (t.Update) {
         const key = t.Update.Key as Key;
         const pk = extractPartitionKeyString(store, t.Update.TableName, key);
-        // Conservative: charge 1 WCU per update (actual size unknown until after execution)
-        capacityManager.consumeWrite(t.Update.TableName, pk, 0);
+        // Charge against the pre-image bytes; the actual GSI-aware WCU is
+        // recomputed against max(pre, post) below for the ConsumedCapacity
+        // response. The pre-image is a reasonable lower bound for the
+        // throttle gate.
+        const preImage = updatePreImages.get(i);
+        const sizeBytes = calculateItemSizeBytes(preImage);
+        capacityManager.consumeWrite(t.Update.TableName, pk, sizeBytes);
       } else if (t.Delete) {
         const key = t.Delete.Key as Key;
         const pk = extractPartitionKeyString(store, t.Delete.TableName, key);
@@ -1000,24 +1019,29 @@ async function handleTransactWriteItems(store: ItemStore, body: Record<string, u
         }
       }
     };
-    for (const t of rawTransactItems) {
+    for (let i = 0; i < rawTransactItems.length; i++) {
+      const t = rawTransactItems[i];
       if (t.Put) {
         const schema = store.getSchema(t.Put.TableName);
         const cc = buildWriteCapacityWithGSIs(returnConsumedCapacity, t.Put.TableName, t.Put.Item as Item, schema);
         if (cc) addToTable(cc);
       } else if (t.Update) {
-        // For Update, we don't have the pre-image at this point; approximate
-        // with a minimum 1 WCU per item against the table only. (TODO: pull
-        // pre/post image up here for GSI cost accuracy.)
-        const flat: ConsumedCapacity = {
-          TableName: t.Update.TableName,
-          CapacityUnits: 1,
-          WriteCapacityUnits: 1,
-        };
-        if (returnConsumedCapacity === 'INDEXES') {
-          flat.Table = { CapacityUnits: 1, WriteCapacityUnits: 1 };
-        }
-        addToTable(flat);
+        // Mirror the single-op UpdateItem flow: charge WCU on whichever of
+        // the pre- or post-image is larger so the GSI-projection cost is
+        // computed against the heavier reorganization. Falls back to the key
+        // when both images are absent (item didn't exist and update was a
+        // no-op SET against a missing item — still 1 WCU minimum via
+        // buildWriteCapacityWithGSIs).
+        const schema = store.getSchema(t.Update.TableName);
+        const preImage = updatePreImages.get(i);
+        const postImage = store.get(t.Update.TableName, t.Update.Key as Key);
+        const preBytes = calculateItemSizeBytes(preImage);
+        const postBytes = calculateItemSizeBytes(postImage);
+        const capacityImage = postBytes >= preBytes
+          ? (postImage ?? preImage ?? (t.Update.Key as Item))
+          : (preImage ?? (t.Update.Key as Item));
+        const cc = buildWriteCapacityWithGSIs(returnConsumedCapacity, t.Update.TableName, capacityImage, schema);
+        if (cc) addToTable(cc);
       } else if (t.Delete) {
         const flat: ConsumedCapacity = {
           TableName: t.Delete.TableName,

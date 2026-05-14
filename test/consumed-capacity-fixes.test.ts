@@ -276,3 +276,85 @@ describe('TransactGetItems — 2× multiplier', () => {
     expect(txnRcu).toBe(baselineRcu * TRANSACTION_MULTIPLIER);
   });
 });
+
+describe('TransactWriteItems — Update leg charges max(pre, post) WCU', () => {
+  it('shrinking item via TWI Update charges the larger pre-image WCU (not flat 1)', async () => {
+    // Seed a fat item that will dominate the post-image after shrinking.
+    await ddbPost('PutItem', {
+      TableName: 'plain',
+      Item: { pk: { S: 'twi-shrink' }, big: { S: 'z'.repeat(3000) } },
+    });
+    // Establish baseline single-op UpdateItem WCU for the same shrink op.
+    await ddbPost('PutItem', {
+      TableName: 'plain',
+      Item: { pk: { S: 'twi-shrink-baseline' }, big: { S: 'z'.repeat(3000) } },
+    });
+    const baseline = await ddbPost('UpdateItem', {
+      TableName: 'plain',
+      Key: { pk: { S: 'twi-shrink-baseline' } },
+      UpdateExpression: 'REMOVE big SET small = :s',
+      ExpressionAttributeValues: { ':s': { S: 'x' } },
+      ReturnConsumedCapacity: 'TOTAL',
+    });
+    expect(baseline.status).toBe(200);
+    const baselineWcu = baseline.data.ConsumedCapacity.CapacityUnits;
+    // Pre-image is ~3KB so single-op UpdateItem must already be > 1 WCU.
+    expect(baselineWcu).toBeGreaterThan(1);
+
+    const txn = await ddbPost('TransactWriteItems', {
+      TransactItems: [
+        {
+          Update: {
+            TableName: 'plain',
+            Key: { pk: { S: 'twi-shrink' } },
+            UpdateExpression: 'REMOVE big SET small = :s',
+            ExpressionAttributeValues: { ':s': { S: 'x' } },
+          },
+        },
+      ],
+      ReturnConsumedCapacity: 'TOTAL',
+    });
+    expect(txn.status).toBe(200);
+    const txnWcu = txn.data.ConsumedCapacity[0].CapacityUnits;
+    // TWI Update must charge 2× the single-op UpdateItem WCU (transaction
+    // multiplier) — emphatically NOT the old flat-1-WCU × 2 = 2.
+    expect(txnWcu).toBe(baselineWcu * TRANSACTION_MULTIPLIER);
+    expect(txnWcu).toBeGreaterThan(2);
+  });
+
+  it('TWI Update on GSI-bearing table reports per-GSI WCU breakdown', async () => {
+    // Seed an item with both GSI keys populated.
+    await ddbPost('PutItem', {
+      TableName: 'capt',
+      Item: {
+        pk: { S: 'twi-upd-gsi' },
+        gsi1pk: { S: 'g1' },
+        gsi2pk: { S: 'g2' },
+        data: { S: 'z'.repeat(800) },
+      },
+    });
+    const txn = await ddbPost('TransactWriteItems', {
+      TransactItems: [
+        {
+          Update: {
+            TableName: 'capt',
+            Key: { pk: { S: 'twi-upd-gsi' } },
+            UpdateExpression: 'SET data = :d',
+            ExpressionAttributeValues: { ':d': { S: 'z'.repeat(1200) } },
+          },
+        },
+      ],
+      ReturnConsumedCapacity: 'INDEXES',
+    });
+    expect(txn.status).toBe(200);
+    const cc = txn.data.ConsumedCapacity[0];
+    // Per-GSI breakdown must be present and non-zero (regression: previously
+    // the Update leg charged flat 1 WCU against the table only, no GSIs).
+    expect(cc.GlobalSecondaryIndexes).toBeDefined();
+    expect(cc.GlobalSecondaryIndexes['by-gsi1'].CapacityUnits).toBeGreaterThan(0);
+    expect(cc.GlobalSecondaryIndexes['by-gsi2'].CapacityUnits).toBeGreaterThan(0);
+    // Top-level total must exceed the Table-only slice (GSI propagation
+    // adds cost).
+    expect(cc.CapacityUnits).toBeGreaterThan(cc.Table.CapacityUnits);
+  });
+});
