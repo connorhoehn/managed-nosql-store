@@ -430,7 +430,7 @@ describe('Snapshot replication — cross-leader backup/restore', () => {
       checksum,
     });
 
-    // Push without Authorization → 401.
+    // Push without Authorization → 400 AccessDeniedException (AWS-compatible status).
     const noAuthRes = await rawRequest(
       {
         hostname: '127.0.0.1',
@@ -444,7 +444,7 @@ describe('Snapshot replication — cross-leader backup/restore', () => {
       },
       payload,
     );
-    expect(noAuthRes.status).toBe(401);
+    expect(noAuthRes.status).toBe(400);
     const noAuthBody = JSON.parse(noAuthRes.body);
     expect(noAuthBody.__type).toBe('AccessDeniedException');
 

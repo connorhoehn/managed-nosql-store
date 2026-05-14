@@ -136,9 +136,12 @@ function authHeader(adminToken: string): Record<string, string> {
   return adminToken ? { Authorization: `Bearer ${adminToken}` } : {};
 }
 
-/** Handle a 401 response from an admin endpoint with a clear error message. */
+/** Handle an auth-rejection response from an admin endpoint with a clear error.
+ *  Server returns 400 + __type: AccessDeniedException per AWS; legacy 401 also accepted. */
 function check401(res: HttpResponse): void {
-  if (res.status === 401) {
+  const typeStr = (res.body as { __type?: string } | null)?.__type;
+  const isAuthReject = res.status === 401 || (res.status === 400 && typeStr === 'AccessDeniedException');
+  if (isAuthReject) {
     die('admin endpoint rejected the token (check --admin-token or $MNS_ADMIN_TOKEN)');
   }
 }

@@ -200,8 +200,10 @@ describe('CreateTable', () => {
     expect(Array.isArray(res.TableDescription!.AttributeDefinitions)).toBe(true);
   });
 
-  it('duplicate table returns SDK ResourceInUseException (typed error class)', async () => {
-    // parity: create duplicate should throw
+  it('duplicate table on ACTIVE returns TableAlreadyExistsException', async () => {
+    // AWS reserves ResourceInUseException for tables in CREATING/DELETING
+    // state; tables in ACTIVE that get a duplicate CreateTable throw
+    // TableAlreadyExistsException (per v0.10 EXPR audit fix).
     let caught: unknown;
     try {
       await ddb.send(new CreateTableCommand({
@@ -214,9 +216,7 @@ describe('CreateTable', () => {
       caught = e;
     }
     expect(caught).toBeDefined();
-    // SDK must have resolved a typed error class — not a generic Error
-    // ResourceInUseException is the AWS typed class
-    expect((caught as any).name).toMatch(/ResourceInUseException/);
+    expect((caught as any).name).toMatch(/TableAlreadyExistsException/);
   });
 });
 

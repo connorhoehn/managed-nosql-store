@@ -437,9 +437,9 @@ describe('PutItem / UpdateItem / DeleteItem via SDK against leader', () => {
       Item: { pk: { S: 'k1' }, status: { S: 'active' } },
     }));
 
-    // This SHOULD fail with ConditionalCheckFailedException (status=400) because
-    // the item's status='active' != 'inactive'. Instead, cluster mode returns 200
-    // and deletes the item — ConditionExpression is completely ignored.
+    // ConditionExpression must be honored in cluster mode (v0.10+ fix). The
+    // condition fails (status='active' != 'inactive'), so DeleteItem must
+    // return 400 ConditionalCheckFailedException and the item must remain.
     const rawRes = await rawRequest(port, 'DeleteItem', {
       TableName: 'sdk-del-cond',
       Key: { pk: { S: 'k1' } },
@@ -447,15 +447,15 @@ describe('PutItem / UpdateItem / DeleteItem via SDK against leader', () => {
       ExpressionAttributeNames: { '#st': 'status' },
       ExpressionAttributeValues: { ':s': { S: 'inactive' } },
     });
-    // Document the bug: returns 200 instead of 400
-    expect(rawRes.status).toBe(200); // WRONG — should be 400 ConditionalCheckFailedException
+    expect(rawRes.status).toBe(400);
+    expect((rawRes.body as { __type?: string }).__type).toBe('ConditionalCheckFailedException');
 
-    // Verify item was actually deleted (the delete went through unconditionally)
+    // Item must still exist — the delete was correctly rejected.
     const getRes = await rawRequest(port, 'GetItem', {
       TableName: 'sdk-del-cond',
       Key: { pk: { S: 'k1' } },
     });
-    expect(getRes.body.Item).toBeUndefined(); // item was deleted despite condition failure
+    expect(getRes.body.Item).toBeDefined();
   }, TIMEOUT_MS);
 });
 
