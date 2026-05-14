@@ -43,6 +43,7 @@ import { CrossPartitionTransactionCoordinator } from '../cluster/CrossPartitionT
 import { currentTraceId } from './trace';
 import { trace, SpanStatusCode } from '@opentelemetry/api';
 import { SEMATTRS_DB_SYSTEM, SEMATTRS_HTTP_STATUS_CODE, ATTR_DB_OPERATION_BATCH_SIZE } from '@opentelemetry/semantic-conventions';
+import type { AuditLog } from '../audit/AuditLog';
 
 // Intentionally NOT module-level: calling trace.getTracer() lazily inside
 // dispatch() ensures we route through the OTEL global-symbol lookup on every
@@ -157,6 +158,13 @@ export interface DispatchContext {
    * Set by HttpServer / RaftClusterServer after listen.
    */
   serverEndpoint?: { address: string; port: number };
+  /**
+   * Optional audit log. When set, the server dispatch layer records
+   * caller-attributed write + admin events here. Handlers for batch ops
+   * (BatchWriteItem, TransactWriteItems) may call it directly for per-item
+   * fanout when the context is threaded through.
+   */
+  auditLog?: AuditLog;
 }
 
 type Handler = (store: ItemStore, body: Record<string, unknown>, capacityManager?: CapacityManager, ctx?: DispatchContext) => Promise<object>;

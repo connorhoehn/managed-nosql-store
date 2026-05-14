@@ -65,6 +65,9 @@ import type { Item, Key } from '../../types';
 import { RaftMembershipManager } from 'distributed-core/dist/cluster/raft/membership/RaftMembershipManager';
 import { MembershipAdapter } from './MembershipAdapter';
 import { safeCompare } from './safeCompare';
+import { AuditLog } from '../../audit/AuditLog';
+import { readAuditTail } from '../../audit/auditTail';
+import { recordRaftAuditEvent } from '../../audit/raftAuditHelper';
 
 /** How often the adaptive-capacity sweeper runs. Matches HttpServer. */
 const ADAPTIVE_CAPACITY_SWEEP_INTERVAL_MS = 30_000;
@@ -285,6 +288,8 @@ export class RaftClusterServer {
   private readonly _configAdminToken: string | undefined;
   /** Optional metrics sink — records membership + backup events. */
   private readonly clusterMetrics: import('../../metrics/StoreMetrics').StoreMetrics | undefined;
+  /** Audit log instance. Active only when MNS_AUDIT_LOG_PATH is set. */
+  private readonly auditLog: AuditLog;
 
   constructor(config: RaftClusterServerConfig) {
     this.httpPort = config.httpPort ?? 8000;
@@ -318,6 +323,12 @@ export class RaftClusterServer {
     // not be fully populated at construction time in some test harnesses).
     this._configAdminToken = config.adminToken;
     this.clusterMetrics = config.metrics;
+
+    // Audit log: enabled when MNS_AUDIT_LOG_PATH is set. Best-effort writes.
+    this.auditLog = new AuditLog({
+      filePath: process.env['MNS_AUDIT_LOG_PATH'],
+      enabled: !!process.env['MNS_AUDIT_LOG_PATH'],
+    });
 
     const envLimits = loadBodyLimitsFromEnv();
     const limits = { ...envLimits, ...(config.bodyLimits ?? {}) };
@@ -540,6 +551,7 @@ export class RaftClusterServer {
       this.admission = null;
     }
 
+    this.auditLog.close();
     await this.raftNode.stop();
     this.started = false;
   }
@@ -630,6 +642,11 @@ export class RaftClusterServer {
     // loop where replication would stall waiting for a remote Raft majority.
     if (req.method === 'POST' && req.url === '/replication/inbound') {
       return this.handleReplicationInbound(req, res);
+    }
+
+    // Audit tail endpoint: GET /audit/tail?lines=N&since=<ms>
+    if (req.method === 'GET' && req.url?.startsWith('/audit/tail')) {
+      return this.handleAuditTail(req, res);
     }
 
     // Dynamic Raft membership — leader-only admin endpoints.
@@ -781,7 +798,7 @@ export class RaftClusterServer {
       return;
     }
 
-    return this.routeOperation(opName, body, res, trace.headers).finally(() => {
+    return this.routeOperation(opName, body, res, trace.headers, req).finally(() => {
       perTable.release();
       releaseMirror();
     });
@@ -908,9 +925,10 @@ export class RaftClusterServer {
     body: Record<string, unknown>,
     res: AdmissionResponse,
     traceHeaders: Record<string, string> = {},
+    req?: import('distributed-core').AdmissionRequest,
   ): Promise<void> {
     if (WRITE_OPERATIONS.has(opName)) {
-      await this.handleWrite(opName, body, res, traceHeaders);
+      await this.handleWrite(opName, body, res, traceHeaders, req);
     } else if (READ_OPERATIONS.has(opName)) {
       await this.handleRead(opName, body, res, traceHeaders);
     } else {
@@ -931,6 +949,7 @@ export class RaftClusterServer {
     body: Record<string, unknown>,
     res: AdmissionResponse,
     traceHeaders: Record<string, string> = {},
+    req?: import('distributed-core').AdmissionRequest,
   ): Promise<void> {
     const baseHeaders = { 'Content-Type': DDB_CT, ...traceHeaders };
     if (!this.raftNode.isLeader()) {
@@ -943,8 +962,10 @@ export class RaftClusterServer {
       return;
     }
 
+    const t0 = Date.now();
+    let result: { status: number; body: object };
     try {
-      const result = await this.proposeWrite(opName, body);
+      result = await this.proposeWrite(opName, body);
       res.json(result.status, result.body, baseHeaders);
     } catch (err: unknown) {
       const e = err as { name?: string; message?: string };
@@ -965,7 +986,14 @@ export class RaftClusterServer {
         __type: 'InternalServerError',
         message: 'Internal server error',
       }, baseHeaders);
+      return;
     }
+    // Audit — best-effort, never throws to caller.
+    try {
+      const latencyMs = Date.now() - t0;
+      const nodeId = this.raftNode.config.nodeId;
+      recordRaftAuditEvent(this.auditLog, opName, body, result.status, latencyMs, nodeId, req);
+    } catch { /* best-effort */ }
   }
 
   /**
@@ -1518,6 +1546,7 @@ export class RaftClusterServer {
       globalTablesRegistry: this.globalTablesRegistry,
       backupsRegistry: this.backupsRegistry,
       serverEndpoint: this.serverEndpoint,
+      auditLog: this.auditLog,
     };
   }
 
@@ -1697,6 +1726,38 @@ export class RaftClusterServer {
       const msg = err instanceof Error ? err.message : String(err);
       process.stderr.write(`[BackupPrune] error: ${msg}\n`);
       res.json(500, { error: 'InternalServerError', message: msg });
+    }
+  }
+
+  // ─── Audit tail ───────────────────────────────────────────────────────────
+
+  /** GET /audit/tail?lines=N&since=<ms> — return recent audit events. */
+  private handleAuditTail(req: AdmissionRequest, res: AdmissionResponse): void {
+    if (this.adminToken) {
+      const got = (req.headers['authorization'] || '').toString();
+      const expected = `Bearer ${this.adminToken}`;
+      if (!safeCompare(got, expected)) {
+        res.json(401, { __type: 'AccessDeniedException', message: 'Unauthorized' }, { 'Content-Type': DDB_CT });
+        return;
+      }
+    }
+
+    const filePath = process.env['MNS_AUDIT_LOG_PATH'];
+    if (!filePath) {
+      res.json(404, { error: 'audit-log-not-enabled', message: 'Set MNS_AUDIT_LOG_PATH to enable the audit log' });
+      return;
+    }
+
+    const url = new URL(req.url ?? '', 'http://localhost');
+    const lines = Math.min(10000, Math.max(1, parseInt(url.searchParams.get('lines') ?? '100', 10) || 100));
+    const sinceRaw = url.searchParams.get('since');
+    const since = sinceRaw ? (isNaN(Number(sinceRaw)) ? Date.parse(sinceRaw) : Number(sinceRaw)) : undefined;
+
+    try {
+      const events = readAuditTail(filePath, { lines, since });
+      res.json(200, { events });
+    } catch (err) {
+      res.json(500, { error: 'audit-tail-error', message: err instanceof Error ? err.message : String(err) });
     }
   }
 

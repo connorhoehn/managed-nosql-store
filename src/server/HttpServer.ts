@@ -55,7 +55,7 @@ import {
   type BodyLimitsEnvConfig,
   type ColdStorageEnvConfig,
 } from './glue';
-import { extractTraceContext, runWithTrace } from './trace';
+import { extractTraceContext, runWithTrace, currentTraceId } from './trace';
 import { LRUBytesPolicy, FaultThresholdPolicy } from '../store/TieredKVStore';
 import { JsonColdStore } from '../store/JsonColdStore';
 import { DiskKVStore } from '../store/lsm/DiskKVStore';
@@ -64,6 +64,8 @@ import { assertJsonDepthAndKeys } from './validation';
 import { ValidationException } from '../errors';
 import { CapacityManager, calculateItemSizeBytes } from '../capacity';
 import { CrossPartitionTransactionCoordinator } from '../cluster/CrossPartitionTransaction';
+import { AuditLog } from '../audit/AuditLog';
+import { readAuditTail } from '../audit/auditTail';
 
 export interface HttpServerOptions {
   port?: number;
@@ -190,6 +192,8 @@ export class HttpServer {
   readonly capacityManager: CapacityManager;
   /** Full dispatch context for extended operations. */
   private readonly dispatchCtx: DispatchContext;
+  /** Audit log instance. Active only when MNS_AUDIT_LOG_PATH is set. */
+  private readonly auditLog: AuditLog;
   /** When true, new requests are rejected with 503. */
   private _draining = false;
 
@@ -207,10 +211,17 @@ export class HttpServer {
       ? Math.max(0, Number.parseInt(envBuckets, 10) || 0)
       : 256;
     this.capacityManager = options.capacityManager ?? new CapacityManager({ partitionBuckets });
+    // Audit log: enabled when MNS_AUDIT_LOG_PATH is set. Best-effort writes —
+    // a failed append emits to stderr but never fails the operation.
+    this.auditLog = new AuditLog({
+      filePath: process.env['MNS_AUDIT_LOG_PATH'],
+      enabled: !!process.env['MNS_AUDIT_LOG_PATH'],
+    });
     this.dispatchCtx = {
       capacityManager: this.capacityManager,
       crossPartitionCoordinator: options.crossPartitionCoordinator,
       globalTablesRegistry: options.globalTablesRegistry,
+      auditLog: this.auditLog,
     };
 
     const envCfg = loadThrottleConfigFromEnv();
@@ -429,6 +440,7 @@ export class HttpServer {
       clearInterval(this.adaptiveCapacityTimer);
       this.adaptiveCapacityTimer = undefined;
     }
+    this.auditLog.close();
     await this.admission.stop();
   }
 
@@ -498,13 +510,18 @@ export class HttpServer {
       return;
     }
 
-    // ─── Dashboard routes (GET only) ─────────────────────────────────────────
+    // ─── Dashboard + audit routes (GET only) ─────────────────────────────────
     if (req.method === 'GET') {
       if (req.url === '/dashboard' || req.url === '/dashboard/') {
         return this.serveDashboard(res);
       }
       if (req.url === '/dashboard/metrics') {
         return this.serveMetrics(res);
+      }
+      // Audit tail endpoint: returns last N events, optionally filtered by
+      // a `since` timestamp. Gated by MNS_ADMIN_TOKEN when set.
+      if (req.url?.startsWith('/audit/tail')) {
+        return this.serveAuditTail(req, res);
       }
       res.text(404, 'Not Found');
       return;
@@ -660,6 +677,12 @@ export class HttpServer {
     // Track HTTP response status-class distribution for error-rate dashboards.
     this.metrics.recordHttpResponse(dispatched.status);
 
+    // Audit logging — best-effort; never throws back to the caller.
+    try {
+      const auditOp = op ?? target.split('.').pop() ?? target;
+      recordAuditEvent(this.auditLog, auditOp, body, dispatched.status, latencyMs, 'standalone', req);
+    } catch { /* best-effort */ }
+
     res.json(dispatched.status, dispatched.body, { 'Content-Type': DDB_CT, ...trace.headers });
   }
 
@@ -695,6 +718,39 @@ export class HttpServer {
     const snap = this.metrics.dashboardSnapshot();
     res.json(200, snap, { 'Access-Control-Allow-Origin': '*' });
   }
+
+  /** GET /audit/tail?lines=N&since=<ms> — return recent audit events. */
+  private serveAuditTail(req: AdmissionRequest, res: AdmissionResponse): void {
+    // Gate with admin token when configured (mirrors cluster server auth pattern).
+    const adminToken = process.env['MNS_ADMIN_TOKEN'] ?? '';
+    if (adminToken) {
+      const got = (req.headers['authorization'] || '').toString();
+      const expected = `Bearer ${adminToken}`;
+      if (got !== expected) {
+        res.json(401, { __type: 'AccessDeniedException', message: 'Unauthorized' });
+        return;
+      }
+    }
+
+    const filePath = process.env['MNS_AUDIT_LOG_PATH'];
+    if (!filePath) {
+      res.json(404, { error: 'audit-log-not-enabled', message: 'Set MNS_AUDIT_LOG_PATH to enable the audit log' });
+      return;
+    }
+
+    // Parse query string params.
+    const url = new URL(req.url ?? '', 'http://localhost');
+    const lines = Math.min(10000, Math.max(1, parseInt(url.searchParams.get('lines') ?? '100', 10) || 100));
+    const sinceRaw = url.searchParams.get('since');
+    const since = sinceRaw ? (isNaN(Number(sinceRaw)) ? Date.parse(sinceRaw) : Number(sinceRaw)) : undefined;
+
+    try {
+      const events = readAuditTail(filePath, { lines, since });
+      res.json(200, { events }, { 'Access-Control-Allow-Origin': '*' });
+    } catch (err) {
+      res.json(500, { error: 'audit-tail-error', message: err instanceof Error ? err.message : String(err) });
+    }
+  }
 }
 
 /**
@@ -709,5 +765,92 @@ function sanitizeForFs(name: string): string {
   const cleaned = name.replace(/[/\\]/g, '_');
   if (cleaned === '.' || cleaned === '..' || cleaned === '') return '_table';
   return cleaned;
+}
+
+/** Operations that require item-level fanout in the audit log. */
+const AUDIT_WRITE_OPS = new Set([
+  'PutItem', 'UpdateItem', 'DeleteItem', 'BatchWriteItem', 'TransactWriteItems',
+]);
+const AUDIT_ADMIN_OPS = new Set([
+  'CreateTable', 'DeleteTable', 'UpdateTable', 'UpdateTimeToLive',
+  'TagResource', 'UntagResource',
+  'CreateGlobalTable', 'UpdateGlobalTable', 'UpdateGlobalTableSettings',
+  'CreateBackup', 'DeleteBackup', 'UpdateContinuousBackups',
+  'RestoreTableFromBackup', 'RestoreTableToPointInTime',
+]);
+
+/**
+ * Extract caller IP from the request. Uses x-forwarded-for (first entry)
+ * when present (load-balancer / proxy scenario), falls back to the socket
+ * remote address for direct connections.
+ */
+function extractCallerIp(req: AdmissionRequest): string | undefined {
+  const fwd = req.headers['x-forwarded-for'];
+  if (fwd) {
+    const first = Array.isArray(fwd) ? fwd[0] : fwd;
+    return first.split(',')[0]?.trim();
+  }
+  return (req as unknown as { socket?: { remoteAddress?: string } }).socket?.remoteAddress;
+}
+
+/**
+ * Fire the appropriate AuditLog method for the given operation. Called from
+ * `dispatchRequestInner` after dispatch completes (success or error). The
+ * `nodeId` is the Raft node id in cluster mode or 'standalone' in single-node
+ * mode. Batch ops (BatchWriteItem, TransactWriteItems) fan out one event per
+ * item from the raw request body.
+ */
+function recordAuditEvent(
+  auditLog: AuditLog,
+  opName: string,
+  body: Record<string, unknown>,
+  status: number,
+  latencyMs: number,
+  nodeId: string,
+  req: AdmissionRequest,
+): void {
+  const traceId = currentTraceId();
+  const callerIp = extractCallerIp(req);
+  const b = body as any;
+
+  if (AUDIT_WRITE_OPS.has(opName)) {
+    if (opName === 'BatchWriteItem') {
+      const reqItems: Record<string, any[]> = b.RequestItems ?? {};
+      for (const [tableName, reqs] of Object.entries(reqItems)) {
+        if (!Array.isArray(reqs)) continue;
+        for (const r of reqs) {
+          if (r?.PutRequest) {
+            auditLog.recordWrite({ op: 'PutItem', table: tableName, key: r.PutRequest.Item, status, latencyMs, traceId, callerIp, nodeId });
+          } else if (r?.DeleteRequest) {
+            auditLog.recordWrite({ op: 'DeleteItem', table: tableName, key: r.DeleteRequest.Key, status, latencyMs, traceId, callerIp, nodeId });
+          }
+        }
+      }
+      return;
+    }
+
+    if (opName === 'TransactWriteItems') {
+      const txnId = b.ClientRequestToken as string | undefined ?? `txn-${Date.now()}`;
+      const rawItems: any[] = b.TransactItems ?? [];
+      const items = rawItems.flatMap((t: any) => {
+        if (t?.Put) return [{ op: 'PutItem', table: t.Put.TableName, key: t.Put.Item }];
+        if (t?.Update) return [{ op: 'UpdateItem', table: t.Update.TableName, key: t.Update.Key }];
+        if (t?.Delete) return [{ op: 'DeleteItem', table: t.Delete.TableName, key: t.Delete.Key }];
+        return [];
+      });
+      auditLog.recordTransactWrite({ txnId, items, status, traceId, callerIp, nodeId });
+      return;
+    }
+
+    // PutItem / UpdateItem / DeleteItem
+    const key = b.Item ?? b.Key;
+    auditLog.recordWrite({ op: opName, table: b.TableName, key, status, latencyMs, traceId, callerIp, nodeId });
+    return;
+  }
+
+  if (AUDIT_ADMIN_OPS.has(opName)) {
+    const target = b.TableName ?? b.GlobalTableName ?? b.ResourceArn ?? b.BackupArn;
+    auditLog.recordAdmin({ op: opName, target, status, traceId, callerIp, nodeId });
+  }
 }
 
