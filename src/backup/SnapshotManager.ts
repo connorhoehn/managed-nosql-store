@@ -126,6 +126,37 @@ export class SnapshotManager {
   }
 
   /**
+   * Read the raw bytes of a snapshot file. Used by the snapshot-replication
+   * endpoint to stream the payload to peers.
+   *
+   * Throws if the snapshot does not exist.
+   */
+  readSnapshotBytes(snapshotId: string): Buffer {
+    const p = path.join(this.backupDir, `${snapshotId}.json`);
+    if (!fs.existsSync(p)) {
+      throw new Error(`Snapshot not found: ${snapshotId}`);
+    }
+    return fs.readFileSync(p);
+  }
+
+  /**
+   * Write snapshot bytes received from the leader to disk. Idempotent when the
+   * file already exists with identical content (compare-by-checksum). The
+   * checksum is the caller's responsibility — this method just does the write.
+   *
+   * Uses the same atomic-write path as createSnapshot so a crash mid-write
+   * can't leave a partial JSON file.
+   */
+  writeSnapshotBytes(snapshotId: string, bytes: Buffer): void {
+    const finalPath = path.join(this.backupDir, `${snapshotId}.json`);
+    // Idempotent: if the file already exists we leave it untouched.
+    // The caller already verified the checksum matches so re-writing would
+    // be a no-op at best and a race at worst.
+    if (fs.existsSync(finalPath)) return;
+    atomicWriteSync(finalPath, bytes.toString('utf8'));
+  }
+
+  /**
    * Restore store from a snapshot
    */
   restoreSnapshot(snapshotId: string): SnapshotData {

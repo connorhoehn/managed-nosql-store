@@ -6,10 +6,9 @@
  * node. Read operations (DescribeBackup, ListBackups, DescribeContinuousBackups)
  * are served from the local per-node registry view.
  *
- * Leader-local-files limitation: RestoreTableFromBackup requires the
- * snapshot file to exist on the current leader's disk. Test 5 proves that
- * the error is reported clearly when a backup was created on a different
- * leader after a leadership change.
+ * Test 5 verifies that RestoreTableFromBackup succeeds on the new leader
+ * after a leadership change, using the snapshot pull-from-peer fallback
+ * (httpPeerEndpoints wired so the new leader can fetch from the old one).
  */
 import { describe, it, expect, afterEach } from 'vitest';
 import http from 'http';
@@ -24,9 +23,17 @@ import { SnapshotManager } from '../src/backup/SnapshotManager';
 const TIMEOUT_MS = 30000;
 let testCounter = 7800;
 
+/**
+ * Build a cluster where every node knows every other node's HTTP address
+ * for snapshot replication. Ports are only known after start(), so this
+ * helper returns an `updatePeerEndpoints` function that must be called
+ * after all servers have started to wire the httpPeerEndpoints map on each
+ * server (via the exposed _httpPeerEndpoints setter).
+ */
 function createClusterWithBackups(count = 3): {
   servers: RaftClusterServer[];
   tmpDirs: string[];
+  updatePeerEndpoints: () => void;
 } {
   const prefix = `bkp-t${testCounter++}`;
   const nodeIds = Array.from({ length: count }, (_, i) => `${prefix}-${i}`);
@@ -44,20 +51,38 @@ function createClusterWithBackups(count = 3): {
         electionTimeoutMaxMs: 300,
         heartbeatIntervalMs: 50,
       },
+      // We pass an empty map here; updatePeerEndpoints() fills it in after
+      // start() once all ports are known.
+      httpPeerEndpoints: {},
     });
     // Each node gets its own snapshot directory (simulates separate disks).
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `bkp-snap-${prefix}-`));
     tmpDirs.push(tmpDir);
     const snapMgr = new SnapshotManager({ backupDir: tmpDir });
-    // BackupsRegistry uses the node's own store — wired after start() via
-    // attachBackupsRegistry, so we create it with a dummy store here and
-    // re-attach after start() in each test that needs it.
-    // NOTE: we attach below after start() with the real store.
     (server as any)._snapMgr = snapMgr;
     (server as any)._tmpDir = tmpDir;
     return server;
   });
-  return { servers, tmpDirs };
+
+  // After all servers are started and ports are bound, call this to fill in
+  // the httpPeerEndpoints map on each server so snapshot replication works.
+  function updatePeerEndpoints(): void {
+    for (const server of servers) {
+      const myPort = getPort(server);
+      const peers: Record<string, string> = {};
+      for (const other of servers) {
+        if (other === server) continue;
+        const otherPort = getPort(other);
+        const otherId = (other as any).raftNode.config.nodeId as string;
+        peers[otherId] = `http://127.0.0.1:${otherPort}`;
+      }
+      // Update the in-memory map directly — no restart needed.
+      Object.assign((server as any).httpPeerEndpoints, peers);
+      void myPort; // referenced above
+    }
+  }
+
+  return { servers, tmpDirs, updatePeerEndpoints };
 }
 
 function wireBackups(server: RaftClusterServer): BackupsRegistry {
@@ -137,6 +162,7 @@ describe('Clustered Backups + PITR through Raft', () => {
     servers = c.servers;
     tmpDirs = c.tmpDirs;
     await Promise.all(servers.map(s => s.start()));
+    c.updatePeerEndpoints();
 
     // Wire backups on every node after start so stores are live.
     servers.forEach(wireBackups);
@@ -186,6 +212,7 @@ describe('Clustered Backups + PITR through Raft', () => {
     servers = c.servers;
     tmpDirs = c.tmpDirs;
     await Promise.all(servers.map(s => s.start()));
+    c.updatePeerEndpoints();
     servers.forEach(wireBackups);
 
     await findLeader(servers);
@@ -216,6 +243,7 @@ describe('Clustered Backups + PITR through Raft', () => {
     servers = c.servers;
     tmpDirs = c.tmpDirs;
     await Promise.all(servers.map(s => s.start()));
+    c.updatePeerEndpoints();
     servers.forEach(wireBackups);
 
     const leader = await findLeader(servers);
@@ -252,6 +280,7 @@ describe('Clustered Backups + PITR through Raft', () => {
     servers = c.servers;
     tmpDirs = c.tmpDirs;
     await Promise.all(servers.map(s => s.start()));
+    c.updatePeerEndpoints();
     servers.forEach(wireBackups);
 
     const leader = await findLeader(servers);
@@ -288,14 +317,17 @@ describe('Clustered Backups + PITR through Raft', () => {
     expect(scan.body.Count).toBe(1);
   }, TIMEOUT_MS);
 
-  // ─── 5. After leader change, RestoreTableFromBackup on new leader returns ──
-  //        the documented ResourceNotFoundException (leader-local-files limit)
+  // ─── 5. After leader change, RestoreTableFromBackup on the new leader ───────
+  //        succeeds via the pull-from-peer fallback (snapshot replication).
 
-  it('5: after leader change, RestoreTableFromBackup on new leader returns ResourceNotFoundException', async () => {
+  it('5: after leader change, RestoreTableFromBackup on new leader succeeds via peer pull', async () => {
     const c = createClusterWithBackups(3);
     servers = c.servers;
     tmpDirs = c.tmpDirs;
     await Promise.all(servers.map(s => s.start()));
+    // Wire peer endpoints so the new leader can pull the snapshot from the
+    // old leader (which is still running at this point).
+    c.updatePeerEndpoints();
     servers.forEach(wireBackups);
 
     const leader = await findLeader(servers);
@@ -306,6 +338,10 @@ describe('Clustered Backups + PITR through Raft', () => {
       KeySchema: [{ AttributeName: 'pk', KeyType: 'HASH' }],
       AttributeDefinitions: [{ AttributeName: 'pk', AttributeType: 'S' }],
     });
+    await request(leaderPort, 'PutItem', {
+      TableName: 'lc-table',
+      Item: { pk: { S: 'lc-item1' } },
+    });
     await new Promise(r => setTimeout(r, 200));
 
     const bRes = await request(leaderPort, 'CreateBackup', {
@@ -314,23 +350,32 @@ describe('Clustered Backups + PITR through Raft', () => {
     });
     expect(bRes.status).toBe(200);
     const arn: string = bRes.body.BackupDetails.BackupArn;
-    await new Promise(r => setTimeout(r, 300));
+    // Wait for Raft propagation + any async push to settle.
+    await new Promise(r => setTimeout(r, 400));
 
-    // Simulate leadership change: stop the old leader, wait for a new one.
+    // Simulate leadership change: stop the old leader so the surviving
+    // 2 nodes elect a new one. The old leader's HTTP server is stopped, but
+    // the peer-pull fallback only needs ONE peer — the other surviving node
+    // which received the push will serve it.
     await leader.stop();
     servers = servers.filter(s => s !== leader);
     const newLeader = await findLeader(servers);
     const newLeaderPort = getPort(newLeader);
 
-    // The new leader knows about the backup (registry converged via Raft)
-    // but doesn't have the snapshot file on disk.
+    // The new leader knows about the backup (registry converged via Raft).
+    // Its snapshot file may be missing from disk — pull-from-peer fallback
+    // must kick in and fetch it from the other surviving peer before restoring.
     const rRes = await request(newLeaderPort, 'RestoreTableFromBackup', {
       BackupArn: arn,
       TargetTableName: 'lc-restored',
     });
-    expect(rRes.status).toBe(400);
-    expect(rRes.body.__type).toBe('ResourceNotFoundException');
-    expect(rRes.body.message).toMatch(/Cross-leader snapshot replication is not yet implemented/);
+    expect(rRes.status).toBe(200);
+    expect(rRes.body.TableDescription.TableName).toBe('lc-restored');
+
+    // Confirm the data survived the round-trip.
+    const scan = await request(newLeaderPort, 'Scan', { TableName: 'lc-restored' });
+    expect(scan.status).toBe(200);
+    expect(scan.body.Count).toBeGreaterThanOrEqual(1);
   }, TIMEOUT_MS);
 
   // ─── 6. UpdateContinuousBackups(PITR=true) propagates to every node ──────
@@ -340,6 +385,7 @@ describe('Clustered Backups + PITR through Raft', () => {
     servers = c.servers;
     tmpDirs = c.tmpDirs;
     await Promise.all(servers.map(s => s.start()));
+    c.updatePeerEndpoints();
     servers.forEach(wireBackups);
 
     const leader = await findLeader(servers);
@@ -376,6 +422,7 @@ describe('Clustered Backups + PITR through Raft', () => {
     servers = c.servers;
     tmpDirs = c.tmpDirs;
     await Promise.all(servers.map(s => s.start()));
+    c.updatePeerEndpoints();
     servers.forEach(wireBackups);
 
     const leader = await findLeader(servers);
@@ -417,6 +464,7 @@ describe('Clustered Backups + PITR through Raft', () => {
     servers = c.servers;
     tmpDirs = c.tmpDirs;
     await Promise.all(servers.map(s => s.start()));
+    c.updatePeerEndpoints();
     servers.forEach(wireBackups);
 
     const leader = await findLeader(servers);
