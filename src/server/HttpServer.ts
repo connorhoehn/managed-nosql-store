@@ -103,7 +103,10 @@ export interface HttpServerOptions {
   globalTablesRegistry?: import('../global-tables/GlobalTablesRegistry').GlobalTablesRegistry;
 }
 
-// Map X-Amz-Target action names to OperationName enum values
+// Map X-Amz-Target action names to OperationName enum values. Keep this in
+// sync with the OperationName union in StoreMetrics.ts and the HANDLERS map
+// in handlers.ts — an op missing here logs as UnknownOperationException on
+// the metrics dashboard even though dispatch routes it correctly.
 const TARGET_TO_OP: Record<string, OperationName> = {
   'DynamoDB_20120810.PutItem': 'PutItem',
   'DynamoDB_20120810.GetItem': 'GetItem',
@@ -119,11 +122,35 @@ const TARGET_TO_OP: Record<string, OperationName> = {
   'DynamoDB_20120810.DeleteTable': 'DeleteTable',
   'DynamoDB_20120810.DescribeTable': 'DescribeTable',
   'DynamoDB_20120810.ListTables': 'ListTables',
+  'DynamoDB_20120810.UpdateTable': 'UpdateTable',
   'DynamoDB_20120810.UpdateTimeToLive': 'UpdateTimeToLive',
+  'DynamoDB_20120810.DescribeTimeToLive': 'DescribeTimeToLive',
   'DynamoDB_20120810.ListStreams': 'ListStreams',
   'DynamoDB_20120810.DescribeStream': 'DescribeStream',
   'DynamoDB_20120810.GetShardIterator': 'GetShardIterator',
   'DynamoDB_20120810.GetRecords': 'GetRecords',
+  'DynamoDB_20120810.TagResource': 'TagResource',
+  'DynamoDB_20120810.UntagResource': 'UntagResource',
+  'DynamoDB_20120810.ListTagsOfResource': 'ListTagsOfResource',
+  'DynamoDB_20120810.ExecuteStatement': 'ExecuteStatement',
+  'DynamoDB_20120810.BatchExecuteStatement': 'BatchExecuteStatement',
+  'DynamoDB_20120810.ExecuteTransaction': 'ExecuteTransaction',
+  'DynamoDB_20120810.DescribeEndpoints': 'DescribeEndpoints',
+  'DynamoDB_20120810.DescribeLimits': 'DescribeLimits',
+  'DynamoDB_20120810.CreateGlobalTable': 'CreateGlobalTable',
+  'DynamoDB_20120810.UpdateGlobalTable': 'UpdateGlobalTable',
+  'DynamoDB_20120810.DescribeGlobalTable': 'DescribeGlobalTable',
+  'DynamoDB_20120810.ListGlobalTables': 'ListGlobalTables',
+  'DynamoDB_20120810.DescribeGlobalTableSettings': 'DescribeGlobalTableSettings',
+  'DynamoDB_20120810.UpdateGlobalTableSettings': 'UpdateGlobalTableSettings',
+  'DynamoDB_20120810.CreateBackup': 'CreateBackup',
+  'DynamoDB_20120810.DeleteBackup': 'DeleteBackup',
+  'DynamoDB_20120810.DescribeBackup': 'DescribeBackup',
+  'DynamoDB_20120810.ListBackups': 'ListBackups',
+  'DynamoDB_20120810.RestoreTableFromBackup': 'RestoreTableFromBackup',
+  'DynamoDB_20120810.DescribeContinuousBackups': 'DescribeContinuousBackups',
+  'DynamoDB_20120810.UpdateContinuousBackups': 'UpdateContinuousBackups',
+  'DynamoDB_20120810.RestoreTableToPointInTime': 'RestoreTableToPointInTime',
 };
 
 /** DDB SDKs read `__type` from the JSON body regardless of HTTP status. */
@@ -333,6 +360,16 @@ export class HttpServer {
       this.ttlSweeper = new TTLSweeper(this.store, { sweepIntervalMs: sweepInterval });
       this.ttlSweeper.start();
     }
+    // After admission.start() resolves, the server has bound a port; capture
+    // it so DescribeEndpoints can return the real endpoint. Pre-listen the
+    // dispatchCtx falls back to localhost:8000 (the AWS default).
+    const captureEndpoint = (): void => {
+      const addr = this.admission.nodeServer.address();
+      if (addr && typeof addr === 'object') {
+        const host = addr.address === '::' || addr.address === '0.0.0.0' ? 'localhost' : addr.address;
+        this.dispatchCtx.serverEndpoint = { address: host, port: addr.port };
+      }
+    };
     // Adaptive capacity sweeper: re-balance per-partition WCU/RCU budgets every
     // 30s by reallocating headroom from cold partitions to hot ones (only
     // affects PROVISIONED tables). Without this, `CapacityManager.runAdaptiveCapacity`
@@ -369,7 +406,9 @@ export class HttpServer {
       this.coldStorageSweepTimer.unref?.();
     }
 
-    return this.admission.start();
+    return this.admission.start().then(() => {
+      captureEndpoint();
+    });
   }
 
   async stop(): Promise<void> {

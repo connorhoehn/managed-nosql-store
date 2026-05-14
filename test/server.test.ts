@@ -137,11 +137,14 @@ describe('DDB wire protocol server', () => {
     expect(res.data.Table.TableStatus).toBe('ACTIVE');
   });
 
-  it('DescribeEndpoints returns correct shape', async () => {
+  it('DescribeEndpoints returns the actual bound address', async () => {
     const res = await ddbPost('DescribeEndpoints', {});
     expect(res.status).toBe(200);
     expect(res.data.Endpoints).toHaveLength(1);
-    expect(res.data.Endpoints[0].Address).toBe('localhost:8000');
+    // The HttpServer above was started with port: 0; DescribeEndpoints should
+    // surface whatever address the OS assigned, not the AWS-default fallback.
+    const url = new URL(baseUrl);
+    expect(res.data.Endpoints[0].Address).toBe(`${url.hostname}:${url.port}`);
     expect(res.data.Endpoints[0].CachePeriodInMinutes).toBe(1440);
   });
 

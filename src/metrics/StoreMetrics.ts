@@ -16,9 +16,17 @@ export type OperationName =
   | 'Query' | 'Scan'
   | 'BatchGetItem' | 'BatchWriteItem'
   | 'TransactWriteItems' | 'TransactGetItems'
-  | 'CreateTable' | 'DeleteTable' | 'DescribeTable' | 'ListTables'
-  | 'UpdateTimeToLive'
-  | 'ListStreams' | 'DescribeStream' | 'GetShardIterator' | 'GetRecords';
+  | 'CreateTable' | 'DeleteTable' | 'DescribeTable' | 'ListTables' | 'UpdateTable'
+  | 'UpdateTimeToLive' | 'DescribeTimeToLive'
+  | 'ListStreams' | 'DescribeStream' | 'GetShardIterator' | 'GetRecords'
+  | 'TagResource' | 'UntagResource' | 'ListTagsOfResource'
+  | 'ExecuteStatement' | 'BatchExecuteStatement' | 'ExecuteTransaction'
+  | 'DescribeEndpoints' | 'DescribeLimits'
+  | 'CreateGlobalTable' | 'UpdateGlobalTable' | 'DescribeGlobalTable'
+  | 'ListGlobalTables' | 'DescribeGlobalTableSettings' | 'UpdateGlobalTableSettings'
+  | 'CreateBackup' | 'DeleteBackup' | 'DescribeBackup' | 'ListBackups'
+  | 'RestoreTableFromBackup' | 'DescribeContinuousBackups'
+  | 'UpdateContinuousBackups' | 'RestoreTableToPointInTime';
 
 /** Live admission-control / backpressure stats. Provided by RequestThrottle. */
 export interface BackpressureSnapshot {

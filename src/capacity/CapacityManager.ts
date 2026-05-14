@@ -329,13 +329,35 @@ export class CapacityManager {
    * leave the cap disabled (default).
    */
   private readonly partitionBuckets: number;
+  /**
+   * AWS DescribeLimits values. Defaults match the real per-region account
+   * limits and per-table limits AWS publishes (80,000 RCU/WCU per account,
+   * 40,000 per table). These are only surfaced by DescribeLimits — they
+   * are NOT enforced anywhere else in the codebase. Override via the
+   * constructor when running multi-tenant fleets that want a different
+   * advertised ceiling.
+   */
+  private readonly accountLimit: number;
+  private readonly tableLimit: number;
 
-  constructor(options?: { nowFn?: () => number; partitionBuckets?: number }) {
+  constructor(options?: { nowFn?: () => number; partitionBuckets?: number; accountLimit?: number; tableLimit?: number }) {
     this.nowFn = options?.nowFn ?? (() => Date.now());
     this.partitionBuckets = options?.partitionBuckets ?? 0;
     if (this.partitionBuckets < 0) {
       throw new RangeError(`partitionBuckets must be >= 0, got ${this.partitionBuckets}`);
     }
+    this.accountLimit = options?.accountLimit ?? 80000;
+    this.tableLimit = options?.tableLimit ?? 40000;
+  }
+
+  /** Advertised per-account read/write capacity ceiling (DescribeLimits). */
+  getAccountLimit(): number {
+    return this.accountLimit;
+  }
+
+  /** Advertised per-table read/write capacity ceiling (DescribeLimits). */
+  getTableLimit(): number {
+    return this.tableLimit;
   }
 
   /**

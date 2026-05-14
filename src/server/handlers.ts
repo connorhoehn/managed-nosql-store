@@ -137,6 +137,12 @@ export interface DispatchContext {
    * backups aren't configured on this node.
    */
   backupsRegistry?: import('../backup/BackupsRegistry').BackupsRegistry;
+  /**
+   * Real local endpoint the server is bound to. Used by DescribeEndpoints
+   * to return the actual host:port instead of hardcoded `localhost:8000`.
+   * Set by HttpServer / RaftClusterServer after listen.
+   */
+  serverEndpoint?: { address: string; port: number };
 }
 
 type Handler = (store: ItemStore, body: Record<string, unknown>, capacityManager?: CapacityManager, ctx?: DispatchContext) => Promise<object>;
@@ -1271,20 +1277,30 @@ async function handleExecuteTransaction(store: ItemStore, body: Record<string, u
 }
 
 
-async function handleDescribeEndpoints(_store: ItemStore, _body: Record<string, unknown>): Promise<object> {
+async function handleDescribeEndpoints(_store: ItemStore, _body: Record<string, unknown>, _cap?: CapacityManager, ctx?: DispatchContext): Promise<object> {
+  // Prefer the actual bound endpoint when available. Falls back to
+  // localhost:8000 only when the context didn't propagate it (early
+  // callers, tests that bypass HttpServer entirely).
+  const ep = ctx?.serverEndpoint;
+  const address = ep ? `${ep.address}:${ep.port}` : 'localhost:8000';
   return {
-    Endpoints: [
-      { Address: 'localhost:8000', CachePeriodInMinutes: 1440 },
-    ],
+    Endpoints: [{ Address: address, CachePeriodInMinutes: 1440 }],
   };
 }
 
-async function handleDescribeLimits(_store: ItemStore, _body: Record<string, unknown>): Promise<object> {
+async function handleDescribeLimits(_store: ItemStore, _body: Record<string, unknown>, capacityManager?: CapacityManager): Promise<object> {
+  // AWS DescribeLimits returns the account+table provisioned-capacity
+  // ceilings. Real DDB enforces region-level limits that vary by region;
+  // for self-hosted we surface the highest per-table cap the configured
+  // CapacityManager will actually accept. Falls back to AWS defaults
+  // when no CapacityManager is wired (single-node test harness).
+  const accountMax = capacityManager?.getAccountLimit() ?? 80000;
+  const tableMax = capacityManager?.getTableLimit() ?? 40000;
   return {
-    AccountMaxReadCapacityUnits: 80000,
-    AccountMaxWriteCapacityUnits: 80000,
-    TableMaxReadCapacityUnits: 40000,
-    TableMaxWriteCapacityUnits: 40000,
+    AccountMaxReadCapacityUnits: accountMax,
+    AccountMaxWriteCapacityUnits: accountMax,
+    TableMaxReadCapacityUnits: tableMax,
+    TableMaxWriteCapacityUnits: tableMax,
   };
 }
 

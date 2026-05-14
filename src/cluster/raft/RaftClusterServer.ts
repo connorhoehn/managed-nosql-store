@@ -145,6 +145,12 @@ export class RaftClusterServer {
    * gated on `raftNode.isLeader()` so only one node per cluster ships.
    */
   private globalTablesRegistry: import('../../global-tables/GlobalTablesRegistry').GlobalTablesRegistry | undefined;
+  /**
+   * Captured after admission.start() so DescribeEndpoints returns the
+   * actual bound address. Pre-listen / not-started: undefined → handlers
+   * fall back to 'localhost:8000'.
+   */
+  private serverEndpoint: { address: string; port: number } | undefined;
 
   constructor(config: RaftClusterServerConfig) {
     this.httpPort = config.httpPort ?? 8000;
@@ -246,6 +252,15 @@ export class RaftClusterServer {
     // the ctor) so each `start()` after a `stop()` gets a fresh listener.
     this.admission = new AdmissionHttpServer(this.admissionConfig);
     await this.admission.start();
+
+    // Capture the bound endpoint so DescribeEndpoints reports the real
+    // address. `address()` returns null when the listener isn't bound
+    // (defensive — admission.start() shouldn't resolve otherwise).
+    const addr = this.admission.nodeServer.address();
+    if (addr && typeof addr === 'object') {
+      const host = addr.address === '::' || addr.address === '0.0.0.0' ? 'localhost' : addr.address;
+      this.serverEndpoint = { address: host, port: addr.port };
+    }
 
     this.started = true;
     console.log(
@@ -557,7 +572,7 @@ export class RaftClusterServer {
       case 'PutItem': {
         const store = this.raftNode.getStore();
         if (b.ConditionExpression) {
-          const result = await dispatch(store, `DynamoDB_20120810.PutItem`, body);
+          const result = await dispatch(store, `DynamoDB_20120810.PutItem`, body, this.buildDispatchCtx());
           if (result.status !== 200) return result;
         }
         const previousItem = await this.raftNode.put(b.TableName, b.Item as Item);
@@ -582,7 +597,7 @@ export class RaftClusterServer {
       case 'TransactWriteItems': {
         const store = this.raftNode.getStore();
         const target = `DynamoDB_20120810.${opName}`;
-        return await dispatch(store, target, body);
+        return await dispatch(store, target, body, this.buildDispatchCtx());
       }
 
       case 'CreateGlobalTable': {
@@ -600,9 +615,7 @@ export class RaftClusterServer {
           localRegion,
         );
         // Read back the description from the (now-applied) local registry.
-        return await dispatch(this.raftNode.getStore(), `DynamoDB_20120810.DescribeGlobalTable`, body, {
-          globalTablesRegistry: this.globalTablesRegistry,
-        });
+        return await dispatch(this.raftNode.getStore(), `DynamoDB_20120810.DescribeGlobalTable`, body, this.buildDispatchCtx());
       }
 
       case 'UpdateGlobalTable': {
@@ -620,9 +633,7 @@ export class RaftClusterServer {
             await this.raftNode.removeGlobalTableReplica(b2.GlobalTableName, u.Delete.RegionName);
           }
         }
-        return await dispatch(this.raftNode.getStore(), `DynamoDB_20120810.DescribeGlobalTable`, body, {
-          globalTablesRegistry: this.globalTablesRegistry,
-        });
+        return await dispatch(this.raftNode.getStore(), `DynamoDB_20120810.DescribeGlobalTable`, body, this.buildDispatchCtx());
       }
 
       case 'UpdateGlobalTableSettings': {
@@ -630,9 +641,7 @@ export class RaftClusterServer {
         // billing plane). Still routed here so cluster nodes see a
         // consistent ack pattern; the registry's UpdateGlobalTableSettings
         // handler echoes the current settings shape.
-        return await dispatch(this.raftNode.getStore(), `DynamoDB_20120810.UpdateGlobalTableSettings`, body, {
-          globalTablesRegistry: this.globalTablesRegistry,
-        });
+        return await dispatch(this.raftNode.getStore(), `DynamoDB_20120810.UpdateGlobalTableSettings`, body, this.buildDispatchCtx());
       }
 
       default:
@@ -665,12 +674,23 @@ export class RaftClusterServer {
     }
 
     const target = `DynamoDB_20120810.${opName}`;
-    // Pass the global-tables registry through so DescribeGlobalTable /
-    // ListGlobalTables / DescribeGlobalTableSettings can serve from the
-    // Raft-coordinated local view.
-    const result = await dispatch(store, target, body, {
-      globalTablesRegistry: this.globalTablesRegistry,
-    });
+    // Pass the global-tables registry + bound endpoint through so
+    // DescribeGlobalTable / ListGlobalTables / DescribeGlobalTableSettings /
+    // DescribeEndpoints serve from the Raft-coordinated local view.
+    const result = await dispatch(store, target, body, this.buildDispatchCtx());
     res.json(result.status, result.body, baseHeaders);
+  }
+
+  /**
+   * Build the DispatchContext for handler calls. Includes the global-tables
+   * registry and the bound server endpoint (when started). Recreated each
+   * call so the endpoint reflects the current bind even if the server was
+   * restarted on a new port.
+   */
+  private buildDispatchCtx(): import('../../server/handlers').DispatchContext {
+    return {
+      globalTablesRegistry: this.globalTablesRegistry,
+      serverEndpoint: this.serverEndpoint,
+    };
   }
 }
