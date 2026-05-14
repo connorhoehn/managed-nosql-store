@@ -657,6 +657,23 @@ export class RaftClusterServer {
       return this.handleBackupPrune(res);
     }
 
+    // Backup record import: leader-only admin endpoint for disaster recovery.
+    // Registers a pre-existing backup record (whose snapshot file has already
+    // been copied to BACKUP_DIR) into the new cluster's BackupsRegistry via
+    // a Raft proposal so every node converges. Used in Path A DR procedure
+    // when bootstrapping a fresh cluster from survived backup files.
+    if (req.method === 'POST' && req.url === '/backup/import') {
+      if (this.adminToken) {
+        const got = (req.headers['authorization'] || '').toString();
+        const expected = `Bearer ${this.adminToken}`;
+        if (!safeCompare(got, expected)) {
+          res.json(401, { __type: 'AccessDeniedException', message: 'Unauthorized' }, { 'Content-Type': DDB_CT });
+          return;
+        }
+      }
+      return this.handleBackupImport(req, res);
+    }
+
     // Snapshot fetch: peer-pull fallback for restore on a node that missed
     // the push (e.g. was offline during CreateBackup).
     const fetchMatch = req.method === 'GET' && req.url?.match(/^\/backup\/snapshot\/([^/]+)$/);
@@ -1504,6 +1521,137 @@ export class RaftClusterServer {
       }
     }
     return arns.length;
+  }
+
+  /**
+   * Handle POST /backup/import — disaster recovery: register a pre-existing
+   * backup record into the cluster's BackupsRegistry via Raft consensus.
+   *
+   * The snapshot file must already exist in this node's BACKUP_DIR (i.e. the
+   * operator copied the survived .json.gz and .meta.json files before calling
+   * this endpoint). This endpoint only registers the *record* so every node
+   * in the new cluster knows about the backup ARN. The snapshot file itself
+   * is pushed to peers after the record is committed (best-effort).
+   *
+   * Request body:
+   *   { backupArn, snapshotId, tableName, itemCount, backupSizeBytes,
+   *     backupName?, creationDateTime? }
+   *
+   * Response: 200 { imported: true, backupArn } or 4xx on error.
+   *
+   * Leader-only — returns 503 NotLeaderException on followers.
+   */
+  private async handleBackupImport(req: AdmissionRequest, res: AdmissionResponse): Promise<void> {
+    if (!this.raftNode.isLeader()) {
+      res.json(503, {
+        __type: 'NotLeaderException',
+        message: `Backup import must be sent to the leader. Current leader: ${this.raftNode.getLeaderId() ?? 'unknown'}`,
+        leader: this.raftNode.getLeaderId(),
+      }, { 'Content-Type': DDB_CT });
+      return;
+    }
+    if (!this.backupsRegistry) {
+      res.json(400, { __type: 'ResourceNotFoundException', message: 'Backups are not enabled on this node' }, { 'Content-Type': DDB_CT });
+      return;
+    }
+
+    // Read request body.
+    let raw: string;
+    if (req.body) {
+      raw = req.body;
+    } else {
+      raw = await new Promise<string>((resolve, reject) => {
+        const chunks: Buffer[] = [];
+        (req as unknown as NodeJS.ReadableStream).on('data', (c: Buffer) => chunks.push(c));
+        (req as unknown as NodeJS.ReadableStream).on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+        (req as unknown as NodeJS.ReadableStream).on('error', reject);
+      });
+    }
+
+    let body: {
+      backupArn?: string;
+      snapshotId?: string;
+      tableName?: string;
+      itemCount?: number;
+      backupSizeBytes?: number;
+      backupName?: string;
+      creationDateTime?: number;
+    };
+    try {
+      body = JSON.parse(raw);
+    } catch {
+      res.json(400, { __type: 'SerializationException', message: 'Invalid JSON body' }, { 'Content-Type': DDB_CT });
+      return;
+    }
+
+    const { backupArn, snapshotId, tableName, itemCount, backupSizeBytes } = body;
+    if (!backupArn || typeof backupArn !== 'string') {
+      res.json(400, { __type: 'ValidationException', message: '`backupArn` (string) is required' }, { 'Content-Type': DDB_CT });
+      return;
+    }
+    if (!snapshotId || typeof snapshotId !== 'string') {
+      res.json(400, { __type: 'ValidationException', message: '`snapshotId` (string) is required' }, { 'Content-Type': DDB_CT });
+      return;
+    }
+    if (!tableName || typeof tableName !== 'string') {
+      res.json(400, { __type: 'ValidationException', message: '`tableName` (string) is required' }, { 'Content-Type': DDB_CT });
+      return;
+    }
+    if (typeof itemCount !== 'number') {
+      res.json(400, { __type: 'ValidationException', message: '`itemCount` (number) is required' }, { 'Content-Type': DDB_CT });
+      return;
+    }
+    if (typeof backupSizeBytes !== 'number') {
+      res.json(400, { __type: 'ValidationException', message: '`backupSizeBytes` (number) is required' }, { 'Content-Type': DDB_CT });
+      return;
+    }
+
+    // Snapshot file must be present on this node's disk so that
+    // RestoreTableFromBackup can read it after the record is registered.
+    const snapMgr = (this.backupsRegistry as any).snapshotManager as import('../../backup/SnapshotManager').SnapshotManager | undefined;
+    if (snapMgr && !snapMgr.snapshotExists(snapshotId)) {
+      res.json(400, {
+        __type: 'ResourceNotFoundException',
+        message: `Snapshot file for snapshotId "${snapshotId}" not found in BACKUP_DIR. ` +
+          'Copy the .json.gz (and .meta.json) files to the leader\'s snapshot directory before importing.',
+      }, { 'Content-Type': DDB_CT });
+      return;
+    }
+
+    // Extract backupId from the ARN (last path segment after /backup/).
+    const backupIdMatch = backupArn.match(/\/backup\/(.+)$/);
+    const backupId = backupIdMatch ? backupIdMatch[1] : `imported-${Date.now()}`;
+
+    const creationDateTime = typeof body.creationDateTime === 'number' ? body.creationDateTime : Date.now();
+    const backupName = typeof body.backupName === 'string' ? body.backupName : `imported-${snapshotId}`;
+
+    try {
+      await this.raftNode.proposeBackupRecorded({
+        type: 'create-backup',
+        backupId,
+        backupArn,
+        backupName,
+        tableName,
+        creationDateTime,
+        backupSizeBytes,
+        itemCount,
+        status: 'AVAILABLE',
+        backupType: 'USER',
+        snapshotId,
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      process.stderr.write(`[BackupImport] propose failed: ${msg}\n`);
+      res.json(500, { __type: 'InternalServerError', message: 'Failed to propose backup record' }, { 'Content-Type': DDB_CT });
+      return;
+    }
+
+    // Best-effort push to peers so they can also serve RestoreTableFromBackup.
+    this.pushSnapshotToPeers(backupArn, snapshotId).catch(err => {
+      process.stderr.write(`[BackupImport] snapshot push failed: ${err instanceof Error ? err.message : String(err)}\n`);
+    });
+
+    res.json(200, { imported: true, backupArn });
   }
 
   /** Handle POST /backup/prune — manual trigger for the retention sweeper. */
