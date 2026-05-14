@@ -23,7 +23,14 @@
     "shadow:vnl-ads": "tsx test/shadow/run-vnl-ads.ts",
     "bench:memory": "NODE_OPTIONS=--expose-gc npx -y tsx bench/memory-baseline.ts",
     "bench": "tsx src/bench/index.ts",
-    "bench:compare": "tsx src/bench/compare.ts"
+    "bench:compare": "tsx src/bench/compare.ts",
+    "scale:sustained": "SCALE_TEST=1 vitest run test/scale/sustained.test.ts",
+    "scale:leader-churn": "SCALE_TEST=1 vitest run test/scale/leader-churn.test.ts",
+    "scale:disk-pressure": "SCALE_TEST=1 vitest run test/scale/disk-pressure.test.ts",
+    "scale:membership": "SCALE_TEST=1 vitest run test/scale/membership-under-load.test.ts",
+    "scale:backup-retention": "SCALE_TEST=1 vitest run test/scale/backup-retention-stress.test.ts",
+    "scale:memory": "SCALE_TEST=1 vitest run test/scale/memory-profile.test.ts",
+    "scale:all": "SCALE_TEST=1 vitest run test/scale/"
   },
   "dependencies": {
     "@opentelemetry/api": "^1.9.1",
