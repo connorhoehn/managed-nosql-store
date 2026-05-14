@@ -18,6 +18,7 @@
  */
 
 import { HttpServer } from './server/HttpServer';
+import { initTracing } from './observability/tracing';
 
 // ─── Process-level resilience guards ──────────────────────────────────────
 //
@@ -69,6 +70,11 @@ if (host === '0.0.0.0') {
 }
 
 async function main() {
+  // Initialise OTEL tracing before binding any sockets. Opt-in via
+  // OTEL_TRACING_ENABLED=1 — defaults to no-op so prod deployments that
+  // haven't set up a collector yet are unaffected.
+  initTracing();
+
   if (nodeId) {
     // ─── Clustered mode: Raft consensus ───────────────────────────────────
     const { RaftClusterServer } = await import('./cluster/raft/RaftClusterServer');

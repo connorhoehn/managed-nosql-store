@@ -41,6 +41,20 @@ import {
 import { executeStatement, batchExecuteStatement, executeTransaction } from '../operations/partiql';
 import { CrossPartitionTransactionCoordinator } from '../cluster/CrossPartitionTransaction';
 import { currentTraceId } from './trace';
+import { trace, SpanStatusCode } from '@opentelemetry/api';
+import { SEMATTRS_DB_SYSTEM, SEMATTRS_HTTP_STATUS_CODE, ATTR_DB_OPERATION_BATCH_SIZE } from '@opentelemetry/semantic-conventions';
+
+// Intentionally NOT module-level: calling trace.getTracer() lazily inside
+// dispatch() ensures we route through the OTEL global-symbol lookup on every
+// call, which picks up any provider registered after this module was first
+// loaded (e.g., a test-installed in-memory provider or the production SDK
+// initialized in main.ts). A module-level constant would capture a
+// ProxyTracer tied to whichever module-instance of @opentelemetry/api
+// loaded handlers.ts — which in Vitest worker threads is a different
+// instance from the one the test registers its provider on.
+function _getTracer() {
+  return trace.getTracer('managed-nosql-store', '0.6.0');
+}
 
 // ─── Operation Timeout ─────────────────────────────────────────────────────────
 
@@ -1728,16 +1742,62 @@ export async function dispatch(store: ItemStore, target: string, body: Record<st
     ? TRANSACTION_TIMEOUT_MS
     : DEFAULT_TIMEOUT_MS;
 
-  try {
-    const result = await withOperationTimeout(
-      handler(store, body, capacityManager, ctx),
-      timeoutMs,
-    );
-    return { status: 200, body: result };
-  } catch (err) {
-    if (err instanceof OperationTimeoutError) {
-      return { status: 400, body: { __type: 'RequestTimeoutException', message: 'Request timed out' } };
+  // Start an OTEL span for this DynamoDB operation.
+  // When tracing is disabled the tracer is a no-op and this block adds
+  // negligible overhead — the no-op span is never exported.
+  return _getTracer().startActiveSpan(`dynamodb.${opName}`, async (span) => {
+    // Semantic conventions: db.system identifies the backend type.
+    span.setAttribute(SEMATTRS_DB_SYSTEM, 'dynamodb');
+    span.setAttribute('dynamodb.operation', opName);
+    // body.TableName is present on most (but not all) DDB operations.
+    const tableName = typeof body['TableName'] === 'string' ? body['TableName'] : '';
+    if (tableName) {
+      span.setAttribute('dynamodb.table_name', tableName);
+      span.setAttribute('db.name', tableName);
     }
-    return mapError(err);
-  }
+    // Batch operations: emit the request count for quick triage of large batches.
+    if (opName === 'BatchGetItem') {
+      const requestItems = body['RequestItems'];
+      if (requestItems && typeof requestItems === 'object') {
+        const batchSize = Object.values(requestItems as Record<string, { Keys?: unknown[] }>)
+          .reduce((sum, v) => sum + (Array.isArray(v?.Keys) ? v.Keys.length : 0), 0);
+        if (batchSize > 0) span.setAttribute(ATTR_DB_OPERATION_BATCH_SIZE, batchSize);
+      }
+    } else if (opName === 'BatchWriteItem') {
+      const requestItems = body['RequestItems'];
+      if (requestItems && typeof requestItems === 'object') {
+        const batchSize = Object.values(requestItems as Record<string, unknown[]>)
+          .reduce((sum, v) => sum + (Array.isArray(v) ? v.length : 0), 0);
+        if (batchSize > 0) span.setAttribute(ATTR_DB_OPERATION_BATCH_SIZE, batchSize);
+      }
+    } else if ((opName === 'TransactWriteItems' || opName === 'TransactGetItems')) {
+      const items = body['TransactItems'];
+      if (Array.isArray(items)) span.setAttribute(ATTR_DB_OPERATION_BATCH_SIZE, items.length);
+    }
+
+    try {
+      const result = await withOperationTimeout(
+        handler(store, body, capacityManager, ctx),
+        timeoutMs,
+      );
+      span.setAttribute(SEMATTRS_HTTP_STATUS_CODE, 200);
+      span.end();
+      return { status: 200, body: result };
+    } catch (err) {
+      if (err instanceof OperationTimeoutError) {
+        span.setAttribute(SEMATTRS_HTTP_STATUS_CODE, 400);
+        span.setStatus({ code: SpanStatusCode.ERROR, message: 'Request timed out' });
+        span.end();
+        return { status: 400, body: { __type: 'RequestTimeoutException', message: 'Request timed out' } };
+      }
+      const mapped = mapError(err);
+      span.setAttribute(SEMATTRS_HTTP_STATUS_CODE, mapped.status);
+      if (mapped.status >= 400) {
+        span.recordException(err instanceof Error ? err : new Error(String(err)));
+        span.setStatus({ code: SpanStatusCode.ERROR });
+      }
+      span.end();
+      return mapped;
+    }
+  });
 }
