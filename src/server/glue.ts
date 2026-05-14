@@ -23,6 +23,12 @@
  */
 
 import {
+  AdmissionRejectionError,
+  BodyTooLargeError,
+  ReadTimeoutError,
+  ThrottledError,
+} from 'distributed-core';
+import {
   ConditionalCheckFailedException,
   ResourceNotFoundException,
   ResourceInUseException,
@@ -159,11 +165,40 @@ function parseNonNegative(s: string | undefined, fallback: number): number {
  * Map an unhandled handler error into the DDB-shaped error envelope used by
  * the AWS SDK. Wired into AdmissionHttpServer via `errorMapper`. Mirrors the
  * legacy `mapError` in `handlers.ts` for handler-level errors.
+ *
+ * Transport-level rejections (BodyTooLarge / ReadTimeout / Throttled) are
+ * fired by distributed-core's `AdmissionHttpServer` BEFORE the handler runs
+ * and routed through this same `errorMapper` (see AdmissionHttpServer
+ * `mapTransportRejection`). When a caller registers a mapper, the upstream
+ * defaults are NOT used — the mapper is fully responsible for producing
+ * the wire envelope. So we MUST preserve the documented 413/408/429 shape
+ * here, otherwise oversized / slow-drip / overloaded requests collapse to
+ * the generic 500 + `InternalServerError` envelope (the bug this code
+ * fixes — see test/request-body-limits.test.ts).
+ *
+ * The shapes returned here match `AdmissionHttpServer`'s upstream defaults
+ * verbatim — `{ error: 'PayloadTooLarge' | 'RequestTimeout' | 'Throttled',
+ * message }`. AWS SDK retry middleware keys on HTTP status, not body
+ * `__type`, for these transport-level rejections.
  */
 export function ddbErrorEnvelope(err: Error): { status: number; body: object } {
-  // Transport-level rejections (BodyTooLarge / ReadTimeout / Throttled) are
-  // handled by `AdmissionHttpServer` directly and never reach this mapper.
-  // If an upstream version surfaces them again, match on `err.name` here.
+  // Transport rejections from `AdmissionHttpServer`. Preserve the upstream
+  // 413 / 408 / 429 envelopes; collapsing these to generic 500 is the bug.
+  if (err instanceof BodyTooLargeError) {
+    return { status: 413, body: { error: 'PayloadTooLarge', message: err.message } };
+  }
+  if (err instanceof ReadTimeoutError) {
+    return { status: 408, body: { error: 'RequestTimeout', message: err.message } };
+  }
+  if (err instanceof ThrottledError) {
+    return { status: 429, body: { error: 'Throttled', message: err.message } };
+  }
+  // Future transport-rejection kinds added upstream: surface a generic 4xx
+  // mapping using the rejection's own message rather than falling through
+  // to the handler-error 500 path.
+  if (err instanceof AdmissionRejectionError) {
+    return { status: 400, body: { error: err.name || 'AdmissionRejection', message: err.message } };
+  }
   if (err instanceof ProvisionedThroughputExceededException) {
     return { status: 400, body: { __type: 'ProvisionedThroughputExceededException', message: err.message } };
   }
