@@ -10,6 +10,32 @@
  *   - blockNetwork            — docker network disconnect to simulate partition.
  *   - unblockNetwork          — docker network connect to heal partition.
  *   - findClusterNetwork      — resolve the compose-prefixed network name.
+ *
+ * ─── Structured Progress / Heartbeat Contract ───────────────────────────────
+ *
+ * Two helpers emit structured JSONL lines so a long Docker stress run can be
+ * monitored in real time without waiting for vitest to finish:
+ *
+ *   progress(test, phase, data?)
+ *     Appends one JSON line to BOTH:
+ *       • process.stdout   (vitest console captures it)
+ *       • /tmp/mns-stress-status.jsonl  (append-only; safe across parallel suites)
+ *     Line shape: {"t":<ms>,"test":"<name>","phase":"<phase>","elapsedMs":<ms>,...data}
+ *     elapsedMs is relative to the first progress() call for that test name.
+ *
+ *     To tail in real time:
+ *       tail -F /tmp/mns-stress-status.jsonl | jq -c
+ *
+ *   startHeartbeat(test, reason, intervalMs?)
+ *     Emits progress(test, 'heartbeat', {reason}) every intervalMs (default 15 000 ms).
+ *     Returns a cancel function — call it when the wait is over.
+ *     Use inside long waits (>30 s) so an observer sees "still alive" ticks.
+ *
+ * A per-test summary is written to /tmp/mns-stress-summary.json when each test
+ * file exits (via afterAll or process 'exit'). Format:
+ *   { "<testName>": { phases: [...], outcome: "pass"|"fail"|"incomplete", totalMs: N } }
+ * The write is best-effort — failure does not fail the test.
+ * ────────────────────────────────────────────────────────────────────────────
  */
 import { execSync } from 'child_process';
 import * as fs from 'fs';
@@ -39,6 +65,117 @@ export interface ClusterStatus {
   leader: string | null;
   term: number;
 }
+
+// ---------------------------------------------------------------------------
+// Progress / heartbeat helpers
+// ---------------------------------------------------------------------------
+
+/** Path of the live-tail status file. One JSONL line per phase event. */
+const STATUS_FILE = '/tmp/mns-stress-status.jsonl';
+
+/** Path of the per-test outcome summary. Written on process exit or afterAll. */
+const SUMMARY_FILE = '/tmp/mns-stress-summary.json';
+
+// Track the first progress() timestamp per test so elapsedMs is relative.
+const _testStartTimes = new Map<string, number>();
+
+// Accumulate recorded phases in memory for the summary writer.
+interface PhaseRecord {
+  phase: string;
+  t: number;
+  elapsedMs: number;
+  data?: Record<string, unknown>;
+}
+const _testPhases = new Map<string, PhaseRecord[]>();
+const _testOutcomes = new Map<string, 'pass' | 'fail' | 'incomplete'>();
+
+/**
+ * Emit a structured progress event for a running test.
+ *
+ * Writes sync (fs.appendFileSync) — tiny, sub-millisecond cost even on slow
+ * disks. Callers should NOT call this in tight inner loops.
+ */
+export function progress(
+  test: string,
+  phase: string,
+  data?: Record<string, unknown>,
+): void {
+  const now = Date.now();
+  if (!_testStartTimes.has(test)) {
+    _testStartTimes.set(test, now);
+  }
+  const elapsedMs = now - _testStartTimes.get(test)!;
+
+  const record: PhaseRecord = { phase, t: now, elapsedMs, ...(data ? { data } : {}) };
+  const phases = _testPhases.get(test) ?? [];
+  phases.push(record);
+  _testPhases.set(test, phases);
+  _testOutcomes.set(test, 'incomplete'); // upgraded to pass/fail by markOutcome
+
+  const line = JSON.stringify({ t: now, test, phase, elapsedMs, ...data });
+
+  // Write to stdout so vitest captures it alongside test output.
+  process.stdout.write(line + '\n');
+
+  // Append to the live-tail file; ignore errors (e.g. /tmp not writable in CI).
+  try {
+    fs.appendFileSync(STATUS_FILE, line + '\n');
+  } catch { /* best-effort */ }
+}
+
+/**
+ * Start an interval heartbeat for a long-running wait.
+ * Returns a cancel function — call it when the wait completes.
+ *
+ * @param test       — test name (same string passed to progress())
+ * @param reason     — human-readable description of what we're waiting for
+ * @param intervalMs — how often to emit; default 15 000 ms
+ */
+export function startHeartbeat(
+  test: string,
+  reason: string,
+  intervalMs = 15_000,
+): () => void {
+  const id = setInterval(() => {
+    progress(test, 'heartbeat', { reason });
+  }, intervalMs);
+  return () => clearInterval(id);
+}
+
+/**
+ * Mark a test as passed or failed in the in-memory outcome map.
+ * Called from afterAll hooks in each stress test file.
+ */
+export function markOutcome(test: string, outcome: 'pass' | 'fail'): void {
+  _testOutcomes.set(test, outcome);
+}
+
+/**
+ * Write /tmp/mns-stress-summary.json (merge-style, best-effort).
+ * Call from afterAll or register once via process.on('exit').
+ */
+export function writeSummary(): void {
+  try {
+    let existing: Record<string, unknown> = {};
+    try {
+      existing = JSON.parse(fs.readFileSync(SUMMARY_FILE, 'utf8'));
+    } catch { /* file missing or corrupt — start fresh */ }
+
+    for (const [testName, phases] of _testPhases) {
+      const outcome = _testOutcomes.get(testName) ?? 'incomplete';
+      const totalMs = phases.length > 0
+        ? phases[phases.length - 1].elapsedMs
+        : 0;
+      existing[testName] = { phases, outcome, totalMs };
+    }
+
+    fs.writeFileSync(SUMMARY_FILE, JSON.stringify(existing, null, 2));
+  } catch { /* best-effort */ }
+}
+
+// Register a low-priority exit hook so the summary is written even if the
+// test author forgets to call writeSummary() from afterAll.
+process.on('exit', writeSummary);
 
 // ---------------------------------------------------------------------------
 // Helpers to derive port/name lists from a config

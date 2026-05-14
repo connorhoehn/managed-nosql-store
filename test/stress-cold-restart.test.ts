@@ -29,7 +29,13 @@ import {
   createComposeYaml,
   nodeNames,
   nodePorts,
+  progress,
+  startHeartbeat,
+  markOutcome,
+  writeSummary,
 } from './fixtures/cluster';
+
+const TEST = 'cold-restart';
 
 const STRESS = process.env['STRESS_TEST'] === '1';
 const NODE_COUNT = parseInt(process.env['CLUSTER_SIZE'] ?? '3', 10);
@@ -260,6 +266,7 @@ const TIMEOUT = 180_000;
 
 describe.skipIf(!STRESS)(`cold-restart durability — fsync end-to-end (${NODE_COUNT}-node)`, () => {
   beforeAll(async () => {
+    progress(TEST, 'setup-start');
     if (!imageExists(IMAGE)) {
       console.log(`Building ${IMAGE} (cold cache, ~30s+)...`);
       execSync(`docker build -t ${IMAGE} .`, { stdio: 'inherit' });
@@ -271,8 +278,12 @@ describe.skipIf(!STRESS)(`cold-restart durability — fsync end-to-end (${NODE_C
     try { compose('down -v'); } catch { /* nothing to clean */ }
     console.log('Bringing up cluster...');
     compose('up -d');
+    progress(TEST, 'cluster-up');
     console.log('Waiting for stable leader...');
+    const cancelHb = startHeartbeat(TEST, 'waiting for initial stable leader');
     const leaderPort = await waitForStableLeader(60_000);
+    cancelHb();
+    progress(TEST, 'leader-elected', { leaderPort });
     console.log(`Initial stable leader on port ${leaderPort}`);
     // Extra settle window: even after a "stable" leader probe passes,
     // distributed-core's first proposal after election can hit
@@ -282,11 +293,14 @@ describe.skipIf(!STRESS)(`cold-restart durability — fsync end-to-end (${NODE_C
   }, TIMEOUT);
 
   afterAll(async () => {
+    progress(TEST, 'teardown');
+    writeSummary();
     console.log('Final teardown (down -v)...');
     try { compose('down -v'); } catch (e) { console.error('teardown error:', e); }
   }, TIMEOUT);
 
   it('clean cold restart preserves all 1000 committed writes', async () => {
+    progress(TEST, 'test-start', { variant: 'clean-restart' });
     const leaderPort = await waitForStableLeader(30_000);
 
     const TABLE = 'cold1';
@@ -309,6 +323,7 @@ describe.skipIf(!STRESS)(`cold-restart durability — fsync end-to-end (${NODE_C
       acked++;
     }
     expect(acked).toBe(N);
+    progress(TEST, 'writes-acknowledged', { count: acked, variant: 'clean-restart' });
 
     // Sanity read before restart.
     const sanity = await getItemWithRetry(leaderPort, TABLE, 'key-0');
@@ -319,12 +334,16 @@ describe.skipIf(!STRESS)(`cold-restart durability — fsync end-to-end (${NODE_C
     // Give replication a beat to settle (this is the "clean" variant).
     await new Promise(r => setTimeout(r, 2000));
 
+    progress(TEST, 'cold-restart', { variant: 'clean-restart' });
     console.log('Cold restart (preserving volumes)...');
     const t0 = Date.now();
     compose('down'); // NO -v — keep Raft logs & snapshots on disk
     compose('up -d');
+    const cancelRestartHb = startHeartbeat(TEST, 'waiting for leader re-election after clean cold restart');
     const newLeaderPort = await waitForStableLeader(60_000);
+    cancelRestartHb();
     const recoveryMs = Date.now() - t0;
+    progress(TEST, 'leader-elected', { leaderPort: newLeaderPort, recoveryMs, variant: 'clean-restart' });
     console.log(`Leader re-elected after restart in ${recoveryMs}ms on port ${newLeaderPort}`);
 
     // All three nodes healthy.
@@ -345,11 +364,15 @@ describe.skipIf(!STRESS)(`cold-restart durability — fsync end-to-end (${NODE_C
         }
       }
     }
+    progress(TEST, 'verify-durability', { variant: 'clean-restart', lost, checked: N });
     if (lost > 0) console.error(`Lost ${lost}/${N} items. First losses:`, losses);
     expect(lost).toBe(0);
+    progress(TEST, 'done', { variant: 'clean-restart' });
+    markOutcome(TEST, 'pass');
   }, TIMEOUT);
 
   it('immediate cold restart (no settle) preserves all 1000 writes', async () => {
+    progress(TEST, 'test-start', { variant: 'immediate-restart' });
     const leaderPort = await waitForStableLeader(30_000);
 
     const TABLE = 'cold2';
@@ -372,15 +395,20 @@ describe.skipIf(!STRESS)(`cold-restart durability — fsync end-to-end (${NODE_C
       acked++;
     }
     expect(acked).toBe(N);
+    progress(TEST, 'writes-acknowledged', { count: acked, variant: 'immediate-restart' });
 
     // NO sleep — this is the fsync stress: writes were acked microseconds ago
     // and we yank the cluster. Anything in page cache only would vanish.
+    progress(TEST, 'cold-restart', { variant: 'immediate-restart' });
     console.log('Immediate cold restart (no settle)...');
     const t0 = Date.now();
     compose('down');
     compose('up -d');
+    const cancelRestartHb2 = startHeartbeat(TEST, 'waiting for leader re-election after immediate cold restart');
     const newLeaderPort = await waitForStableLeader(60_000);
+    cancelRestartHb2();
     const recoveryMs = Date.now() - t0;
+    progress(TEST, 'leader-elected', { leaderPort: newLeaderPort, recoveryMs, variant: 'immediate-restart' });
     console.log(`Leader re-elected after immediate restart in ${recoveryMs}ms on port ${newLeaderPort}`);
 
     // Diagnostic: does the table itself still exist? If not, this is a
@@ -408,8 +436,11 @@ describe.skipIf(!STRESS)(`cold-restart durability — fsync end-to-end (${NODE_C
         }
       }
     }
+    progress(TEST, 'verify-durability', { variant: 'immediate-restart', lost, checked: N });
     if (lost > 0) console.error(`Lost ${lost}/${N} items after immediate restart. First losses:`, losses);
     expect(lost).toBe(0);
+    progress(TEST, 'done', { variant: 'immediate-restart' });
+    markOutcome(TEST, 'pass');
   }, TIMEOUT);
 
   // NOTE: snapshot threshold is hardcoded to 10000 in

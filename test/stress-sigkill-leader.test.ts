@@ -34,7 +34,13 @@ import {
   getStatus as fixtureGetStatus,
   findLeaderPort as fixtureFindLeaderPort,
   waitForLeader as fixtureWaitForLeader,
+  progress,
+  startHeartbeat,
+  markOutcome,
+  writeSummary,
 } from './fixtures/cluster';
+
+const TEST = 'sigkill-leader';
 
 const STRESS = process.env['STRESS_TEST'] === '1';
 const NODE_COUNT = parseInt(process.env['CLUSTER_SIZE'] ?? '3', 10);
@@ -166,6 +172,7 @@ let newLeaderElectedAt = 0;
 
 describe.skipIf(!STRESS)('SIGKILL leader — fsync / drain bypass stress', () => {
   beforeAll(async () => {
+    progress(TEST, 'setup-start');
     console.log('[sigkill] Building image (cached if unchanged)...');
     try {
       execSync(`docker image inspect ${IMAGE}`, { stdio: 'ignore' });
@@ -176,17 +183,24 @@ describe.skipIf(!STRESS)('SIGKILL leader — fsync / drain bypass stress', () =>
     try { compose('down -v'); } catch { /* nothing to clean */ }
     console.log('[sigkill] Bringing up cluster...');
     compose('up -d');
+    progress(TEST, 'cluster-up');
     console.log('[sigkill] Waiting for leader election...');
+    const cancelHb = startHeartbeat(TEST, 'waiting for initial leader election');
     const leaderPort = await waitForLeader(60_000);
+    cancelHb();
+    progress(TEST, 'leader-elected', { leaderPort });
     console.log(`[sigkill] Initial leader on port ${leaderPort}`);
   }, TIMEOUT);
 
   afterAll(async () => {
+    progress(TEST, 'teardown');
+    writeSummary();
     console.log('[sigkill] Tearing down cluster...');
     try { compose('down -v'); } catch (e) { console.error('teardown error:', e); }
   }, TIMEOUT);
 
   it('SIGKILL leader mid-load — acked writes survive, survivors stay up', async () => {
+    progress(TEST, 'test-start', { test: 'sigkill-mid-load' });
     const leaderPort = await waitForLeader(30_000);
 
     // Create the table on the current leader.
@@ -196,6 +210,7 @@ describe.skipIf(!STRESS)('SIGKILL leader — fsync / drain bypass stress', () =>
       AttributeDefinitions: [{ AttributeName: 'pk', AttributeType: 'S' }],
     });
     expect(cr.status).toBe(200);
+    progress(TEST, 'table-created', { table: 'sigkill' });
     // Let CreateTable replicate.
     await new Promise(r => setTimeout(r, 1000));
 
@@ -309,6 +324,7 @@ describe.skipIf(!STRESS)('SIGKILL leader — fsync / drain bypass stress', () =>
       killedContainer = currentLeaderId;
       console.log(`[sigkill] t=${Date.now() - start}ms — SIGKILL leader ${currentLeaderId}`);
       killTimestamp = Date.now();
+      progress(TEST, 'sigkill', { nodeId: currentLeaderId });
       execSync(`docker kill --signal=SIGKILL ${currentLeaderId}`, { stdio: 'inherit' });
       killed = true;
 
@@ -320,7 +336,9 @@ describe.skipIf(!STRESS)('SIGKILL leader — fsync / drain bypass stress', () =>
             const s = await getStatus(port);
             if (s.role === 'leader' && s.nodeId !== currentLeaderId) {
               newLeaderElectedAt = Date.now();
-              console.log(`[sigkill] New leader elected: ${s.nodeId} on port ${port} (took ${newLeaderElectedAt - killTimestamp}ms)`);
+              const electionMs = newLeaderElectedAt - killTimestamp;
+              progress(TEST, 'leader-elected', { nodeId: s.nodeId, port, electionMs });
+              console.log(`[sigkill] New leader elected: ${s.nodeId} on port ${port} (took ${electionMs}ms)`);
               return;
             }
           } catch { /* expected for killed node */ }
@@ -332,6 +350,8 @@ describe.skipIf(!STRESS)('SIGKILL leader — fsync / drain bypass stress', () =>
 
     await Promise.all([...workers, killer]);
     stop = true;
+
+    progress(TEST, 'writes-acknowledged', { count: ackedWrites.size, errors: writerErrors.length });
 
     expect(killed, 'killer never sent SIGKILL — could not identify a leader to kill').toBe(true);
     expect(killedContainer, 'killedContainer not recorded').not.toBeNull();
@@ -351,7 +371,9 @@ describe.skipIf(!STRESS)('SIGKILL leader — fsync / drain bypass stress', () =>
     // capture diagnostic info on the survivors before throwing — the
     // failure itself is a finding worth reporting.
     try {
+      const cancelStabilize = startHeartbeat(TEST, 'waiting for post-kill leader to stabilize');
       await waitForLeader(30_000);
+      cancelStabilize();
     } catch (e) {
       console.error('[sigkill] Post-kill leader never stabilized!');
       for (const c of CONTAINERS) {
@@ -436,6 +458,7 @@ describe.skipIf(!STRESS)('SIGKILL leader — fsync / drain bypass stress', () =>
         }
       }
     }
+    progress(TEST, 'verify-durability', { checked, missing: missing.length, mismatched: valueMismatch.length });
     console.log(`[sigkill] Read-back: checked=${checked} missing=${missing.length} mismatched=${valueMismatch.length}`);
     if (missing.length > 0) console.log('[sigkill] first 5 missing keys:', missing.slice(0, 5));
     if (valueMismatch.length > 0) console.log('[sigkill] first 5 mismatches:', valueMismatch.slice(0, 5));
@@ -480,6 +503,8 @@ describe.skipIf(!STRESS)('SIGKILL leader — fsync / drain bypass stress', () =>
       console.log('[sigkill] unhandled-error lines:', offendingLines.slice(0, 10));
     }
     expect(offendingLines).toEqual([]);
+    progress(TEST, 'done', { test: 'sigkill-mid-load' });
+    markOutcome(TEST, 'pass');
   }, TIMEOUT);
 
   it('killed node rejoins and catches up to survivor state on sampled keys', async () => {
@@ -491,6 +516,7 @@ describe.skipIf(!STRESS)('SIGKILL leader — fsync / drain bypass stress', () =>
       return;
     }
 
+    progress(TEST, 'recover', { nodeId: killedContainer });
     console.log(`[sigkill] Restarting killed node ${killedContainer}...`);
     // docker start can race with the daemon's reaping of the killed
     // container's state — retry briefly.
@@ -516,6 +542,7 @@ describe.skipIf(!STRESS)('SIGKILL leader — fsync / drain bypass stress', () =>
     const killedIdx = CONTAINERS.indexOf(killedContainer);
     const restartedPort = PORTS[killedIdx];
     let rejoined = false;
+    const cancelRejoinHb = startHeartbeat(TEST, `waiting for ${killedContainer} to rejoin`);
     let lastObserved: { reachable: boolean; status?: ClusterStatus; err?: string } = { reachable: false };
     let nextLogAt = Date.now() + 5_000;
     while (Date.now() < rejoinDeadline) {
@@ -524,6 +551,8 @@ describe.skipIf(!STRESS)('SIGKILL leader — fsync / drain bypass stress', () =>
         lastObserved = { reachable: true, status: s };
         if (s.leader !== null) {
           rejoined = true;
+          cancelRejoinHb();
+          progress(TEST, 'recover', { nodeId: killedContainer, role: s.role, leader: s.leader, term: s.term });
           console.log(`[sigkill] ${killedContainer} rejoined: role=${s.role} leader=${s.leader} term=${s.term}`);
           break;
         }
@@ -537,6 +566,7 @@ describe.skipIf(!STRESS)('SIGKILL leader — fsync / drain bypass stress', () =>
       await new Promise(r => setTimeout(r, 500));
     }
     if (!rejoined) {
+      cancelRejoinHb();
       console.error(`[sigkill] ${killedContainer} failed to rejoin in ${REJOIN_DEADLINE_MS}ms. Last: ${JSON.stringify(lastObserved)}`);
       // Survivor view of the rejoined node — distinguishes Raft liveness
       // (survivors think rejoined node is unreachable/lagging) from a
@@ -721,5 +751,6 @@ describe.skipIf(!STRESS)('SIGKILL leader — fsync / drain bypass stress', () =>
     console.log(`[sigkill] Rejoin sample: ${sample.length} keys, ${divergent.length} divergent`);
     if (divergent.length > 0) console.log('[sigkill] first 5 divergent:', divergent.slice(0, 5));
     expect(divergent).toEqual([]);
+    progress(TEST, 'done', { test: 'rejoin-catchup', divergent: divergent.length });
   }, TIMEOUT);
 });

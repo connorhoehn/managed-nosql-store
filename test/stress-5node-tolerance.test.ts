@@ -31,7 +31,13 @@ import {
   findLeaderPort as fixtureFindLeaderPort,
   waitForLeader as fixtureWaitForLeader,
   type ClusterStatus,
+  progress,
+  startHeartbeat,
+  markOutcome,
+  writeSummary,
 } from './fixtures/cluster';
+
+const TEST = '5node-tolerance';
 
 const STRESS = process.env['STRESS_TEST'] === '1';
 const NODE_COUNT = parseInt(process.env['CLUSTER_SIZE'] ?? '5', 10);
@@ -159,6 +165,7 @@ describe.skipIf(SKIP)(
   `${NODE_COUNT}-node Raft — tolerance=${MAX_FAILURES} simultaneous-failure test`,
   () => {
     beforeAll(async () => {
+      progress(TEST, 'setup-start', { nodeCount: NODE_COUNT });
       // Build the image only if missing.
       try {
         execSync(`docker image inspect ${IMAGE}`, { stdio: 'ignore' });
@@ -174,8 +181,12 @@ describe.skipIf(SKIP)(
       try { compose('down -v'); } catch { /* nothing to clean */ }
       console.log('[5node] Bringing up cluster...');
       compose('up -d');
+      progress(TEST, 'cluster-up', { nodeCount: NODE_COUNT });
       console.log('[5node] Waiting for leader election...');
+      const cancelHb = startHeartbeat(TEST, 'waiting for initial leader election (5-node)');
       const leaderPort = await waitForLeader(90_000);
+      cancelHb();
+      progress(TEST, 'leader-elected', { leaderPort });
       console.log(`[5node] Initial leader on port ${leaderPort}`);
 
       // Let the cluster fully stabilize (heartbeats settle, all followers
@@ -184,6 +195,8 @@ describe.skipIf(SKIP)(
     }, TIMEOUT);
 
     afterAll(async () => {
+      progress(TEST, 'teardown');
+      writeSummary();
       console.log('[5node] Tearing down cluster...');
       try { compose('down -v'); } catch (e) { console.error('teardown error:', e); }
     }, TIMEOUT);
@@ -191,6 +204,7 @@ describe.skipIf(SKIP)(
     it(
       `kill ${MAX_FAILURES} followers simultaneously — quorum=${QUORUM} survives, writes succeed`,
       async () => {
+        progress(TEST, 'test-start', { maxFailures: MAX_FAILURES, quorum: QUORUM });
         const leaderPort = await waitForLeader(30_000);
         const leaderStatus = await getStatus(leaderPort);
         const leaderId = leaderStatus.nodeId;
@@ -218,6 +232,7 @@ describe.skipIf(SKIP)(
           expect(res.status).toBe(200);
           phase1Keys.push(key);
         }
+        progress(TEST, 'writes-acknowledged', { phase: 1, count: phase1Keys.length });
         console.log(`[5node] Phase 1: ${phase1Keys.length} writes acked.`);
 
         // Identify MAX_FAILURES followers to kill (never kill the leader).
@@ -231,6 +246,7 @@ describe.skipIf(SKIP)(
         const killedContainers = followerIndices.map(i => CONTAINERS[i]);
         const killedPorts = followerIndices.map(i => PORTS[i]);
         console.log(`[5node] Killing ${MAX_FAILURES} followers simultaneously: ${killedContainers.join(', ')}`);
+        progress(TEST, 'sigkill', { nodeIds: killedContainers, count: MAX_FAILURES });
 
         // Kill them all at once.
         for (const c of killedContainers) {
@@ -263,6 +279,7 @@ describe.skipIf(SKIP)(
           }
           expect(res.status).toBe(200);
         }
+        progress(TEST, 'writes-acknowledged', { phase: 2, count: phase2Keys.length, killedCount: MAX_FAILURES });
         console.log(`[5node] Phase 2 (${MAX_FAILURES} nodes down): ${phase2Keys.length} writes acked on surviving quorum.`);
 
         // ASSERTION A — all phase2 writes readable on surviving leader.
@@ -282,6 +299,7 @@ describe.skipIf(SKIP)(
 
         // --- Restart the killed nodes and verify catchup ---
 
+        progress(TEST, 'recover', { nodeIds: killedContainers });
         console.log(`[5node] Restarting killed nodes: ${killedContainers.join(', ')}`);
         for (const c of killedContainers) {
           let started = false;
@@ -299,12 +317,13 @@ describe.skipIf(SKIP)(
         // Wait for each killed node to rejoin (leader becomes known).
         const REJOIN_TIMEOUT_MS = 90_000;
         for (let fi = 0; fi < followerIndices.length; fi++) {
-          const nodeIdx = followerIndices[fi];
+          const _nodeIdx = followerIndices[fi]; // kept for debugging — index into SERVICES/PORTS
           const port = killedPorts[fi];
           const container = killedContainers[fi];
           const deadline = Date.now() + REJOIN_TIMEOUT_MS;
           let rejoined = false;
           let lastErr = '';
+          const cancelRejoinHb = startHeartbeat(TEST, `waiting for ${container} to rejoin`);
           while (Date.now() < deadline) {
             try {
               const s = await getStatus(port);
@@ -314,6 +333,7 @@ describe.skipIf(SKIP)(
             }
             await new Promise(r => setTimeout(r, 500));
           }
+          cancelRejoinHb();
           if (!rejoined) {
             console.error(`[5node] ${container} (port ${port}) failed to rejoin. last: ${lastErr}`);
             // Diagnostic: dump survivor states.
@@ -330,6 +350,7 @@ describe.skipIf(SKIP)(
             } catch { /* */ }
           }
           expect(rejoined, `${container} failed to rejoin in ${REJOIN_TIMEOUT_MS}ms`).toBe(true);
+          progress(TEST, 'leader-elected', { nodeId: container, rejoined: true });
           console.log(`[5node] ${container} rejoined.`);
         }
 
@@ -351,6 +372,7 @@ describe.skipIf(SKIP)(
           const SENTINEL_MS = 90_000;
           const sentinelDeadline = Date.now() + SENTINEL_MS;
           let sentinelArrived = false;
+          const cancelSentinelHb = startHeartbeat(TEST, `waiting for sentinel to arrive on ${container}`);
           while (Date.now() < sentinelDeadline) {
             try {
               const gi = await ddbPost(port, 'GetItem', {
@@ -364,6 +386,7 @@ describe.skipIf(SKIP)(
             } catch { /* transient */ }
             await new Promise(r => setTimeout(r, 300));
           }
+          cancelSentinelHb();
           console.log(`[5node] Sentinel arrived on ${container}: ${sentinelArrived}`);
           if (!sentinelArrived) {
             try {
@@ -399,7 +422,10 @@ describe.skipIf(SKIP)(
           ).toBe(0);
         }
 
+        progress(TEST, 'verify-durability', { maxFailures: MAX_FAILURES, phase2Count: phase2Keys.length });
         console.log(`[5node] All ${MAX_FAILURES} killed nodes rejoined and caught up. Cluster tolerance=${MAX_FAILURES} validated.`);
+        progress(TEST, 'done', { maxFailures: MAX_FAILURES });
+        markOutcome(TEST, 'pass');
       },
       TIMEOUT,
     );

@@ -24,7 +24,13 @@ import {
   createComposeYaml,
   nodeNames,
   nodePorts,
+  progress,
+  startHeartbeat,
+  markOutcome,
+  writeSummary,
 } from './fixtures/cluster';
+
+const TEST = 'wal-corruption';
 
 const STRESS = process.env['STRESS_TEST'] === '1';
 const NODE_COUNT = parseInt(process.env['CLUSTER_SIZE'] ?? '3', 10);
@@ -188,6 +194,7 @@ const TIMEOUT = 240_000;
 
 describe.skipIf(!STRESS)(`WAL corruption — torn-tail follower recovery (${NODE_COUNT}-node)`, () => {
   beforeAll(async () => {
+    progress(TEST, 'setup-start');
     // Build the image if missing.
     let haveImage = false;
     try {
@@ -207,12 +214,18 @@ describe.skipIf(!STRESS)(`WAL corruption — torn-tail follower recovery (${NODE
     try { compose('down -v'); } catch { /* nothing to clean */ }
     console.log('Bringing up cluster...');
     compose('up -d');
+    progress(TEST, 'cluster-up');
     console.log('Waiting for leader election...');
+    const cancelHb = startHeartbeat(TEST, 'waiting for initial leader election');
     const leaderPort = await waitForLeader(60_000);
+    cancelHb();
+    progress(TEST, 'leader-elected', { leaderPort });
     console.log(`Leader on port ${leaderPort}`);
   }, TIMEOUT);
 
   afterAll(async () => {
+    progress(TEST, 'teardown');
+    writeSummary();
     console.log('Tearing down cluster...');
     try { compose('down -v'); } catch (e) { console.error('teardown error:', e); }
   }, TIMEOUT);
@@ -223,6 +236,7 @@ describe.skipIf(!STRESS)(`WAL corruption — torn-tail follower recovery (${NODE
   const TRUNCATION_OFFSETS = [64, 50, 30, 97];
 
   it.each(TRUNCATION_OFFSETS)('follower with torn-tail WAL (-%i bytes) rejoins and catches up', async (cutBytes) => {
+    progress(TEST, 'test-start', { cutBytes });
     const tableName = `walcorrupt_${cutBytes}`;
     const leaderPort = await waitForLeader(30_000);
 
@@ -266,6 +280,7 @@ describe.skipIf(!STRESS)(`WAL corruption — torn-tail follower recovery (${NODE
       expect(res.status).toBe(200);
       originalItems.push({ key, value });
     }
+    progress(TEST, 'writes-acknowledged', { phase: 'original', count: originalItems.length, cutBytes });
     console.log(`Wrote ${originalItems.length} original items`);
 
     // Let everyone catch up so the follower's WAL has all entries.
@@ -333,6 +348,7 @@ describe.skipIf(!STRESS)(`WAL corruption — torn-tail follower recovery (${NODE
     // Busybox `truncate` doesn't accept the relative `-N` syntax; compute
     // the absolute new size ourselves.
     const newSize = Math.max(0, preSize - cutBytes);
+    progress(TEST, 'wal-corrupted', { nodeId: victimService, cutBytes, preSize, newSize });
     console.log(`Corrupting tail: truncating raft.wal from ${preSize} to ${newSize} bytes (-${cutBytes})...`);
     sh(`docker run --rm -v ${resolvedVolume}:/d alpine truncate -s ${newSize} ${walPath}`);
     const postSize = parseInt(sh(`docker run --rm -v ${resolvedVolume}:/d alpine stat -c '%s' ${walPath}`).trim(), 10);
@@ -357,9 +373,11 @@ describe.skipIf(!STRESS)(`WAL corruption — torn-tail follower recovery (${NODE
         downtimeFailures++;
       }
     }
+    progress(TEST, 'writes-acknowledged', { phase: 'downtime', count: downtimeItems.length, failures: downtimeFailures, cutBytes });
     console.log(`Wrote ${downtimeItems.length}/500 downtime items (failures=${downtimeFailures})`);
 
     // 7. Bring the victim back.
+    progress(TEST, 'recover', { nodeId: victimService, cutBytes });
     console.log(`Starting ${victimService}...`);
     compose(`start ${victimService}`);
 
@@ -368,6 +386,7 @@ describe.skipIf(!STRESS)(`WAL corruption — torn-tail follower recovery (${NODE
     console.log(`Leader after victim restart: port ${leaderAfter}`);
 
     // 9. Wait up to 60s for victim to catch up.
+    const cancelCatchup = startHeartbeat(TEST, `waiting for ${victimService} to catch up after WAL corruption (cut=${cutBytes}b)`);
     const catchupDeadline = Date.now() + 60_000;
     let caughtUp = false;
     let victimDidntStart = false;
@@ -395,6 +414,8 @@ describe.skipIf(!STRESS)(`WAL corruption — torn-tail follower recovery (${NODE
       await new Promise(r => setTimeout(r, 1000));
     }
 
+    cancelCatchup();
+    progress(TEST, 'verify-durability', { nodeId: victimService, caughtUp, cutBytes });
     if (!caughtUp) {
       // Diagnostic dump.
       console.error(`Victim did NOT catch up. didntStart=${victimDidntStart} lastErr=${lastVictimErr}`);
@@ -456,5 +477,7 @@ describe.skipIf(!STRESS)(`WAL corruption — torn-tail follower recovery (${NODE
     expect(wrongOriginal).toEqual([]);
     expect(missingDowntime).toEqual([]);
     expect(wrongDowntime).toEqual([]);
+    progress(TEST, 'done', { cutBytes, missingOriginal: missingOriginal.length, missingDowntime: missingDowntime.length });
+    markOutcome(TEST, 'pass');
   }, TIMEOUT);
 });
