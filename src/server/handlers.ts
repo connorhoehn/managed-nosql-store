@@ -41,6 +41,7 @@ import {
 import { executeStatement, batchExecuteStatement, executeTransaction } from '../operations/partiql';
 import { CrossPartitionTransactionCoordinator } from '../cluster/CrossPartitionTransaction';
 import { currentTraceId } from './trace';
+import type { AuditLog } from '../audit/AuditLog';
 
 // ─── Operation Timeout ─────────────────────────────────────────────────────────
 
@@ -143,6 +144,13 @@ export interface DispatchContext {
    * Set by HttpServer / RaftClusterServer after listen.
    */
   serverEndpoint?: { address: string; port: number };
+  /**
+   * Optional audit log. When set, the server dispatch layer records
+   * caller-attributed write + admin events here. Handlers for batch ops
+   * (BatchWriteItem, TransactWriteItems) may call it directly for per-item
+   * fanout when the context is threaded through.
+   */
+  auditLog?: AuditLog;
 }
 
 type Handler = (store: ItemStore, body: Record<string, unknown>, capacityManager?: CapacityManager, ctx?: DispatchContext) => Promise<object>;

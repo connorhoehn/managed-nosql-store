@@ -10,6 +10,7 @@
  *   backups describe <backup-arn>    — describe a specific backup
  *   backups restore <backup-arn> --target=<new-table-name>  — restore backup
  *   backups prune                    — trigger retention sweep on the leader
+ *   audit tail [--since=<iso-or-ms>] [--lines=N]  — tail the audit log
  *
  * Global flags:
  *   --endpoint=<url>   API endpoint (default: $DDB_ENDPOINT or http://localhost:8000)
@@ -403,6 +404,49 @@ async function cmdBackupsPrune(
   process.stdout.write(`Pruned ${pruned} backup(s).\n`);
 }
 
+async function cmdAuditTail(
+  endpoint: string,
+  lines: number,
+  since: string | undefined,
+  jsonMode: boolean,
+  adminToken: string,
+): Promise<void> {
+  const params = new URLSearchParams();
+  params.set('lines', String(lines));
+  if (since) params.set('since', since);
+
+  const res = await httpRequest(
+    endpoint,
+    'GET',
+    `/audit/tail?${params.toString()}`,
+    authHeader(adminToken),
+  );
+  check401(res);
+  if (res.status === 404) {
+    die('audit log not enabled on this server (set MNS_AUDIT_LOG_PATH on the server)');
+  }
+  if (res.status !== 200) {
+    die(`audit tail failed (HTTP ${res.status}): ${extractErrorMessage(res.body)}`);
+  }
+
+  if (jsonMode) {
+    process.stdout.write(JSON.stringify(res.body, null, 2) + '\n');
+    return;
+  }
+
+  const body = res.body as Record<string, unknown>;
+  const events = body['events'];
+  if (!Array.isArray(events) || events.length === 0) {
+    process.stdout.write('No audit events.\n');
+    return;
+  }
+
+  // Print one event per line as compact JSON (same as the raw file format).
+  for (const evt of events) {
+    process.stdout.write(JSON.stringify(evt) + '\n');
+  }
+}
+
 // ─── Usage ────────────────────────────────────────────────────────────────────
 
 function usage(): never {
@@ -417,6 +461,7 @@ function usage(): never {
     '  backups describe <backup-arn>              describe a backup\n' +
     '  backups restore <backup-arn> --target=<t>  restore a backup to new table\n' +
     '  backups prune                              trigger retention sweep on leader\n' +
+    '  audit tail [--since=<iso-or-ms>] [--lines=N]  tail the audit log\n' +
     '\n' +
     'Flags:\n' +
     '  --endpoint=<url>      API base URL (default: $DDB_ENDPOINT or http://localhost:8000)\n' +
@@ -452,6 +497,27 @@ async function main(): Promise<void> {
     if (!nodeId) die('remove-node requires a <node-id> argument');
     await cmdRemoveNode(endpoint, nodeId, json, adminToken);
     return;
+  }
+
+  if (cmd === 'audit') {
+    const sub = command[1];
+
+    if (sub === 'tail') {
+      let lines = 100;
+      let since: string | undefined;
+      for (const arg of command.slice(2)) {
+        if (arg.startsWith('--lines=')) {
+          lines = Math.max(1, parseInt(arg.slice('--lines='.length), 10) || 100);
+        } else if (arg.startsWith('--since=')) {
+          since = arg.slice('--since='.length);
+        }
+      }
+      await cmdAuditTail(endpoint, lines, since, json, adminToken);
+      return;
+    }
+
+    process.stderr.write(`Unknown audit sub-command: ${sub ?? '(none)'}\n`);
+    usage();
   }
 
   if (cmd === 'backups') {
