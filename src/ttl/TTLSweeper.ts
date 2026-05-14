@@ -6,6 +6,26 @@ import { Item, Key, TableSchema } from '../types';
 export interface TTLSweeperConfig {
   sweepIntervalMs: number; // Default 5 minutes = 300000ms
   onItemExpired?: (tableName: string, item: Item) => void; // Hook for stream events
+  /**
+   * Sweep gate. Returns true when the sweeper is allowed to delete this
+   * tick. Used in clustered mode to gate the sweeper to the Raft leader —
+   * followers maintain the index via the WriteObserver but skip the
+   * delete phase so we don't get N concurrent deletion attempts.
+   *
+   * When omitted the sweeper always runs (standalone mode default).
+   */
+  shouldSweep?: () => boolean;
+  /**
+   * Custom deletion routine. When set, the sweeper invokes this instead
+   * of `store.delete()` for each expired item. The clustered TTL path
+   * passes a callback that proposes the delete through Raft (with
+   * `deletedBy: 'ttl'`) so every replica's REMOVE stream event is
+   * identical. The callback may be async; the sweeper awaits it.
+   *
+   * When omitted the sweeper calls `store.delete(table, key, {deletedBy:'ttl'})`
+   * directly (standalone behavior).
+   */
+  deleteFn?: (tableName: string, key: Key) => void | Promise<void>;
 }
 
 /**
@@ -104,7 +124,7 @@ export class TTLSweeper {
   start(): void {
     if (this.running) return;
     this.running = true;
-    this.intervalHandle = setInterval(() => { this.sweep(); }, this.config.sweepIntervalMs);
+    this.intervalHandle = setInterval(() => { void this.sweep(); }, this.config.sweepIntervalMs);
   }
 
   stop(): void {
@@ -147,7 +167,12 @@ export class TTLSweeper {
    * k is the number expired at `now`. The library's `expiredKeys` resolves
    * the cutoff with a binary search and yields only the expired prefix.
    */
-  private sweep(): void {
+  private async sweep(): Promise<void> {
+    // Leader-only gate. Followers fall through to nothing — but the
+    // index is still being kept warm via the WriteObserver, so when
+    // leadership flips the new leader starts sweeping immediately.
+    if (this.config.shouldSweep && !this.config.shouldSweep()) return;
+
     const nowMs = Date.now();
     // Materialize before mutating the store — clearing TTLs while iterating
     // the underlying iterator is undefined behaviour.
@@ -193,11 +218,21 @@ export class TTLSweeper {
         }
       }
 
-      // Delete via the store — this also cleans up GSI entries and emits the
-      // REMOVE stream event with a TTL `userIdentity` marker so consumers can
-      // distinguish background TTL evictions from user-initiated DeleteItem.
-      // The WriteObserver will clear the TTL index entry.
-      this.store.delete(tableName, key, { deletedBy: 'ttl' });
+      // Delete path: clustered TTL passes a deleteFn that proposes through
+      // Raft so every replica's REMOVE stream event is identical. Standalone
+      // calls `store.delete` directly. Either way the resulting WriteObserver
+      // clears the TTL index entry on every node.
+      if (this.config.deleteFn) {
+        try {
+          await this.config.deleteFn(tableName, key);
+        } catch {
+          // Best-effort: leadership flip mid-sweep can race; the new
+          // leader's sweeper will pick this entry up on the next tick.
+          continue;
+        }
+      } else {
+        this.store.delete(tableName, key, { deletedBy: 'ttl' });
+      }
 
       if (this.config.onItemExpired) {
         this.config.onItemExpired(tableName, item);
@@ -205,9 +240,9 @@ export class TTLSweeper {
     }
   }
 
-  // Manual sweep for testing
-  sweepNow(): void {
-    this.sweep();
+  // Manual sweep for testing. Returns a promise so async deleteFn waits.
+  async sweepNow(): Promise<void> {
+    await this.sweep();
   }
 }
 

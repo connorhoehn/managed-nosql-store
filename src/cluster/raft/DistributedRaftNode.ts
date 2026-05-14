@@ -276,10 +276,17 @@ export class DistributedRaftNode {
 
   /**
    * Delete an item via Raft consensus (linearizable write).
+   *
+   * `opts.deletedBy='ttl'` marks the resulting REMOVE stream event with
+   * the AWS TTL `userIdentity` so consumers can distinguish background
+   * TTL eviction from user-initiated DeleteItem. Currently only used by
+   * the leader-only TTL sweeper.
    */
-  async delete(tableName: string, key: Key): Promise<Item | undefined> {
+  async delete(tableName: string, key: Key, opts?: { deletedBy?: 'ttl' }): Promise<Item | undefined> {
     this.requireStarted();
-    const command: DynamoCommand = { type: 'delete', tableName, key };
+    const command: DynamoCommand = opts?.deletedBy
+      ? { type: 'delete', tableName, key, deletedBy: opts.deletedBy }
+      : { type: 'delete', tableName, key };
     const result = await this.propose(command);
     return (result as DynamoCommandResult | null)?.type === 'delete'
       ? (result as any).previousItem
@@ -319,6 +326,17 @@ export class DistributedRaftNode {
   /**
    * Delete a table via Raft consensus (linearizable).
    */
+  /**
+   * Set or clear a table's TTL attribute via Raft consensus. Every node
+   * applies the schema change in lockstep so the TTL sweeper's expiry
+   * index is consistent across the cluster.
+   */
+  async setTtlAttribute(tableName: string, attributeName: string | undefined): Promise<void> {
+    this.requireStarted();
+    const command: DynamoCommand = { type: 'set-ttl-attribute', tableName, attributeName };
+    await this.propose(command);
+  }
+
   async deleteTable(tableName: string): Promise<void> {
     this.requireStarted();
     const command: DynamoCommand = { type: 'delete-table', tableName };

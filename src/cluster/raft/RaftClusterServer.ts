@@ -55,6 +55,7 @@ import { ValidationException } from '../../errors';
 import { CapacityManager, calculateItemSizeBytes } from '../../capacity/CapacityManager';
 import { buildWriteCapacityWithGSIs } from '../../operations/capacity';
 import { extractPartitionKeyString } from '../../server/handlers';
+import { TTLSweeper } from '../../ttl/TTLSweeper';
 import type { Item, Key } from '../../types';
 
 /** How often the adaptive-capacity sweeper runs. Matches HttpServer. */
@@ -69,6 +70,10 @@ const WRITE_OPERATIONS = new Set([
   'DeleteItem',
   'BatchWriteItem',
   'TransactWriteItems',
+  // Schema mutations beyond Create/DeleteTable. UpdateTimeToLive flips the
+  // schema's ttlAttribute and must replicate so every node's TTLSweeper
+  // sees the same expiry index.
+  'UpdateTimeToLive',
   // Global Tables admin: membership changes must be Raft-coordinated so
   // every cluster node converges on the same global-tables registry view.
   'CreateGlobalTable',
@@ -167,6 +172,14 @@ export class RaftClusterServer {
    */
   private readonly capacityManager: CapacityManager;
   private adaptiveCapacityTimer: NodeJS.Timeout | undefined;
+  /**
+   * TTL sweeper. Constructed on every node so the WriteObserver-fed
+   * expiry index stays warm everywhere (cheap, all in-memory). Sweep
+   * gated to `raftNode.isLeader()` and routes deletes through Raft so
+   * every replica emits an identical REMOVE stream event with the AWS
+   * TTL userIdentity marker.
+   */
+  private ttlSweeper: TTLSweeper | undefined;
 
   constructor(config: RaftClusterServerConfig) {
     this.httpPort = config.httpPort ?? 8000;
@@ -314,6 +327,22 @@ export class RaftClusterServer {
     }, ADAPTIVE_CAPACITY_SWEEP_INTERVAL_MS);
     this.adaptiveCapacityTimer.unref?.();
 
+    // TTL sweeper: leader-only, routes deletes through Raft so every
+    // replica's REMOVE stream event is identical. Followers keep the
+    // expiry index warm via the WriteObserver so when leadership flips
+    // the new leader starts sweeping the same set on the very next tick.
+    this.ttlSweeper = new TTLSweeper(this.raftNode.getStore(), {
+      sweepIntervalMs: 300_000,
+      shouldSweep: () => this.raftNode.isLeader(),
+      deleteFn: async (tableName, key) => {
+        // Leader-only by the time we get here; propose through Raft so
+        // the apply phase delete fires on every replica with
+        // `deletedBy: 'ttl'` -> AWS TTL userIdentity on the stream record.
+        await this.raftNode.delete(tableName, key, { deletedBy: 'ttl' });
+      },
+    });
+    this.ttlSweeper.start();
+
     // Construct + start the AdmissionHttpServer. We construct here (not in
     // the ctor) so each `start()` after a `stop()` gets a fresh listener.
     this.admission = new AdmissionHttpServer(this.admissionConfig);
@@ -345,6 +374,10 @@ export class RaftClusterServer {
     if (this.adaptiveCapacityTimer) {
       clearInterval(this.adaptiveCapacityTimer);
       this.adaptiveCapacityTimer = undefined;
+    }
+    if (this.ttlSweeper) {
+      this.ttlSweeper.stop();
+      this.ttlSweeper = undefined;
     }
     if (this.admission) {
       await this.admission.stop();
@@ -688,6 +721,28 @@ export class RaftClusterServer {
         const store = this.raftNode.getStore();
         const target = `DynamoDB_20120810.${opName}`;
         return await dispatch(store, target, body, this.buildDispatchCtx());
+      }
+
+      case 'UpdateTimeToLive': {
+        // Validate before proposing so a bogus payload doesn't burn a Raft slot.
+        const spec = b.TimeToLiveSpecification as { Enabled?: boolean; AttributeName?: string } | undefined;
+        if (!spec || typeof spec.Enabled !== 'boolean') {
+          return { status: 400, body: { __type: 'ValidationException', message: 'TimeToLiveSpecification.Enabled is required' } };
+        }
+        const attr = spec.Enabled ? (spec.AttributeName ?? undefined) : undefined;
+        if (spec.Enabled && typeof attr !== 'string') {
+          return { status: 400, body: { __type: 'ValidationException', message: 'TimeToLiveSpecification.AttributeName is required when Enabled=true' } };
+        }
+        await this.raftNode.setTtlAttribute(b.TableName, attr);
+        return {
+          status: 200,
+          body: {
+            TimeToLiveSpecification: {
+              Enabled: spec.Enabled,
+              AttributeName: attr ?? '',
+            },
+          },
+        };
       }
 
       case 'CreateGlobalTable': {

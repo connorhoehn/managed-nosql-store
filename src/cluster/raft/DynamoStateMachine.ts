@@ -52,9 +52,28 @@ export const SNAPSHOT_FORMAT_VERSION = 2;
  */
 export type DynamoCommand =
   | { type: 'put'; tableName: string; item: Item; originRegion?: string }
-  | { type: 'delete'; tableName: string; key: Key; originRegion?: string }
+  | {
+      type: 'delete';
+      tableName: string;
+      key: Key;
+      originRegion?: string;
+      /**
+       * Provenance marker for the resulting REMOVE stream event. When set
+       * to 'ttl' the StreamManager attaches the `principalId: dynamodb.amazonaws.com`
+       * userIdentity that AWS SDKs use to distinguish background TTL
+       * eviction from user-initiated deletes. Proposed by the leader's
+       * TTLSweeper; never by direct user requests.
+       */
+      deletedBy?: 'ttl';
+    }
   | { type: 'create-table'; input: CreateTableInput }
   | { type: 'delete-table'; tableName: string }
+  /**
+   * Set or clear a table's TTL attribute. Routed through Raft so every
+   * replica's schema (and thus the TTLSweeper's index) converges.
+   * `attributeName: undefined` disables TTL.
+   */
+  | { type: 'set-ttl-attribute'; tableName: string; attributeName: string | undefined }
   // ─── Global Tables admin (Raft-coordinated registry) ────────────────────
   // These commands flow through Raft so every node in the local cluster
   // ends up with the same view of which tables are global and which
@@ -86,6 +105,7 @@ export type DynamoCommandResult =
   | { type: 'delete'; previousItem?: Item }
   | { type: 'create-table' }
   | { type: 'delete-table' }
+  | { type: 'set-ttl-attribute' }
   | { type: 'register-global-table' }
   | { type: 'add-global-table-replica' }
   | { type: 'remove-global-table-replica' };
@@ -216,7 +236,8 @@ export class DynamoStateMachine extends RaftStateMachineBase<DynamoCommand, Dyna
       }
 
       case 'delete': {
-        const old = this.store.delete(command.tableName, command.key);
+        const opts = command.deletedBy ? { deletedBy: command.deletedBy } : undefined;
+        const old = this.store.delete(command.tableName, command.key, opts);
         return { type: 'delete', previousItem: old };
       }
 
@@ -262,6 +283,16 @@ export class DynamoStateMachine extends RaftStateMachineBase<DynamoCommand, Dyna
           if (err?.name !== 'ResourceNotFoundException') throw err;
         }
         return { type: 'delete-table' };
+      }
+
+      case 'set-ttl-attribute': {
+        try {
+          this.store.setTtlAttribute(command.tableName, command.attributeName);
+        } catch (err: any) {
+          // Table not found — idempotent (replay safety).
+          if (err?.name !== 'ResourceNotFoundException') throw err;
+        }
+        return { type: 'set-ttl-attribute' };
       }
 
       // ─── Global Tables admin commands (Raft-coordinated) ──────────────
