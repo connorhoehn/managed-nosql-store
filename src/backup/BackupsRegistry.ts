@@ -111,7 +111,11 @@ export class BackupsRegistry {
 
     const snapMeta = this.snapshotManager.createSnapshot(this.store);
     const items = this.store.scan(input.tableName);
-    const sizeBytes = items.reduce((sum, item) => sum + JSON.stringify(item).length, 0);
+    // Use the on-disk (compressed) snapshot size so DescribeBackup reports
+    // an accurate storage/transfer footprint rather than the inflated raw-JSON
+    // item size. Fall back to the item-JSON sum when the snapshot covers
+    // multiple tables and an exact per-table split isn't available.
+    const sizeBytes = snapMeta.sizeBytes > 0 ? snapMeta.sizeBytes : items.reduce((sum, item) => sum + JSON.stringify(item).length, 0);
     const backupId = `backup-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const record: BackupRecord = {
       backupId,

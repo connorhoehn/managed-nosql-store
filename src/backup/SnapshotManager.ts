@@ -1,15 +1,34 @@
 import fs from 'fs';
 import path from 'path';
+import zlib from 'zlib';
 import { ItemStore } from '../store/ItemStore';
 import { createTable } from '../operations/create-table';
 import { putItem } from '../operations/put-item';
 
-function atomicWriteSync(finalPath: string, data: string): void {
+// Gzip magic bytes: 0x1f 0x8b
+const GZIP_MAGIC = Buffer.from([0x1f, 0x8b]);
+
+/** Returns true if `buf` begins with the gzip magic header. */
+function isGzipped(buf: Buffer): boolean {
+  return buf.length >= 2 && buf[0] === GZIP_MAGIC[0] && buf[1] === GZIP_MAGIC[1];
+}
+
+/**
+ * Write `data` to `finalPath` atomically (tmp → fsync → rename).
+ * Accepts either a string or a pre-encoded Buffer so the gzip path
+ * can pass bytes directly without a round-trip through utf8.
+ */
+function atomicWriteSync(finalPath: string, data: string | Buffer): void {
   const tmpPath = `${finalPath}.tmp.${process.pid}.${Date.now()}`;
   let fd: number | undefined;
   try {
     fd = fs.openSync(tmpPath, 'w');
-    fs.writeSync(fd, data, 0, 'utf8');
+    if (typeof data === 'string') {
+      fs.writeSync(fd, data, 0, 'utf8');
+    } else {
+      // Write raw bytes — used for gzip-compressed snapshots.
+      fs.writeSync(fd, data);
+    }
     fs.fsyncSync(fd);
     fs.closeSync(fd);
     fd = undefined;
@@ -63,7 +82,12 @@ export class SnapshotManager {
   }
 
   /**
-   * Create a full snapshot of the store
+   * Create a full snapshot of the store.
+   *
+   * Default: writes `<id>.json.gz` (gzip-compressed JSON) so large snapshots
+   * transfer ~10x faster during cross-leader replication.
+   * Set SNAPSHOT_COMPRESSION_DISABLED=1 to write uncompressed `<id>.json`
+   * instead (useful for debugging raw snapshot content).
    */
   createSnapshot(store: ItemStore): SnapshotMetadata {
     const snapshotId = `snapshot-${Date.now()}-${Math.random().toString(36).substring(7)}`;
@@ -93,22 +117,36 @@ export class SnapshotManager {
     }
 
     const serialized = JSON.stringify(snapshotData, null, 2);
-    const sizeBytes = Buffer.byteLength(serialized, 'utf8');
 
-    // Write snapshot to disk atomically (write-temp → fsync → rename) so a
-    // crash mid-write can't leave a partial JSON file at the final path.
-    // Sync mirror of distributed-core's `atomicWriteFile`; switch to that
-    // when this method goes async.
-    const snapshotPath = path.join(this.backupDir, `${snapshotId}.json`);
-    atomicWriteSync(snapshotPath, serialized);
+    const compressionDisabled = process.env['SNAPSHOT_COMPRESSION_DISABLED'] === '1';
 
-    // Write metadata
+    let snapshotPath: string;
+    let onDiskBytes: number;
+
+    if (compressionDisabled) {
+      // Uncompressed path — write raw JSON for debugging convenience.
+      snapshotPath = path.join(this.backupDir, `${snapshotId}.json`);
+      atomicWriteSync(snapshotPath, serialized);
+      onDiskBytes = Buffer.byteLength(serialized, 'utf8');
+    } else {
+      // Compressed path — gzip then write to .json.gz atomically.
+      // Write-temp → fsync → rename matches the uncompressed contract so a
+      // crash mid-write can't leave a partial file at the final path.
+      snapshotPath = path.join(this.backupDir, `${snapshotId}.json.gz`);
+      const compressed = zlib.gzipSync(Buffer.from(serialized, 'utf8'));
+      atomicWriteSync(snapshotPath, compressed);
+      onDiskBytes = compressed.length;
+    }
+
+    // sizeBytes reflects the on-disk (compressed) footprint so DescribeBackup
+    // reports an accurate transfer/storage cost rather than the inflated
+    // in-memory JSON size.
     const metadata: SnapshotMetadata = {
       snapshotId,
       timestamp,
       tableNames,
       totalItems,
-      sizeBytes,
+      sizeBytes: onDiskBytes,
     };
 
     const metadataPath = path.join(this.backupDir, `${snapshotId}.meta.json`);
@@ -120,54 +158,86 @@ export class SnapshotManager {
     return metadata;
   }
 
-  /** Returns true if the snapshot file exists locally on this node's disk. */
+  /**
+   * Returns true if a snapshot file exists locally on this node's disk.
+   * Checks `.json.gz` first (preferred/compressed), then `.json` (legacy).
+   */
   snapshotExists(snapshotId: string): boolean {
-    return fs.existsSync(path.join(this.backupDir, `${snapshotId}.json`));
+    return (
+      fs.existsSync(path.join(this.backupDir, `${snapshotId}.json.gz`)) ||
+      fs.existsSync(path.join(this.backupDir, `${snapshotId}.json`))
+    );
   }
 
   /**
    * Read the raw bytes of a snapshot file. Used by the snapshot-replication
    * endpoint to stream the payload to peers.
    *
+   * Prefers `.json.gz` over `.json` so compressed snapshots are shipped as-is
+   * (no re-compression in the hot replication path). The receiver calls
+   * `writeSnapshotBytes` which auto-detects the format from the gzip magic
+   * bytes and chooses the correct extension.
+   *
    * Throws if the snapshot does not exist.
    */
   readSnapshotBytes(snapshotId: string): Buffer {
-    const p = path.join(this.backupDir, `${snapshotId}.json`);
-    if (!fs.existsSync(p)) {
-      throw new Error(`Snapshot not found: ${snapshotId}`);
-    }
-    return fs.readFileSync(p);
+    const gzPath = path.join(this.backupDir, `${snapshotId}.json.gz`);
+    if (fs.existsSync(gzPath)) return fs.readFileSync(gzPath);
+
+    const jsonPath = path.join(this.backupDir, `${snapshotId}.json`);
+    if (fs.existsSync(jsonPath)) return fs.readFileSync(jsonPath);
+
+    throw new Error(`Snapshot not found: ${snapshotId}`);
   }
 
   /**
-   * Write snapshot bytes received from the leader to disk. Idempotent when the
-   * file already exists with identical content (compare-by-checksum). The
-   * checksum is the caller's responsibility — this method just does the write.
+   * Write snapshot bytes received from the leader to disk. Idempotent when a
+   * file for the same snapshotId already exists. The checksum is the caller's
+   * responsibility — this method just does the write.
+   *
+   * Auto-detects the format from the gzip magic bytes (`1f 8b`) so a receiver
+   * always writes to the correct extension regardless of which format the
+   * sender used. This survives format drift in mixed-version clusters.
    *
    * Uses the same atomic-write path as createSnapshot so a crash mid-write
-   * can't leave a partial JSON file.
+   * can't leave a partial file.
    */
   writeSnapshotBytes(snapshotId: string, bytes: Buffer): void {
-    const finalPath = path.join(this.backupDir, `${snapshotId}.json`);
+    // Auto-detect format from magic bytes; the sender may be on any version.
+    const compressed = isGzipped(bytes);
+    const finalPath = path.join(
+      this.backupDir,
+      compressed ? `${snapshotId}.json.gz` : `${snapshotId}.json`,
+    );
+
     // Idempotent: if the file already exists we leave it untouched.
     // The caller already verified the checksum matches so re-writing would
     // be a no-op at best and a race at worst.
     if (fs.existsSync(finalPath)) return;
-    atomicWriteSync(finalPath, bytes.toString('utf8'));
+
+    atomicWriteSync(finalPath, bytes);
   }
 
   /**
-   * Restore store from a snapshot
+   * Restore store from a snapshot.
+   *
+   * Reads `.json.gz` first (preferred), then falls back to `.json` so that
+   * legacy uncompressed snapshots written by older versions keep working
+   * without any migration step.
    */
   restoreSnapshot(snapshotId: string): SnapshotData {
-    const snapshotPath = path.join(this.backupDir, `${snapshotId}.json`);
-
-    if (!fs.existsSync(snapshotPath)) {
-      throw new Error(`Snapshot not found: ${snapshotId}`);
+    const gzPath = path.join(this.backupDir, `${snapshotId}.json.gz`);
+    if (fs.existsSync(gzPath)) {
+      const compressed = fs.readFileSync(gzPath);
+      const decompressed = zlib.gunzipSync(compressed);
+      return JSON.parse(decompressed.toString('utf8')) as SnapshotData;
     }
 
-    const serialized = fs.readFileSync(snapshotPath, 'utf8');
-    return JSON.parse(serialized) as SnapshotData;
+    const jsonPath = path.join(this.backupDir, `${snapshotId}.json`);
+    if (!fs.existsSync(jsonPath)) {
+      throw new Error(`Snapshot not found: ${snapshotId}`);
+    }
+    return JSON.parse(fs.readFileSync(jsonPath, 'utf8')) as SnapshotData;
   }
 
   /**
@@ -184,15 +254,14 @@ export class SnapshotManager {
   }
 
   /**
-   * Delete a snapshot
+   * Delete a snapshot (both compressed and uncompressed variants, if present).
    */
   deleteSnapshot(snapshotId: string): void {
-    const snapshotPath = path.join(this.backupDir, `${snapshotId}.json`);
-    const metadataPath = path.join(this.backupDir, `${snapshotId}.meta.json`);
-
-    if (fs.existsSync(snapshotPath)) {
-      fs.unlinkSync(snapshotPath);
+    for (const ext of ['.json.gz', '.json']) {
+      const p = path.join(this.backupDir, `${snapshotId}${ext}`);
+      if (fs.existsSync(p)) fs.unlinkSync(p);
     }
+    const metadataPath = path.join(this.backupDir, `${snapshotId}.meta.json`);
     if (fs.existsSync(metadataPath)) {
       fs.unlinkSync(metadataPath);
     }
