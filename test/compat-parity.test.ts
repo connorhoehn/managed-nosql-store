@@ -1618,6 +1618,205 @@ describe('PartiQL operations — response shapes', () => {
   });
 });
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Wire-shape parity: GSI fields (Bug 2), ProvisionedThroughput (Bug 3),
+// LatestStreamLabel (Bug 5), TableClassSummary (Bug 6), DeleteTable shape (Bug 1),
+// DescribeStream ParentShardId (Bug 4)
+// ─────────────────────────────────────────────────────────────────────────────
+describe('DescribeTable — GSI wire-shape parity', () => {
+  it('GSI entry includes ProvisionedThroughput with NumberOfDecreasesToday', async () => {
+    const res = await rawRequest('DescribeTable', { TableName: 'parity-main' });
+    expect(res.status).toBe(200);
+    const gsi = res.body.Table.GlobalSecondaryIndexes[0];
+    expect(gsi).toHaveProperty('ProvisionedThroughput');
+    expect(gsi.ProvisionedThroughput).toHaveProperty('ReadCapacityUnits');
+    expect(gsi.ProvisionedThroughput).toHaveProperty('WriteCapacityUnits');
+    expect(gsi.ProvisionedThroughput).toHaveProperty('NumberOfDecreasesToday', 0);
+  });
+
+  it('GSI entry includes IndexArn in the correct ARN format', async () => {
+    const res = await rawRequest('DescribeTable', { TableName: 'parity-main' });
+    expect(res.status).toBe(200);
+    const gsi = res.body.Table.GlobalSecondaryIndexes[0];
+    expect(gsi).toHaveProperty('IndexArn');
+    expect(typeof gsi.IndexArn).toBe('string');
+    expect(gsi.IndexArn).toContain('/index/');
+    expect(gsi.IndexArn).toContain('parity-main');
+  });
+
+  it('GSI entry includes Backfilling: false', async () => {
+    const res = await rawRequest('DescribeTable', { TableName: 'parity-main' });
+    expect(res.status).toBe(200);
+    const gsi = res.body.Table.GlobalSecondaryIndexes[0];
+    expect(gsi).toHaveProperty('Backfilling', false);
+  });
+});
+
+describe('DescribeTable — provisioned table ProvisionedThroughput shape', () => {
+  const provTableName = 'parity-provisioned-shape';
+
+  beforeAll(async () => {
+    await rawRequest('CreateTable', {
+      TableName: provTableName,
+      KeySchema: [{ AttributeName: 'id', KeyType: 'HASH' }],
+      AttributeDefinitions: [{ AttributeName: 'id', AttributeType: 'S' }],
+      BillingMode: 'PROVISIONED',
+      ProvisionedThroughput: { ReadCapacityUnits: 5, WriteCapacityUnits: 5 },
+    });
+  });
+
+  it('Table.ProvisionedThroughput includes NumberOfDecreasesToday === 0', async () => {
+    const res = await rawRequest('DescribeTable', { TableName: provTableName });
+    expect(res.status).toBe(200);
+    const pt = res.body.Table.ProvisionedThroughput;
+    expect(pt).toBeDefined();
+    expect(pt).toHaveProperty('ReadCapacityUnits', 5);
+    expect(pt).toHaveProperty('WriteCapacityUnits', 5);
+    expect(pt).toHaveProperty('NumberOfDecreasesToday', 0);
+  });
+});
+
+describe('DescribeTable — LatestStreamLabel alongside LatestStreamArn', () => {
+  const streamTableName = 'parity-stream-label';
+
+  beforeAll(async () => {
+    await rawRequest('CreateTable', {
+      TableName: streamTableName,
+      KeySchema: [{ AttributeName: 'id', KeyType: 'HASH' }],
+      AttributeDefinitions: [{ AttributeName: 'id', AttributeType: 'S' }],
+      BillingMode: 'PAY_PER_REQUEST',
+      StreamSpecification: { StreamEnabled: true, StreamViewType: 'NEW_AND_OLD_IMAGES' },
+    });
+  });
+
+  it('emits both LatestStreamArn and LatestStreamLabel', async () => {
+    const res = await rawRequest('DescribeTable', { TableName: streamTableName });
+    expect(res.status).toBe(200);
+    const t = res.body.Table;
+    expect(t).toHaveProperty('LatestStreamArn');
+    expect(typeof t.LatestStreamArn).toBe('string');
+    expect(t).toHaveProperty('LatestStreamLabel');
+    expect(typeof t.LatestStreamLabel).toBe('string');
+    expect(t.LatestStreamLabel.length).toBeGreaterThan(0);
+  });
+});
+
+describe('DescribeTable — TableClassSummary shape', () => {
+  const classTableName = 'parity-table-class';
+
+  beforeAll(async () => {
+    await rawRequest('CreateTable', {
+      TableName: classTableName,
+      KeySchema: [{ AttributeName: 'id', KeyType: 'HASH' }],
+      AttributeDefinitions: [{ AttributeName: 'id', AttributeType: 'S' }],
+      BillingMode: 'PAY_PER_REQUEST',
+      TableClass: 'STANDARD_INFREQUENT_ACCESS',
+    });
+  });
+
+  it('TableClassSummary includes TableClass', async () => {
+    const res = await rawRequest('DescribeTable', { TableName: classTableName });
+    expect(res.status).toBe(200);
+    const summary = res.body.Table.TableClassSummary;
+    expect(summary).toBeDefined();
+    expect(summary).toHaveProperty('TableClass', 'STANDARD_INFREQUENT_ACCESS');
+  });
+
+  it('TableClassSummary.LastUpdateDateTime is emitted after UpdateTable changes class', async () => {
+    await rawRequest('UpdateTable', {
+      TableName: classTableName,
+      TableClass: 'STANDARD',
+    });
+    const res = await rawRequest('DescribeTable', { TableName: classTableName });
+    expect(res.status).toBe(200);
+    const summary = res.body.Table.TableClassSummary;
+    expect(summary).toBeDefined();
+    expect(summary).toHaveProperty('TableClass', 'STANDARD');
+    expect(summary).toHaveProperty('LastUpdateDateTime');
+    expect(typeof summary.LastUpdateDateTime).toBe('number');
+    expect(summary.LastUpdateDateTime).toBeGreaterThan(0);
+  });
+});
+
+describe('DeleteTable — full TableDescription shape', () => {
+  it('response includes AttributeDefinitions and full TableDescription fields', async () => {
+    await rawRequest('CreateTable', {
+      TableName: 'parity-delete-shape',
+      KeySchema: [
+        { AttributeName: 'pk', KeyType: 'HASH' },
+        { AttributeName: 'sk', KeyType: 'RANGE' },
+      ],
+      AttributeDefinitions: [
+        { AttributeName: 'pk', AttributeType: 'S' },
+        { AttributeName: 'sk', AttributeType: 'S' },
+        { AttributeName: 'gsiPk', AttributeType: 'S' },
+      ],
+      GlobalSecondaryIndexes: [{
+        IndexName: 'gsi-del-idx',
+        KeySchema: [{ AttributeName: 'gsiPk', KeyType: 'HASH' }],
+        Projection: { ProjectionType: 'ALL' },
+      }],
+      BillingMode: 'PAY_PER_REQUEST',
+    });
+
+    const res = await rawRequest('DeleteTable', { TableName: 'parity-delete-shape' });
+    expect(res.status).toBe(200);
+    const td = res.body.TableDescription;
+    expect(td).toBeDefined();
+    // Full shape — not the old minimal stub
+    expect(td).toHaveProperty('TableName', 'parity-delete-shape');
+    expect(td).toHaveProperty('TableStatus', 'DELETING');
+    expect(td).toHaveProperty('AttributeDefinitions');
+    expect(Array.isArray(td.AttributeDefinitions)).toBe(true);
+    expect(td.AttributeDefinitions.length).toBeGreaterThanOrEqual(2);
+    expect(td).toHaveProperty('KeySchema');
+    expect(td).toHaveProperty('TableArn');
+    expect(td).toHaveProperty('CreationDateTime');
+    expect(td).toHaveProperty('BillingModeSummary');
+    // GSI present with new fields
+    expect(td).toHaveProperty('GlobalSecondaryIndexes');
+    const gsi = td.GlobalSecondaryIndexes[0];
+    expect(gsi).toHaveProperty('IndexArn');
+    expect(gsi).toHaveProperty('Backfilling', false);
+  });
+});
+
+describe('DescribeStream — ParentShardId on split shards', () => {
+  it('child shards include ParentShardId after a shard split', async () => {
+    // Create a fresh store with a single-shard stream so we can easily identify the parent.
+    const { ItemStore: IS } = await import('../src/store/ItemStore');
+    const { createTable: ct } = await import('../src/operations/create-table');
+    const { describeStream } = await import('../src/operations/streams');
+
+    const s = new IS();
+    s.streams.defaultInitialShards = 1;
+    await ct(s, {
+      tableName: 'split-test',
+      hashKey: { name: 'pk', type: 'S' },
+      streamEnabled: true,
+      streamViewType: 'NEW_AND_OLD_IMAGES',
+    });
+
+    const arn = s.streams.getStreamArn('split-test')!;
+    const beforeSplit = s.streams.describeStream(arn);
+    const parentId = beforeSplit.streamDescription.shards[0].shardId;
+
+    // Split the parent shard.
+    s.streams.splitShard('split-test', parentId);
+
+    // Use the wire-layer describeStream (operations/streams.ts) to verify ParentShardId.
+    const wireResp = describeStream(s, { StreamArn: arn }) as any;
+    const shards = wireResp.StreamDescription.Shards;
+
+    // After split: parent (closed) + 2 children. All 3 appear in DescribeStream.
+    const children = shards.filter((sh: any) => sh.ParentShardId === parentId);
+    expect(children).toHaveLength(2);
+    for (const child of children) {
+      expect(child.ParentShardId).toBe(parentId);
+    }
+  });
+});
+
 /*
  * ═══════════════════════════════════════════════════════════════════════════════
  * PARITY VALIDATION SUMMARY

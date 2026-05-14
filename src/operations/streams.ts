@@ -32,6 +32,7 @@ export function describeStream(store: ItemStore, body: Record<string, unknown>):
             ? { EndingSequenceNumber: s.sequenceNumberRange.endingSequenceNumber }
             : {}),
         },
+        ...(s.parentShardId !== undefined ? { ParentShardId: s.parentShardId } : {}),
       })),
     },
   };
