@@ -79,12 +79,31 @@ export class GlobalTablesRegistry {
   private observerUnregister: (() => void) | undefined;
   private hlc: HybridLogicalClock;
 
+  /**
+   * Optional gate that decides whether THIS node should ship outbound
+   * replications. In a multi-node Raft cluster every node observes the
+   * same writes (they all apply the same log), but only ONE node should
+   * ship to peer regions to avoid duplicate cross-region deliveries.
+   * Wire `isLeader()` here in clustered mode; leave undefined for single-
+   * node deployments (always ship).
+   */
+  private shouldShip: () => boolean = () => true;
+
   constructor(
     private store: ItemStore,
     private localRegionId: string,
     private transportFactory: TransportFactory,
   ) {
     this.hlc = new HybridLogicalClock(localRegionId, 60_000);
+  }
+
+  /**
+   * Set the leader-only-shipping gate. Call with `() => raftNode.isLeader()`
+   * in clustered deployments to ensure only one node per cluster ships
+   * outbound replications.
+   */
+  setShipGate(fn: () => boolean): void {
+    this.shouldShip = fn;
   }
 
   setLocalRegionId(regionId: string): void {
@@ -108,6 +127,7 @@ export class GlobalTablesRegistry {
           // Inbound replication; do not re-ship.
           return;
         }
+        if (!this.shouldShip()) return; // leader-only gate in clustered mode
         // Local write — ship to all peer regions. Fire-and-forget; failures
         // are surfaced by the transport (no retries here — the transport
         // is responsible for at-least-once if it cares). Use the local key
@@ -127,6 +147,7 @@ export class GlobalTablesRegistry {
         const entry = this.tables.get(tableName);
         if (!entry) return;
         if (originRegion && originRegion !== this.localRegionId) return;
+        if (!this.shouldShip()) return;
         if (!old) return; // best-effort: nothing to ship without prior state
         const itemKey = this.itemKey(tableName, old);
         const hlcTs = this.hlc.tick();

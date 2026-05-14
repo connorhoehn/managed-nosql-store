@@ -63,6 +63,11 @@ const WRITE_OPERATIONS = new Set([
   'DeleteItem',
   'BatchWriteItem',
   'TransactWriteItems',
+  // Global Tables admin: membership changes must be Raft-coordinated so
+  // every cluster node converges on the same global-tables registry view.
+  'CreateGlobalTable',
+  'UpdateGlobalTable',
+  'UpdateGlobalTableSettings',
 ]);
 
 /** Operations that are read-only and can be served from local state. */
@@ -78,6 +83,11 @@ const READ_OPERATIONS = new Set([
   'DescribeStream',
   'GetShardIterator',
   'GetRecords',
+  // Global Tables: describe/list are reads from the local registry view
+  // (which is kept in sync via the Raft-coordinated write path).
+  'DescribeGlobalTable',
+  'ListGlobalTables',
+  'DescribeGlobalTableSettings',
 ]);
 
 /** DDB SDKs read `__type` from the JSON body regardless of HTTP status. */
@@ -128,6 +138,13 @@ export class RaftClusterServer {
   private readonly admissionConfig: ConstructorParameters<typeof AdmissionHttpServer>[0];
   private started = false;
   private _draining = false;
+  /**
+   * Optional GlobalTablesRegistry; when set, the 6 Global Tables admin
+   * APIs are enabled. Membership changes (Create/UpdateGlobalTable) go
+   * through Raft so every cluster node converges. Outbound shipping is
+   * gated on `raftNode.isLeader()` so only one node per cluster ships.
+   */
+  private globalTablesRegistry: import('../../global-tables/GlobalTablesRegistry').GlobalTablesRegistry | undefined;
 
   constructor(config: RaftClusterServerConfig) {
     this.httpPort = config.httpPort ?? 8000;
@@ -164,6 +181,25 @@ export class RaftClusterServer {
       onRequest: (req, res) => this.dispatchRequest(req, res),
       errorMapper: (err) => ddbErrorEnvelope(err),
     };
+  }
+
+  /**
+   * Attach a GlobalTablesRegistry. Must be called before `start()` (or
+   * before Raft starts applying commands) so the state machine can route
+   * register-/add-/remove-global-table-replica commands to it. The
+   * registry's outbound-shipping gate is set to `raftNode.isLeader()`
+   * automatically.
+   */
+  attachGlobalTablesRegistry(reg: import('../../global-tables/GlobalTablesRegistry').GlobalTablesRegistry): void {
+    this.globalTablesRegistry = reg;
+    reg.setShipGate(() => this.raftNode.isLeader());
+    // Attach to the state machine so Raft-committed commands flow in.
+    const sm = (this.raftNode as unknown as {
+      stateMachine: import('./DynamoStateMachine').DynamoStateMachine | null;
+    }).stateMachine;
+    if (sm && typeof (sm as { attachGlobalTablesRegistry?: unknown }).attachGlobalTablesRegistry === 'function') {
+      (sm as { attachGlobalTablesRegistry: (r: typeof reg) => void }).attachGlobalTablesRegistry(reg);
+    }
   }
 
   /** Exposed for tests + diagnostics. */
@@ -549,6 +585,56 @@ export class RaftClusterServer {
         return await dispatch(store, target, body);
       }
 
+      case 'CreateGlobalTable': {
+        const b2 = body as {
+          GlobalTableName?: string;
+          ReplicationGroup?: Array<{ RegionName: string; Endpoint?: string }>;
+        };
+        if (!b2.GlobalTableName || !Array.isArray(b2.ReplicationGroup)) {
+          return { status: 400, body: { __type: 'ValidationException', message: 'GlobalTableName and ReplicationGroup are required' } };
+        }
+        const localRegion = this.globalTablesRegistry?.getLocalRegionId() ?? '';
+        await this.raftNode.registerGlobalTable(
+          b2.GlobalTableName,
+          b2.ReplicationGroup.map(r => ({ regionName: r.RegionName, endpoint: r.Endpoint })),
+          localRegion,
+        );
+        // Read back the description from the (now-applied) local registry.
+        return await dispatch(this.raftNode.getStore(), `DynamoDB_20120810.DescribeGlobalTable`, body, {
+          globalTablesRegistry: this.globalTablesRegistry,
+        });
+      }
+
+      case 'UpdateGlobalTable': {
+        const b2 = body as {
+          GlobalTableName?: string;
+          ReplicaUpdates?: Array<{ Create?: { RegionName: string; Endpoint?: string }; Delete?: { RegionName: string } }>;
+        };
+        if (!b2.GlobalTableName || !Array.isArray(b2.ReplicaUpdates)) {
+          return { status: 400, body: { __type: 'ValidationException', message: 'GlobalTableName and ReplicaUpdates are required' } };
+        }
+        for (const u of b2.ReplicaUpdates) {
+          if (u.Create) {
+            await this.raftNode.addGlobalTableReplica(b2.GlobalTableName, u.Create.RegionName, u.Create.Endpoint);
+          } else if (u.Delete) {
+            await this.raftNode.removeGlobalTableReplica(b2.GlobalTableName, u.Delete.RegionName);
+          }
+        }
+        return await dispatch(this.raftNode.getStore(), `DynamoDB_20120810.DescribeGlobalTable`, body, {
+          globalTablesRegistry: this.globalTablesRegistry,
+        });
+      }
+
+      case 'UpdateGlobalTableSettings': {
+        // Settings updates are a no-op on the local store (we have no
+        // billing plane). Still routed here so cluster nodes see a
+        // consistent ack pattern; the registry's UpdateGlobalTableSettings
+        // handler echoes the current settings shape.
+        return await dispatch(this.raftNode.getStore(), `DynamoDB_20120810.UpdateGlobalTableSettings`, body, {
+          globalTablesRegistry: this.globalTablesRegistry,
+        });
+      }
+
       default:
         return { status: 400, body: { __type: 'UnknownOperationException', message: `Unknown write operation: ${opName}` } };
     }
@@ -579,7 +665,12 @@ export class RaftClusterServer {
     }
 
     const target = `DynamoDB_20120810.${opName}`;
-    const result = await dispatch(store, target, body);
+    // Pass the global-tables registry through so DescribeGlobalTable /
+    // ListGlobalTables / DescribeGlobalTableSettings can serve from the
+    // Raft-coordinated local view.
+    const result = await dispatch(store, target, body, {
+      globalTablesRegistry: this.globalTablesRegistry,
+    });
     res.json(result.status, result.body, baseHeaders);
   }
 }

@@ -325,6 +325,52 @@ export class DistributedRaftNode {
     await this.propose(command);
   }
 
+  // ─── Global Tables admin (Raft-coordinated) ────────────────────────────
+  //
+  // All three propose through Raft so every cluster node converges on the
+  // same global-tables registry view. Only the leader can propose; followers
+  // get NotLeaderError and the RaftClusterServer forwards.
+
+  async registerGlobalTable(
+    globalTableName: string,
+    replicationGroup: Array<{ regionName: string; endpoint?: string }>,
+    localRegionId: string,
+  ): Promise<void> {
+    this.requireStarted();
+    await this.propose({
+      type: 'register-global-table',
+      globalTableName,
+      replicationGroup,
+      localRegionId,
+    });
+  }
+
+  async addGlobalTableReplica(
+    globalTableName: string,
+    regionName: string,
+    endpoint?: string,
+  ): Promise<void> {
+    this.requireStarted();
+    await this.propose({
+      type: 'add-global-table-replica',
+      globalTableName,
+      regionName,
+      endpoint,
+    });
+  }
+
+  async removeGlobalTableReplica(
+    globalTableName: string,
+    regionName: string,
+  ): Promise<void> {
+    this.requireStarted();
+    await this.propose({
+      type: 'remove-global-table-replica',
+      globalTableName,
+      regionName,
+    });
+  }
+
   /**
    * Batch put: write multiple items atomically through a single Raft proposal.
    * All items must be in the same table for atomicity guarantees.

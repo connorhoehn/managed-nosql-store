@@ -51,10 +51,32 @@ export const SNAPSHOT_FORMAT_VERSION = 2;
  * Commands that can be proposed through the Raft log.
  */
 export type DynamoCommand =
-  | { type: 'put'; tableName: string; item: Item }
-  | { type: 'delete'; tableName: string; key: Key }
+  | { type: 'put'; tableName: string; item: Item; originRegion?: string }
+  | { type: 'delete'; tableName: string; key: Key; originRegion?: string }
   | { type: 'create-table'; input: CreateTableInput }
-  | { type: 'delete-table'; tableName: string };
+  | { type: 'delete-table'; tableName: string }
+  // ─── Global Tables admin (Raft-coordinated registry) ────────────────────
+  // These commands flow through Raft so every node in the local cluster
+  // ends up with the same view of which tables are global and which
+  // regions are peers. The state machine applies them by calling the
+  // (optional) GlobalTablesRegistry attached to the local node.
+  | {
+      type: 'register-global-table';
+      globalTableName: string;
+      replicationGroup: Array<{ regionName: string; endpoint?: string }>;
+      localRegionId: string;
+    }
+  | {
+      type: 'add-global-table-replica';
+      globalTableName: string;
+      regionName: string;
+      endpoint?: string;
+    }
+  | {
+      type: 'remove-global-table-replica';
+      globalTableName: string;
+      regionName: string;
+    };
 
 /**
  * Result of applying a command.
@@ -63,7 +85,10 @@ export type DynamoCommandResult =
   | { type: 'put'; previousItem?: Item }
   | { type: 'delete'; previousItem?: Item }
   | { type: 'create-table' }
-  | { type: 'delete-table' };
+  | { type: 'delete-table' }
+  | { type: 'register-global-table' }
+  | { type: 'add-global-table-replica' }
+  | { type: 'remove-global-table-replica' };
 
 /** A single table block in a snapshot. */
 export interface SnapshotTable {
@@ -137,10 +162,27 @@ export function assembleSnapshotFromChunks(chunks: Iterable<SnapshotChunk>): Dyn
  */
 export class DynamoStateMachine extends RaftStateMachineBase<DynamoCommand, DynamoCommandResult> {
   private readonly store: ItemStore;
+  /**
+   * Optional GlobalTablesRegistry attached by the cluster harness. When
+   * present, register-/add-/remove-global-table-replica commands route to
+   * it so every cluster node converges on the same registry view via Raft.
+   * Single-region single-node deployments leave this undefined.
+   */
+  private globalTablesRegistry: import('../../global-tables/GlobalTablesRegistry').GlobalTablesRegistry | undefined;
 
   constructor(clusterConfig: RaftClusterConfig) {
     super(clusterConfig);
     this.store = new ItemStore();
+  }
+
+  /**
+   * Attach a GlobalTablesRegistry. The registry's state will be updated on
+   * every Raft-committed register/add/remove-global-table-replica command.
+   * Caller is responsible for constructing the registry against the same
+   * ItemStore that this state machine wraps.
+   */
+  attachGlobalTablesRegistry(reg: import('../../global-tables/GlobalTablesRegistry').GlobalTablesRegistry): void {
+    this.globalTablesRegistry = reg;
   }
 
   // ─── Entity-level stubs ─────────────────────────────────────────────────
@@ -220,6 +262,58 @@ export class DynamoStateMachine extends RaftStateMachineBase<DynamoCommand, Dyna
           if (err?.name !== 'ResourceNotFoundException') throw err;
         }
         return { type: 'delete-table' };
+      }
+
+      // ─── Global Tables admin commands (Raft-coordinated) ──────────────
+      // All three are idempotent: re-applying after restart/snapshot
+      // restore must reach the same state.
+
+      case 'register-global-table': {
+        if (this.globalTablesRegistry) {
+          try {
+            // createGlobalTable is async only because it used to await
+            // replicator startup; the new ItemStore-unified registry is
+            // sync but keeps the Promise interface for compat. Awaiting
+            // here would block applyCommand; the registry's update is
+            // effectively synchronous, so fire-and-forget is safe.
+            void this.globalTablesRegistry.createGlobalTable({
+              globalTableName: command.globalTableName,
+              replicationGroup: command.replicationGroup,
+              localRegionId: command.localRegionId,
+            }).catch((err) => {
+              // Idempotent: a re-apply after replay sees ResourceInUse.
+              if (err?.name !== 'ResourceInUseException') throw err;
+            });
+          } catch (err: any) {
+            if (err?.name !== 'ResourceInUseException') throw err;
+          }
+        }
+        return { type: 'register-global-table' };
+      }
+
+      case 'add-global-table-replica': {
+        if (this.globalTablesRegistry) {
+          void this.globalTablesRegistry.addReplica({
+            globalTableName: command.globalTableName,
+            regionName: command.regionName,
+            endpoint: command.endpoint,
+          }).catch((err) => {
+            if (err?.name !== 'ResourceInUseException' && err?.name !== 'ResourceNotFoundException') throw err;
+          });
+        }
+        return { type: 'add-global-table-replica' };
+      }
+
+      case 'remove-global-table-replica': {
+        if (this.globalTablesRegistry) {
+          void this.globalTablesRegistry.removeReplica({
+            globalTableName: command.globalTableName,
+            regionName: command.regionName,
+          }).catch((err) => {
+            if (err?.name !== 'ResourceNotFoundException') throw err;
+          });
+        }
+        return { type: 'remove-global-table-replica' };
       }
 
       default:
