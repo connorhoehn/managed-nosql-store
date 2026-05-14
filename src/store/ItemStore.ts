@@ -172,8 +172,14 @@ export interface ColdItemStore {
  * (see `keyString` helper above) and is stable for a given key value.
  */
 export interface WriteObserver {
-  onPut?(tableName: string, keyString: string, item: Item, old: Item | undefined): void;
-  onDelete?(tableName: string, keyString: string, old: Item | undefined): void;
+  /**
+   * Fires after a successful put. `originRegion` is set when the put came
+   * from cross-region replication (the inbound side); for local writes it's
+   * undefined. The replication observer uses this to skip re-shipping
+   * mutations that originated elsewhere (loop prevention).
+   */
+  onPut?(tableName: string, keyString: string, item: Item, old: Item | undefined, originRegion?: string): void;
+  onDelete?(tableName: string, keyString: string, old: Item | undefined, originRegion?: string): void;
   onTableCreated?(schema: TableSchema): void;
   onTableDeleted?(tableName: string): void;
   onTableUpdated?(schema: TableSchema): void;
@@ -422,7 +428,15 @@ export class ItemStore {
     return results;
   }
 
-  put(tableName: string, item: Item): Item | undefined {
+  /**
+   * Put an item. The optional `opts.originRegion` is propagated to write
+   * observers so cross-region replication can distinguish locally-initiated
+   * writes (which need to be shipped to peer regions) from inbound writes
+   * already applied by a peer (which must NOT be re-shipped — loop
+   * prevention). Local writes leave `originRegion` undefined; the
+   * GlobalTablesRegistry's inbound apply path passes the source region id.
+   */
+  put(tableName: string, item: Item, opts?: { originRegion?: string }): Item | undefined {
     const td = this.getTable(tableName);
     const k = keyString(td.schema, item as Key);
     const old = td.items.get(k);
@@ -492,7 +506,7 @@ export class ItemStore {
         void this.scheduleEviction(tableName);
       }
     }
-    for (const obs of this.writeObservers) obs.onPut?.(tableName, k, item, old);
+    for (const obs of this.writeObservers) obs.onPut?.(tableName, k, item, old, opts?.originRegion);
     return old;
   }
 
@@ -779,7 +793,7 @@ export class ItemStore {
    * `'user'` emits the record with no `userIdentity`, matching real
    * DynamoDB's DeleteItem stream semantics.
    */
-  delete(tableName: string, key: Key, opts?: { deletedBy?: 'user' | 'ttl' }): Item | undefined {
+  delete(tableName: string, key: Key, opts?: { deletedBy?: 'user' | 'ttl'; originRegion?: string }): Item | undefined {
     const td = this.getTable(tableName);
     const k = keyString(td.schema, key);
     const old = td.items.get(k);
@@ -820,7 +834,7 @@ export class ItemStore {
         opts?.deletedBy === 'ttl' ? TTL_USER_IDENTITY : undefined;
       this.streams.addRecord(tableName, td.schema, 'REMOVE', undefined, { ...old }, { userIdentity });
     }
-    for (const obs of this.writeObservers) obs.onDelete?.(tableName, k, old);
+    for (const obs of this.writeObservers) obs.onDelete?.(tableName, k, old, opts?.originRegion);
     return old;
   }
 
