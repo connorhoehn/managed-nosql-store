@@ -437,21 +437,23 @@ describe('Dynamic Raft membership', () => {
   }, TIMEOUT_MS);
 
   // ── Auth: missing token → 401 ─────────────────────────────────────────────
-  it('Admin auth: missing Authorization header returns 401 when adminToken is set', async () => {
+  it('Admin auth: missing Authorization header returns 400 when adminToken is set', async () => {
     const prefix = makePrefix();
     servers = createClusterWithToken(3, prefix, 'secret-token');
     await Promise.all(servers.map(s => s.start()));
     const leader = await findLeader(servers);
     const leaderPort = getPort(leader);
 
-    // No token in the request — should be rejected.
+    // No token in the request — should be rejected with 400 (AWS DynamoDB SDK
+    // treats 401 as a credential-refresh signal causing infinite retries;
+    // 400 is the correct status for AccessDeniedException).
     const res = await membershipRequest(leaderPort, 'add', `${prefix}-999`);
-    expect(res.status).toBe(401);
+    expect(res.status).toBe(400);
     expect(res.body.__type).toBe('AccessDeniedException');
   }, TIMEOUT_MS);
 
-  // ── Auth: wrong token → 401 ───────────────────────────────────────────────
-  it('Admin auth: wrong Authorization token returns 401 when adminToken is set', async () => {
+  // ── Auth: wrong token → 400 ───────────────────────────────────────────────
+  it('Admin auth: wrong Authorization token returns 400 when adminToken is set', async () => {
     const prefix = makePrefix();
     servers = createClusterWithToken(3, prefix, 'real-token');
     await Promise.all(servers.map(s => s.start()));
@@ -459,7 +461,7 @@ describe('Dynamic Raft membership', () => {
     const leaderPort = getPort(leader);
 
     const res = await membershipRequest(leaderPort, 'add', `${prefix}-999`, 'wrong-token');
-    expect(res.status).toBe(401);
+    expect(res.status).toBe(400);
     expect(res.body.__type).toBe('AccessDeniedException');
   }, TIMEOUT_MS);
 

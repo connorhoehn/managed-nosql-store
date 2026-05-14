@@ -654,7 +654,7 @@ export class RaftClusterServer {
         const got = (req.headers['authorization'] || '').toString();
         const expected = `Bearer ${this.adminToken}`;
         if (!safeCompare(got, expected)) {
-          res.json(401, { __type: 'AccessDeniedException', message: 'Unauthorized' }, { 'Content-Type': DDB_CT });
+          res.json(400, { __type: 'AccessDeniedException', message: 'Unauthorized' }, { 'Content-Type': DDB_CT });
           return;
         }
       }
@@ -668,7 +668,7 @@ export class RaftClusterServer {
         const got = (req.headers['authorization'] || '').toString();
         const expected = `Bearer ${this.adminToken}`;
         if (!safeCompare(got, expected)) {
-          res.json(401, { __type: 'AccessDeniedException', message: 'Unauthorized' }, { 'Content-Type': DDB_CT });
+          res.json(400, { __type: 'AccessDeniedException', message: 'Unauthorized' }, { 'Content-Type': DDB_CT });
           return;
         }
       }
@@ -691,7 +691,7 @@ export class RaftClusterServer {
         const got = (req.headers['authorization'] || '').toString();
         const expected = `Bearer ${this.adminToken}`;
         if (!safeCompare(got, expected)) {
-          res.json(401, { __type: 'AccessDeniedException', message: 'Unauthorized' }, { 'Content-Type': DDB_CT });
+          res.json(400, { __type: 'AccessDeniedException', message: 'Unauthorized' }, { 'Content-Type': DDB_CT });
           return;
         }
       }
@@ -706,7 +706,7 @@ export class RaftClusterServer {
         const got = (req.headers['authorization'] || '').toString();
         const expected = `Bearer ${this.adminToken}`;
         if (!safeCompare(got, expected)) {
-          res.json(401, { __type: 'AccessDeniedException', message: 'Unauthorized' }, { 'Content-Type': DDB_CT });
+          res.json(400, { __type: 'AccessDeniedException', message: 'Unauthorized' }, { 'Content-Type': DDB_CT });
           return;
         }
       }
@@ -717,7 +717,7 @@ export class RaftClusterServer {
     // with 503 so the in-flight queue can empty. Without this, SIGTERM
     // aborts proposals mid-replication.
     if (this._draining) {
-      res.json(503, { __type: 'ServiceUnavailable', message: 'Server is shutting down' }, {
+      res.json(503, { __type: 'ServiceUnavailableException', message: 'Server is shutting down' }, {
         'Content-Type': DDB_CT,
       });
       return;
@@ -1735,7 +1735,7 @@ export class RaftClusterServer {
       const got = (req.headers['authorization'] || '').toString();
       const expected = `Bearer ${this.adminToken}`;
       if (!safeCompare(got, expected)) {
-        res.json(401, { __type: 'AccessDeniedException', message: 'Unauthorized' }, { 'Content-Type': DDB_CT });
+        res.json(400, { __type: 'AccessDeniedException', message: 'Unauthorized' }, { 'Content-Type': DDB_CT });
         return;
       }
     }

@@ -504,7 +504,7 @@ export class HttpServer {
   ): Promise<void> {
     // ─── Drain guard: reject new requests during graceful shutdown ────────────
     if (this._draining) {
-      res.json(503, { __type: 'ServiceUnavailable', message: 'Server is shutting down' }, {
+      res.json(503, { __type: 'ServiceUnavailableException', message: 'Server is shutting down' }, {
         'Content-Type': DDB_CT,
       });
       return;
@@ -727,7 +727,7 @@ export class HttpServer {
       const got = (req.headers['authorization'] || '').toString();
       const expected = `Bearer ${adminToken}`;
       if (got !== expected) {
-        res.json(401, { __type: 'AccessDeniedException', message: 'Unauthorized' });
+        res.json(400, { __type: 'AccessDeniedException', message: 'Unauthorized' });
         return;
       }
     }
