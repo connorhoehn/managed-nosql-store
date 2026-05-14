@@ -58,6 +58,10 @@ import { extractPartitionKeyString } from '../../server/handlers';
 import { TTLSweeper } from '../../ttl/TTLSweeper';
 import { deriveClusterIteratorSecret } from '../../streams/SignedShardIterator';
 import type { Item, Key } from '../../types';
+// RaftMembershipManager is not re-exported from the package root; use the subpath.
+// The ./dist/* wildcard export in distributed-core's package.json covers this path.
+import { RaftMembershipManager } from 'distributed-core/dist/cluster/raft/membership/RaftMembershipManager';
+import { MembershipAdapter } from './MembershipAdapter';
 
 /** How often the adaptive-capacity sweeper runs. Matches HttpServer. */
 const ADAPTIVE_CAPACITY_SWEEP_INTERVAL_MS = 30_000;
@@ -181,6 +185,9 @@ export class RaftClusterServer {
    * TTL userIdentity marker.
    */
   private ttlSweeper: TTLSweeper | undefined;
+  /** Serializes membership changes — rejects concurrent add/remove. */
+  private membershipChangeInProgress = false;
+  private readonly membershipManager = new RaftMembershipManager();
 
   constructor(config: RaftClusterServerConfig) {
     this.httpPort = config.httpPort ?? 8000;
@@ -475,6 +482,12 @@ export class RaftClusterServer {
       return;
     }
 
+    // Dynamic Raft membership — leader-only admin endpoints.
+    // Joint-consensus protocol is handled by RaftMembershipManager (distributed-core).
+    if (req.method === 'POST' && (req.url === '/cluster/membership/add' || req.url === '/cluster/membership/remove')) {
+      return this.handleMembershipChange(req, res);
+    }
+
     // Drain guard: once `drain()` has been called, reject new writes/reads
     // with 503 so the in-flight queue can empty. Without this, SIGTERM
     // aborts proposals mid-replication.
@@ -562,6 +575,73 @@ export class RaftClusterServer {
       perTable.release();
       releaseMirror();
     });
+  }
+
+  /**
+   * Handle POST /cluster/membership/add and /cluster/membership/remove.
+   *
+   * Leader-only. Serialized: a 409 is returned if another change is in flight
+   * (RaftMembershipManager also guards internally, but we add a server-level
+   * gate so the 409 is returned before touching the RaftMembershipManager state).
+   */
+  private async handleMembershipChange(req: AdmissionRequest, res: AdmissionResponse): Promise<void> {
+    if (!this.raftNode.isLeader()) {
+      res.json(503, {
+        __type: 'NotLeaderException',
+        message: `Membership changes must be sent to the leader. Current leader: ${this.raftNode.getLeaderId() ?? 'unknown'}`,
+        leader: this.raftNode.getLeaderId(),
+      });
+      return;
+    }
+
+    if (this.membershipChangeInProgress) {
+      res.json(409, { __type: 'ConflictException', message: 'A membership change is already in progress' });
+      return;
+    }
+
+    let body: { nodeId?: string };
+    try {
+      body = req.body ? JSON.parse(req.body) : {};
+    } catch {
+      res.json(400, { __type: 'SerializationException', message: 'Invalid JSON body' });
+      return;
+    }
+
+    const nodeId = body.nodeId;
+    if (typeof nodeId !== 'string' || !nodeId) {
+      res.json(400, { __type: 'ValidationException', message: '`nodeId` (string) is required' });
+      return;
+    }
+
+    this.membershipChangeInProgress = true;
+    const isAdd = req.url === '/cluster/membership/add';
+    const adapter = new MembershipAdapter(this.raftNode);
+
+    try {
+      if (isAdd) {
+        await this.membershipManager.addServer(nodeId, adapter);
+      } else {
+        await this.membershipManager.removeServer(nodeId, adapter);
+      }
+      const config = adapter.getClusterConfig();
+      res.json(200, { [isAdd ? 'added' : 'removed']: nodeId, config: { members: config.members } });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      // "already a member" / "not a member" → 409 so callers can treat
+      // double-add / double-remove as idempotent at the client level.
+      if (/already a member|not a member/i.test(msg)) {
+        res.json(409, { __type: 'ConflictException', message: msg });
+        return;
+      }
+      if (/not leader/i.test(msg)) {
+        res.json(503, { __type: 'NotLeaderException', message: msg, leader: this.raftNode.getLeaderId() });
+        return;
+      }
+      process.stderr.write(`[MembershipChange] ${msg}\n`);
+      res.json(500, { __type: 'InternalServerError', message: 'Membership change failed' });
+    } finally {
+      this.membershipChangeInProgress = false;
+    }
   }
 
   /**
