@@ -24,13 +24,24 @@
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { execSync } from 'child_process';
+import * as fs from 'fs';
+import * as os from 'os';
 import http from 'http';
+import {
+  createComposeYaml,
+  nodeNames,
+  nodePorts,
+  getStatus as fixtureGetStatus,
+  findLeaderPort as fixtureFindLeaderPort,
+  waitForLeader as fixtureWaitForLeader,
+} from './fixtures/cluster';
 
 const STRESS = process.env['STRESS_TEST'] === '1';
+const NODE_COUNT = parseInt(process.env['CLUSTER_SIZE'] ?? '3', 10);
 const COMPOSE_FILE = 'docker-compose-cluster.example.yml';
 const IMAGE = 'managed-nosql-store:stress-test';
-const PORTS = [8000, 8001, 8002];
-const CONTAINERS = ['ddb-0', 'ddb-1', 'ddb-2'];
+const PORTS = nodePorts(NODE_COUNT);
+const CONTAINERS = nodeNames(NODE_COUNT);
 
 interface ClusterStatus {
   nodeId: string;
@@ -40,7 +51,19 @@ interface ClusterStatus {
 }
 
 function compose(args: string): string {
-  return execSync(`docker compose -f ${COMPOSE_FILE} ${args}`, {
+  if (NODE_COUNT === 3) {
+    // Use the static example file for the default 3-node case (no-regress path).
+    return execSync(`docker compose -f ${COMPOSE_FILE} ${args}`, {
+      env: { ...process.env, MNS_IMAGE: IMAGE },
+      encoding: 'utf8',
+      stdio: ['inherit', 'pipe', 'pipe'],
+    });
+  }
+  // For non-default sizes, use a generated compose file written to tmp.
+  const yaml = createComposeYaml({ nodeCount: NODE_COUNT, image: IMAGE });
+  const tmpFile = os.tmpdir() + `/docker-compose-sigkill-n${NODE_COUNT}.yml`;
+  fs.writeFileSync(tmpFile, yaml);
+  return execSync(`docker compose -f ${tmpFile} ${args}`, {
     env: { ...process.env, MNS_IMAGE: IMAGE },
     encoding: 'utf8',
     stdio: ['inherit', 'pipe', 'pipe'],
@@ -48,38 +71,15 @@ function compose(args: string): string {
 }
 
 async function getStatus(port: number, timeoutMs = 2000): Promise<ClusterStatus> {
-  return new Promise((resolve, reject) => {
-    const req = http.get(`http://127.0.0.1:${port}/cluster/status`, res => {
-      let raw = '';
-      res.on('data', d => { raw += d; });
-      res.on('end', () => {
-        try { resolve(JSON.parse(raw)); }
-        catch (e) { reject(e); }
-      });
-    });
-    req.on('error', reject);
-    req.setTimeout(timeoutMs, () => req.destroy(new Error('status timeout')));
-  });
+  return fixtureGetStatus(port, timeoutMs);
 }
 
 async function findLeaderPort(): Promise<number | null> {
-  for (const port of PORTS) {
-    try {
-      const s = await getStatus(port);
-      if (s.role === 'leader') return port;
-    } catch { /* node not up yet */ }
-  }
-  return null;
+  return fixtureFindLeaderPort(PORTS);
 }
 
 async function waitForLeader(timeoutMs: number): Promise<number> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const port = await findLeaderPort();
-    if (port !== null) return port;
-    await new Promise(r => setTimeout(r, 250));
-  }
-  throw new Error(`No leader elected within ${timeoutMs}ms`);
+  return fixtureWaitForLeader(PORTS, timeoutMs);
 }
 
 interface DdbResponse { status: number; data: any }

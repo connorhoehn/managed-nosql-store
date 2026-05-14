@@ -20,89 +20,39 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
 import http from 'http';
+import {
+  createComposeYaml,
+  nodeNames,
+  nodePorts,
+} from './fixtures/cluster';
 
 const STRESS = process.env['STRESS_TEST'] === '1';
+const NODE_COUNT = parseInt(process.env['CLUSTER_SIZE'] ?? '3', 10);
 const IMAGE = 'managed-nosql-store:stress-test';
 // Unique project name + ports so this test doesn't collide with other
 // concurrent compose-based stress suites running on the same Docker daemon.
+// Use ports 8100+ to avoid collision with the default 8000+ cluster.
 const PROJECT = 'mns-walcorrupt';
-const PORTS = [8100, 8101, 8102];
-const SERVICES = ['ddb-0', 'ddb-1', 'ddb-2'];
+const BASE_PORT = 8100;
+const PORTS = nodePorts(NODE_COUNT, BASE_PORT);
+const SERVICES = nodeNames(NODE_COUNT);
 const CONTAINERS = SERVICES.map(s => `${PROJECT}-${s}`);
 const COMPOSE_FILE = path.join(os.tmpdir(), `docker-compose-${PROJECT}.yml`);
 
 function writeComposeFile(): void {
-  const yaml = `services:
-  ddb-0:
-    image: \${MNS_IMAGE}
-    container_name: ${PROJECT}-ddb-0
-    hostname: ddb-0
-    ports:
-      - "${PORTS[0]}:8000"
-    environment:
-      PORT: "8000"
-      HOST: "0.0.0.0"
-      NODE_ID: "ddb-0"
-      ANNOUNCE_ADDRESS: "ddb-0"
-      CLUSTER_NODES: "ddb-0,ddb-1,ddb-2"
-      CLUSTER_PORT: "9000"
-      CLUSTER_SEEDS: "ddb-0:9000,ddb-1:9000,ddb-2:9000"
-      DATA_DIR: "/var/lib/ddb/raft"
-    volumes:
-      - ddb-0-data:/var/lib/ddb
-    networks:
-      - ddb-cluster
-
-  ddb-1:
-    image: \${MNS_IMAGE}
-    container_name: ${PROJECT}-ddb-1
-    hostname: ddb-1
-    ports:
-      - "${PORTS[1]}:8000"
-    environment:
-      PORT: "8000"
-      HOST: "0.0.0.0"
-      NODE_ID: "ddb-1"
-      ANNOUNCE_ADDRESS: "ddb-1"
-      CLUSTER_NODES: "ddb-0,ddb-1,ddb-2"
-      CLUSTER_PORT: "9000"
-      CLUSTER_SEEDS: "ddb-0:9000,ddb-1:9000,ddb-2:9000"
-      DATA_DIR: "/var/lib/ddb/raft"
-    volumes:
-      - ddb-1-data:/var/lib/ddb
-    networks:
-      - ddb-cluster
-
-  ddb-2:
-    image: \${MNS_IMAGE}
-    container_name: ${PROJECT}-ddb-2
-    hostname: ddb-2
-    ports:
-      - "${PORTS[2]}:8000"
-    environment:
-      PORT: "8000"
-      HOST: "0.0.0.0"
-      NODE_ID: "ddb-2"
-      ANNOUNCE_ADDRESS: "ddb-2"
-      CLUSTER_NODES: "ddb-0,ddb-1,ddb-2"
-      CLUSTER_PORT: "9000"
-      CLUSTER_SEEDS: "ddb-0:9000,ddb-1:9000,ddb-2:9000"
-      DATA_DIR: "/var/lib/ddb/raft"
-    volumes:
-      - ddb-2-data:/var/lib/ddb
-    networks:
-      - ddb-cluster
-
-volumes:
-  ddb-0-data:
-  ddb-1-data:
-  ddb-2-data:
-
-networks:
-  ddb-cluster:
-    driver: bridge
-`;
-  fs.writeFileSync(COMPOSE_FILE, yaml);
+  // Generate using the fixture — mirrors docker-compose-cluster.example.yml exactly
+  // but with PROJECT-prefixed container names and ports starting at BASE_PORT.
+  const yaml = createComposeYaml({
+    nodeCount: NODE_COUNT,
+    basePort: BASE_PORT,
+    image: '${MNS_IMAGE}',
+  });
+  // The fixture generates container_name: ddb-N, but we need PROJECT-ddb-N
+  // to avoid collisions. Patch the container_name and hostname lines.
+  // The hostname stays as ddb-N (used for inter-container DNS inside docker).
+  // Only container_name gets the project prefix.
+  const patched = yaml.replace(/container_name: (ddb-\d+)/g, `container_name: ${PROJECT}-$1`);
+  fs.writeFileSync(COMPOSE_FILE, patched);
 }
 
 interface ClusterStatus {
@@ -233,7 +183,7 @@ async function writeWithLeaderRedirect(
 
 const TIMEOUT = 180_000;
 
-describe.skipIf(!STRESS)('WAL corruption — torn-tail follower recovery', () => {
+describe.skipIf(!STRESS)(`WAL corruption — torn-tail follower recovery (${NODE_COUNT}-node)`, () => {
   beforeAll(async () => {
     // Build the image if missing.
     let haveImage = false;
