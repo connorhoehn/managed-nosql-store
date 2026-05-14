@@ -325,7 +325,7 @@ describe('Graceful shutdown / drain', () => {
     // New requests should be rejected with 503
     const res = await makePost(base, 'ListTables', {});
     expect(res.status).toBe(503);
-    expect(res.data.__type).toBe('ServiceUnavailable');
+    expect(res.data.__type).toBe('ServiceUnavailableException');
 
     await srv.stop();
   });

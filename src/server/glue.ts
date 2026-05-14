@@ -35,6 +35,10 @@ import {
   ValidationException,
   TransactionCanceledException,
   ProvisionedThroughputExceededException,
+  TableAlreadyExistsException,
+  TableNotFoundException,
+  ColdStorageUnavailableException,
+  ItemCollectionSizeLimitExceededException,
 } from '../errors';
 import { currentTraceId } from './trace';
 
@@ -191,7 +195,7 @@ export function ddbErrorEnvelope(err: Error): { status: number; body: object } {
     return { status: 408, body: { error: 'RequestTimeout', message: err.message } };
   }
   if (err instanceof ThrottledError) {
-    return { status: 429, body: { error: 'Throttled', message: err.message } };
+    return { status: 429, body: { __type: 'ProvisionedThroughputExceededException', message: err.message } };
   }
   // Future transport-rejection kinds added upstream: surface a generic 4xx
   // mapping using the rejection's own message rather than falling through
@@ -203,7 +207,10 @@ export function ddbErrorEnvelope(err: Error): { status: number; body: object } {
     return { status: 400, body: { __type: 'ProvisionedThroughputExceededException', message: err.message } };
   }
   if (err instanceof ConditionalCheckFailedException) {
-    return { status: 400, body: { __type: 'ConditionalCheckFailedException', message: err.message } };
+    const body: Record<string, unknown> = { __type: 'ConditionalCheckFailedException', message: err.message };
+    const exc = err as ConditionalCheckFailedException;
+    if (exc.item !== undefined) body['Item'] = exc.item;
+    return { status: 400, body };
   }
   if (err instanceof TransactionCanceledException) {
     return {
@@ -211,7 +218,7 @@ export function ddbErrorEnvelope(err: Error): { status: number; body: object } {
       body: {
         __type: 'TransactionCanceledException',
         message: err.message,
-        CancellationReasons: (err as unknown as { reasons?: unknown }).reasons,
+        CancellationReasons: (err as TransactionCanceledException).cancellationReasons,
       },
     };
   }
@@ -223,6 +230,18 @@ export function ddbErrorEnvelope(err: Error): { status: number; body: object } {
   }
   if (err instanceof ValidationException) {
     return { status: 400, body: { __type: 'ValidationException', message: err.message } };
+  }
+  if (err instanceof TableAlreadyExistsException) {
+    return { status: 400, body: { __type: 'TableAlreadyExistsException', message: err.message } };
+  }
+  if (err instanceof TableNotFoundException) {
+    return { status: 400, body: { __type: 'TableNotFoundException', message: err.message } };
+  }
+  if (err instanceof ColdStorageUnavailableException) {
+    return { status: 503, body: { __type: 'ColdStorageUnavailableException', message: err.message } };
+  }
+  if (err instanceof ItemCollectionSizeLimitExceededException) {
+    return { status: 400, body: { __type: 'ItemCollectionSizeLimitExceededException', message: err.message } };
   }
   // L-1: log details server-side; return a generic message to the client.
   const traceId = currentTraceId();
