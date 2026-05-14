@@ -1292,6 +1292,10 @@ async function handleUpdateTable(store: ItemStore, body: Record<string, unknown>
   if (b.TableClass) {
     store.setTableClass(TableName, b.TableClass);
   }
+  if (b.SSESpecification && typeof b.SSESpecification === 'object') {
+    const sseRaw = b.SSESpecification as { Enabled?: boolean; SSEType?: 'AES256' | 'KMS'; KMSMasterKeyId?: string };
+    store.setSSEDescription(TableName, { enabled: sseRaw.Enabled, sseType: sseRaw.SSEType, kmsMasterKeyId: sseRaw.KMSMasterKeyId });
+  }
 
   const schema = out.tableDescription;
   return { TableDescription: { TableName: schema.tableName, TableStatus: 'UPDATING', KeySchema: buildKeySchema(schema), GlobalSecondaryIndexes: schema.gsis?.map(g => ({ IndexName: g.indexName, KeySchema: buildGSIKeySchema(g), Projection: g.projection, IndexStatus: 'ACTIVE' })) ?? [] } };

@@ -37,7 +37,7 @@
 
 import { RaftStateMachineBase } from 'distributed-core';
 import type { RaftLogEntry, RaftClusterConfig } from 'distributed-core';
-import type { Item, Key, TableSchema } from '../../types';
+import type { Item, Key, TableSchema, GSISchema } from '../../types';
 import type { ChangeFeedEntry } from '../../streams/projections';
 import type { Stream } from '../../streams/StreamManager';
 import { ItemStore } from '../../store/ItemStore';
@@ -113,7 +113,49 @@ export type DynamoCommand =
       snapshotId: string;
     }
   | { type: 'delete-backup'; backupArn: string }
-  | { type: 'set-pitr'; tableName: string; enabled: boolean };
+  | { type: 'set-pitr'; tableName: string; enabled: boolean }
+  // ─── UpdateTable sub-operations (Raft-coordinated schema mutations) ──────
+  // A single `update-table` command carries the full delta so every node
+  // applies the same set of changes atomically in one log entry. The leader
+  // validates and computes the delta before proposing; followers just apply.
+  | {
+      type: 'update-table';
+      tableName: string;
+      /** Add a new GSI. Mutually exclusive with deleteGSI in a single command. */
+      addGSI?: {
+        indexName: string;
+        hashKey: { name: string; type: 'S' | 'N' | 'B' };
+        sortKey?: { name: string; type: 'S' | 'N' | 'B' };
+        projection?: 'ALL' | 'KEYS_ONLY' | { INCLUDE: string[] };
+      };
+      /** Drop a GSI by name. */
+      deleteGSI?: string;
+      /** New billing mode (PROVISIONED | PAY_PER_REQUEST). */
+      billingMode?: import('../../types').BillingMode;
+      provisionedThroughput?: import('../../types').ProvisionedThroughput;
+      /** Stream enable/disable toggle. `undefined` means no change. */
+      streamEnabled?: boolean;
+      streamViewType?: 'NEW_IMAGE' | 'OLD_IMAGE' | 'KEYS_ONLY' | 'NEW_AND_OLD_IMAGES';
+      /** Deletion-protection flag. `undefined` means no change. */
+      deletionProtectionEnabled?: boolean;
+      /** Table storage class. `undefined` means no change. */
+      tableClass?: import('../../types').TableClass;
+      /** SSE settings update. `undefined` means no change. */
+      sseSpecification?: import('../../types').SSESpecification;
+    }
+  // ─── Tag mutations (Raft-coordinated so every replica converges) ─────────
+  // Each tag key-value pair is applied atomically on every node. The leader
+  // validates table existence before proposing; apply is idempotent on replay.
+  | {
+      type: 'tag-resource';
+      tableName: string;
+      tags: Array<{ key: string; value: string }>;
+    }
+  | {
+      type: 'untag-resource';
+      tableName: string;
+      tagKeys: string[];
+    };
 
 /**
  * Result of applying a command.
@@ -129,7 +171,10 @@ export type DynamoCommandResult =
   | { type: 'remove-global-table-replica' }
   | { type: 'create-backup' }
   | { type: 'delete-backup' }
-  | { type: 'set-pitr' };
+  | { type: 'set-pitr' }
+  | { type: 'update-table' }
+  | { type: 'tag-resource' }
+  | { type: 'untag-resource' };
 
 /** A single table block in a snapshot. */
 export interface SnapshotTable {
@@ -410,6 +455,77 @@ export class DynamoStateMachine extends RaftStateMachineBase<DynamoCommand, Dyna
           this.backupsRegistry.recordPitrChange(command.tableName, command.enabled);
         }
         return { type: 'set-pitr' };
+      }
+
+      // ─── UpdateTable schema-mutation commands (Raft-coordinated) ────────
+      // Apply each sub-field independently so partial updates are safe. The
+      // leader pre-validated the payload and computed the delta; we just apply.
+      // All branches are idempotent on replay (setting the same value twice is
+      // a no-op at the ItemStore level).
+
+      case 'update-table': {
+        try {
+          if (command.addGSI) {
+            const gsi: GSISchema = {
+              indexName: command.addGSI.indexName,
+              hashKey: command.addGSI.hashKey,
+              sortKey: command.addGSI.sortKey,
+              projection: typeof command.addGSI.projection === 'string'
+                ? { type: command.addGSI.projection ?? 'ALL' }
+                : command.addGSI.projection
+                  ? { type: 'INCLUDE', nonKeyAttributes: (command.addGSI.projection as { INCLUDE: string[] }).INCLUDE }
+                  : { type: 'ALL' },
+            };
+            this.store.addGSI(command.tableName, gsi);
+          }
+          if (command.deleteGSI) {
+            this.store.removeGSI(command.tableName, command.deleteGSI);
+          }
+          if (command.billingMode !== undefined || command.provisionedThroughput !== undefined) {
+            this.store.updateBillingMode(command.tableName, command.billingMode, command.provisionedThroughput);
+          }
+          if (command.streamEnabled === true) {
+            this.store.enableStream(command.tableName, command.streamViewType);
+          } else if (command.streamEnabled === false) {
+            this.store.disableStream(command.tableName);
+          }
+          if (typeof command.deletionProtectionEnabled === 'boolean') {
+            this.store.setDeletionProtection(command.tableName, command.deletionProtectionEnabled);
+          }
+          if (command.tableClass !== undefined) {
+            this.store.setTableClass(command.tableName, command.tableClass);
+          }
+          if (command.sseSpecification !== undefined) {
+            this.store.setSSEDescription(command.tableName, command.sseSpecification);
+          }
+        } catch (err: any) {
+          // Table not found on replay (e.g., delete-table proposed before apply
+          // ordering was guaranteed). Idempotent: skip silently.
+          if (err?.name !== 'ResourceNotFoundException') throw err;
+        }
+        return { type: 'update-table' };
+      }
+
+      case 'tag-resource': {
+        try {
+          for (const { key, value } of command.tags) {
+            this.store.addTag(command.tableName, key, value);
+          }
+        } catch (err: any) {
+          if (err?.name !== 'ResourceNotFoundException') throw err;
+        }
+        return { type: 'tag-resource' };
+      }
+
+      case 'untag-resource': {
+        try {
+          for (const key of command.tagKeys) {
+            this.store.removeTag(command.tableName, key);
+          }
+        } catch (err: any) {
+          if (err?.name !== 'ResourceNotFoundException') throw err;
+        }
+        return { type: 'untag-resource' };
       }
 
       default:

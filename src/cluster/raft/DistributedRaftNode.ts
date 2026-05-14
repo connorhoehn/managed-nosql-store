@@ -409,6 +409,37 @@ export class DistributedRaftNode {
     await this.propose({ type: 'set-pitr', tableName, enabled });
   }
 
+  // ─── Schema mutation commands (Raft-coordinated) ──────────────────────────
+  // All of these carry a minimal delta so every cluster node applies the
+  // same schema change atomically. The leader validates before proposing.
+
+  /**
+   * Propose an UpdateTable schema change through Raft consensus. The caller
+   * must supply at most one of addGSI/deleteGSI per call — the leader breaks
+   * multi-op UpdateTable requests into separate proposals when needed, or
+   * packs a single compound delta here.
+   */
+  async proposeUpdateTable(delta: import('./DynamoStateMachine').DynamoCommand & { type: 'update-table' }): Promise<void> {
+    this.requireStarted();
+    await this.propose(delta);
+  }
+
+  /**
+   * Propose TagResource through Raft so every replica's tag store converges.
+   */
+  async proposeTagResource(tableName: string, tags: Array<{ key: string; value: string }>): Promise<void> {
+    this.requireStarted();
+    await this.propose({ type: 'tag-resource', tableName, tags });
+  }
+
+  /**
+   * Propose UntagResource through Raft so every replica's tag store converges.
+   */
+  async proposeUntagResource(tableName: string, tagKeys: string[]): Promise<void> {
+    this.requireStarted();
+    await this.propose({ type: 'untag-resource', tableName, tagKeys });
+  }
+
   /**
    * Batch put: write multiple items atomically through a single Raft proposal.
    * All items must be in the same table for atomicity guarantees.
