@@ -86,8 +86,19 @@ export class DistributedRaftNode {
       announceAddress: config.announceAddress ?? '127.0.0.1',
       seedNodes: config.seedNodes ?? [],
       dataDir: config.dataDir ?? './data/raft',
-      electionTimeoutMinMs: config.electionTimeoutMinMs ?? 300,
-      electionTimeoutMaxMs: config.electionTimeoutMaxMs ?? 600,
+      // Election timing tuned for sustained write load. Under heavy HTTP
+      // ingress (e.g. thousands of PutItem/sec), heartbeat scheduling can
+      // be delayed by event-loop contention on the same Node.js process.
+      // A tight election timeout (300-600ms) caused 2-survivor election
+      // storms post-SIGKILL: heartbeats slipped past the timeout, followers
+      // fired competing elections, and the cluster bounced between leaders
+      // every few hundred ms (see managed-nosql-store stress-sigkill-leader
+      // findings). Widening the window gives ~10x heartbeats of headroom
+      // before a follower escalates. Failover takes longer in the no-load
+      // case (~1-2s instead of 300-600ms) but stays well under the 10s
+      // election-time assertion in the chaos test.
+      electionTimeoutMinMs: config.electionTimeoutMinMs ?? 800,
+      electionTimeoutMaxMs: config.electionTimeoutMaxMs ?? 1600,
       heartbeatIntervalMs: config.heartbeatIntervalMs ?? 100,
       useInMemoryTransport: config.useInMemoryTransport ?? false,
     };

@@ -595,6 +595,14 @@ describe.skipIf(!STRESS)('SIGKILL leader — fsync / drain bypass stress', () =>
         const logs = execSync(`docker logs --tail 80 ${killedContainer}`, { encoding: 'utf8' });
         console.error(`[sigkill] tail of ${killedContainer} logs:\n${logs}`);
       } catch { /* container may be gone */ }
+      // Survivor logs — useful for diagnosing election thrashing.
+      for (const c of CONTAINERS) {
+        if (c === killedContainer) continue;
+        try {
+          const logs = execSync(`docker logs --tail 60 ${c} 2>&1 | tail -40`, { encoding: 'utf8' });
+          console.error(`[sigkill] tail of survivor ${c} logs:\n${logs}`);
+        } catch { /* */ }
+      }
     }
     expect(rejoined).toBe(true);
 
