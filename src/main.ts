@@ -19,6 +19,8 @@
 
 import { HttpServer } from './server/HttpServer';
 import { initTracing } from './observability/tracing';
+import { createEncryptionProvider } from 'distributed-core';
+import type { EncryptionProvider } from 'distributed-core';
 
 // ─── Process-level resilience guards ──────────────────────────────────────
 //
@@ -75,9 +77,26 @@ async function main() {
   // haven't set up a collector yet are unaffected.
   initTracing();
 
+  // ─── Encryption-at-rest ────────────────────────────────────────────────
+  // MNS_ENCRYPTION_KEY set → AES-256-GCM encrypted snapshots/backups.
+  // Unset → legacy plain-gzip behaviour (no encryption).
+  // All crypto lives in distributed-core; this module only calls the interface.
+  const encryptionKey = process.env['MNS_ENCRYPTION_KEY'];
+  let encryptionProvider: EncryptionProvider | null = null;
+  if (encryptionKey) {
+    encryptionProvider = createEncryptionProvider({ key: encryptionKey, keyId: 'mns-v1' });
+  } else {
+    process.stderr.write(
+      'WARN: MNS_ENCRYPTION_KEY is not set — snapshots and backups are stored unencrypted. ' +
+      'Set MNS_ENCRYPTION_KEY to enable encryption-at-rest.\n',
+    );
+  }
+
   if (nodeId) {
     // ─── Clustered mode: Raft consensus ───────────────────────────────────
     const { RaftClusterServer } = await import('./cluster/raft/RaftClusterServer');
+    const { SnapshotManager } = await import('./backup/SnapshotManager');
+    const { BackupsRegistry } = await import('./backup/BackupsRegistry');
 
     const peersRaw = process.env['CLUSTER_NODES'] ?? '';
     const peers = peersRaw.split(',').map(s => s.trim()).filter(Boolean);
@@ -86,6 +105,7 @@ async function main() {
     const seedNodes = seedsRaw.split(',').map(s => s.trim()).filter(Boolean);
     const dataDir = process.env['DATA_DIR'] ?? './data/raft';
     const announceAddress = process.env['ANNOUNCE_ADDRESS'] ?? '127.0.0.1';
+    const backupDir = process.env['BACKUP_DIR'] ?? `${dataDir}/backups`;
 
     const server = new RaftClusterServer({
       httpPort: port,
@@ -99,6 +119,15 @@ async function main() {
         announceAddress,
       },
     });
+
+    // Wire BackupsRegistry with encryption provider so snapshot files on disk
+    // are encrypted when MNS_ENCRYPTION_KEY is set. All crypto goes through
+    // distributed-core's EncryptionProvider — no node:crypto calls here.
+    const snapMgr = new SnapshotManager({ backupDir }, encryptionProvider);
+    const backupsReg = new BackupsRegistry(server.getRaftNode().getStore(), snapMgr);
+    server.attachBackupsRegistry(backupsReg);
+    // Expose for replication endpoint (mirrors test-harness _snapMgr pattern).
+    (server as any)._snapMgr = snapMgr;
 
     await server.start();
     process.stdout.write(
@@ -114,7 +143,17 @@ async function main() {
     process.on('SIGINT', gracefulShutdown);
   } else {
     // ─── Standalone mode: single-node, no replication ─────────────────────
+    const { SnapshotManager } = await import('./backup/SnapshotManager');
+    const { BackupsRegistry } = await import('./backup/BackupsRegistry');
+
     const server = new HttpServer(undefined, { port, host });
+
+    // Wire BackupsRegistry for standalone mode with encryption provider.
+    const backupDir = process.env['BACKUP_DIR'] ?? './data/backups';
+    const snapMgr = new SnapshotManager({ backupDir }, encryptionProvider);
+    const store = server.itemStore;
+    const backupsReg = new BackupsRegistry(store, snapMgr);
+    (server as any).backupsRegistry = backupsReg;
 
     await server.start();
     process.stdout.write(`managed-nosql-store listening on ${host}:${port}\n`);

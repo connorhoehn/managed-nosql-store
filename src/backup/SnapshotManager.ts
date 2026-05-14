@@ -1,6 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import zlib from 'zlib';
+import type { EncryptionProvider } from 'distributed-core';
 import { ItemStore } from '../store/ItemStore';
 import { createTable } from '../operations/create-table';
 import { putItem } from '../operations/put-item';
@@ -70,10 +71,12 @@ export interface BackupOptions {
 export class SnapshotManager {
   private backupDir: string;
   private retentionDays: number;
+  private encryptionProvider: EncryptionProvider | null;
 
-  constructor(options: BackupOptions) {
+  constructor(options: BackupOptions, encryptionProvider: EncryptionProvider | null = null) {
     this.backupDir = options.backupDir;
     this.retentionDays = options.retentionDays || 35;
+    this.encryptionProvider = encryptionProvider;
 
     // Create backup directory if it doesn't exist
     if (!fs.existsSync(this.backupDir)) {
@@ -124,18 +127,27 @@ export class SnapshotManager {
     let onDiskBytes: number;
 
     if (compressionDisabled) {
-      // Uncompressed path — write raw JSON for debugging convenience.
+      // Uncompressed path — write raw JSON (or encrypted JSON) for debugging.
       snapshotPath = path.join(this.backupDir, `${snapshotId}.json`);
-      atomicWriteSync(snapshotPath, serialized);
-      onDiskBytes = Buffer.byteLength(serialized, 'utf8');
+      let bytes: Buffer = Buffer.from(serialized, 'utf8');
+      if (this.encryptionProvider) {
+        const aad = Buffer.from(`snapshot:${snapshotId}`, 'utf8');
+        bytes = this.encryptionProvider.encrypt(bytes, aad);
+      }
+      atomicWriteSync(snapshotPath, bytes);
+      onDiskBytes = bytes.length;
     } else {
-      // Compressed path — gzip then write to .json.gz atomically.
-      // Write-temp → fsync → rename matches the uncompressed contract so a
-      // crash mid-write can't leave a partial file at the final path.
+      // Compressed path — gzip then optionally encrypt, then write atomically.
+      // Order: JSON → gzip → [encrypt] → disk.
+      // Read order (restoreSnapshot): disk → [decrypt] → gunzip → JSON.parse.
       snapshotPath = path.join(this.backupDir, `${snapshotId}.json.gz`);
-      const compressed = zlib.gzipSync(Buffer.from(serialized, 'utf8'));
-      atomicWriteSync(snapshotPath, compressed);
-      onDiskBytes = compressed.length;
+      let bytes: Buffer = zlib.gzipSync(Buffer.from(serialized, 'utf8'));
+      if (this.encryptionProvider) {
+        const aad = Buffer.from(`snapshot:${snapshotId}`, 'utf8');
+        bytes = this.encryptionProvider.encrypt(bytes, aad);
+      }
+      atomicWriteSync(snapshotPath, bytes);
+      onDiskBytes = bytes.length;
     }
 
     // sizeBytes reflects the on-disk (compressed) footprint so DescribeBackup
@@ -221,23 +233,50 @@ export class SnapshotManager {
   /**
    * Restore store from a snapshot.
    *
+   * Read order: disk → [decrypt] → maybe-gunzip → JSON.parse
+   *
    * Reads `.json.gz` first (preferred), then falls back to `.json` so that
    * legacy uncompressed snapshots written by older versions keep working
    * without any migration step.
+   *
+   * When encryption is enabled the on-disk bytes are opaque (the encrypted
+   * envelope wraps the gzip), so gzip detection must happen AFTER decryption.
+   * This also handles replication: `writeSnapshotBytes` uses magic-byte
+   * detection which fails for encrypted bytes (no gzip magic in the envelope),
+   * so an encrypted+gzip file may arrive stored under `.json`. After decrypt
+   * we probe the actual bytes for gzip regardless of extension.
    */
   restoreSnapshot(snapshotId: string): SnapshotData {
+    const aad = this.encryptionProvider
+      ? Buffer.from(`snapshot:${snapshotId}`, 'utf8')
+      : undefined;
+
     const gzPath = path.join(this.backupDir, `${snapshotId}.json.gz`);
+    const jsonPath = path.join(this.backupDir, `${snapshotId}.json`);
+
+    let bytes: Buffer;
     if (fs.existsSync(gzPath)) {
-      const compressed = fs.readFileSync(gzPath);
-      const decompressed = zlib.gunzipSync(compressed);
+      bytes = fs.readFileSync(gzPath);
+    } else if (fs.existsSync(jsonPath)) {
+      bytes = fs.readFileSync(jsonPath);
+    } else {
+      throw new Error(`Snapshot not found: ${snapshotId}`);
+    }
+
+    // Decrypt first (throws on auth failure, wrong key, or tampered bytes).
+    if (this.encryptionProvider) {
+      bytes = this.encryptionProvider.decrypt(bytes, aad);
+    }
+
+    // Probe for gzip AFTER decryption: encrypted files look opaque until
+    // decrypted, and encrypted+gzip bytes may be stored under .json when
+    // received via writeSnapshotBytes (which infers extension from magic bytes).
+    if (isGzipped(bytes)) {
+      const decompressed = zlib.gunzipSync(bytes);
       return JSON.parse(decompressed.toString('utf8')) as SnapshotData;
     }
 
-    const jsonPath = path.join(this.backupDir, `${snapshotId}.json`);
-    if (!fs.existsSync(jsonPath)) {
-      throw new Error(`Snapshot not found: ${snapshotId}`);
-    }
-    return JSON.parse(fs.readFileSync(jsonPath, 'utf8')) as SnapshotData;
+    return JSON.parse(bytes.toString('utf8')) as SnapshotData;
   }
 
   /**
