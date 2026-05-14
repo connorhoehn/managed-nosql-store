@@ -90,7 +90,7 @@ describe('TransactWriteItems', () => {
       if (e instanceof TransactionCanceledException) err = e;
     }
     expect(err).toBeDefined();
-    expect(err!.cancellationReasons[0].code).toBe('ConditionalCheckFailed');
+    expect(err!.cancellationReasons[0].Code).toBe('ConditionalCheckFailed');
   });
 
   it('Delete in transaction removes item', async () => {
@@ -125,6 +125,31 @@ describe('TransactWriteItems', () => {
         }},
       ],
     })).rejects.toThrow(TransactionCanceledException);
+  });
+
+  it('CancellationReasons use PascalCase Code/Message (wire shape)', async () => {
+    let err: TransactionCanceledException | undefined;
+    try {
+      await transactWriteItems(store, {
+        transactItems: [
+          { ConditionCheck: {
+            tableName: 'accounts',
+            key: { accountId: { S: 'acc1' } },
+            conditionExpression: 'balance > :min',
+            expressionAttributeValues: { ':min': { N: '9999' } },
+          }},
+        ],
+      });
+    } catch (e) {
+      if (e instanceof TransactionCanceledException) err = e;
+    }
+    expect(err).toBeDefined();
+    // AWS wire shape: PascalCase Code and Message, NOT lowercase code/message
+    const reason = err!.cancellationReasons[0];
+    expect(reason).toHaveProperty('Code', 'ConditionalCheckFailed');
+    expect(reason).toHaveProperty('Message');
+    expect(reason).not.toHaveProperty('code');
+    expect(reason).not.toHaveProperty('message');
   });
 });
 

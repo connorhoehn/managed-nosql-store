@@ -95,7 +95,9 @@ function mapError(err: unknown): { status: number; body: object } {
     return { status: 400, body: { __type: 'ProvisionedThroughputExceededException', message: (err as Error).message } };
   }
   if (err instanceof ConditionalCheckFailedException) {
-    return { status: 400, body: { __type: 'ConditionalCheckFailedException', message: (err as Error).message } };
+    const body: Record<string, unknown> = { __type: 'ConditionalCheckFailedException', message: (err as Error).message };
+    if (err.item !== undefined) body['Item'] = err.item;
+    return { status: 400, body };
   }
   if (err instanceof TransactionCanceledException) {
     return { status: 400, body: { __type: 'TransactionCanceledException', message: (err as Error).message, CancellationReasons: (err as TransactionCanceledException).cancellationReasons } };
@@ -206,6 +208,149 @@ function buildItemCollectionMetrics(
   } catch {
     return undefined;
   }
+}
+
+/**
+ * Collect all unique (AttributeName, AttributeType) pairs from the table's
+ * hash/sort keys plus every GSI and LSI key. Each name appears exactly once
+ * even if referenced by multiple indexes. Sorted alphabetically by name for
+ * deterministic output (matches AWS behaviour).
+ */
+function buildAttributeDefinitions(schema: import('../types').TableSchema): Array<{ AttributeName: string; AttributeType: string }> {
+  const seen = new Map<string, string>();
+  const add = (name: string, type: string) => {
+    if (!seen.has(name)) seen.set(name, type);
+  };
+  add(schema.hashKey.name, schema.hashKey.type);
+  if (schema.sortKey) add(schema.sortKey.name, schema.sortKey.type);
+  for (const g of schema.gsis ?? []) {
+    add(g.hashKey.name, g.hashKey.type);
+    if (g.sortKey) add(g.sortKey.name, g.sortKey.type);
+  }
+  for (const l of schema.lsis ?? []) {
+    add(l.sortKey.name, l.sortKey.type);
+  }
+  return Array.from(seen.entries())
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([AttributeName, AttributeType]) => ({ AttributeName, AttributeType }));
+}
+
+/**
+ * Build the full AWS-shape TableDescription from a TableSchema plus live
+ * store stats. Used by CreateTable, DescribeTable and UpdateTable so they
+ * all emit the same canonical response shape.
+ *
+ * @param schema  – the TableSchema from the store
+ * @param status  – 'ACTIVE' | 'CREATING' | 'UPDATING' | 'DELETING' (caller owns this)
+ * @param itemCount     – live item count (0 for new tables)
+ * @param tableSizeBytes – live table byte size (0 for new tables)
+ * @param store   – optional; when provided GSI/LSI live stats are filled in
+ * @param globalTablesRegistry – optional; when provided Replicas block is filled
+ */
+function buildTableDescription(
+  schema: import('../types').TableSchema,
+  status: 'ACTIVE' | 'CREATING' | 'UPDATING' | 'DELETING',
+  itemCount: number,
+  tableSizeBytes: number,
+  store?: ItemStore,
+  globalTablesRegistry?: import('../global-tables/GlobalTablesRegistry').GlobalTablesRegistry,
+): Record<string, unknown> {
+  const tableName = schema.tableName;
+  const tableArn = `arn:aws:dynamodb:local:000000000000:table/${tableName}`;
+
+  const table: Record<string, unknown> = {
+    TableName: tableName,
+    TableStatus: status,
+    KeySchema: buildKeySchema(schema),
+    AttributeDefinitions: buildAttributeDefinitions(schema),
+    ItemCount: itemCount,
+    TableSizeBytes: tableSizeBytes,
+    TableArn: tableArn,
+    CreationDateTime: schema.createdAt ?? 0,
+    BillingModeSummary: {
+      BillingMode: schema.billingMode ?? 'PAY_PER_REQUEST',
+      ...(schema.billingMode !== 'PROVISIONED' ? { LastUpdateToPayPerRequestDateTime: schema.createdAt ?? 0 } : {}),
+    },
+  };
+
+  if (schema.tableId) table['TableId'] = schema.tableId;
+
+  if (schema.provisionedThroughput) {
+    table['ProvisionedThroughput'] = {
+      ReadCapacityUnits: schema.provisionedThroughput.ReadCapacityUnits,
+      WriteCapacityUnits: schema.provisionedThroughput.WriteCapacityUnits,
+    };
+  }
+
+  // Always emit GlobalSecondaryIndexes (empty array when no GSIs) — matches
+  // the response shape that UpdateTable and DeleteTable previously returned
+  // and which tests depend on.
+  table['GlobalSecondaryIndexes'] = (schema.gsis ?? []).map(g => ({
+    IndexName: g.indexName,
+    KeySchema: buildGSIKeySchema(g),
+    Projection: {
+      ProjectionType: g.projection.type,
+      ...(g.projection.nonKeyAttributes ? { NonKeyAttributes: g.projection.nonKeyAttributes } : {}),
+    },
+    IndexStatus: status === 'CREATING' ? 'CREATING' : 'ACTIVE',
+    ItemCount: store ? store.getGSIItemCount(tableName, g.indexName) : 0,
+    IndexSizeBytes: store ? store.getGSIIndexSizeBytes(tableName, g.indexName) : 0,
+  }));
+
+  if (schema.lsis && schema.lsis.length > 0) {
+    table['LocalSecondaryIndexes'] = schema.lsis.map(l => ({
+      IndexName: l.indexName,
+      KeySchema: [
+        { AttributeName: schema.hashKey.name, KeyType: 'HASH' },
+        { AttributeName: l.sortKey.name, KeyType: 'RANGE' },
+      ],
+      Projection: {
+        ProjectionType: l.projection.type,
+        ...(l.projection.nonKeyAttributes ? { NonKeyAttributes: l.projection.nonKeyAttributes } : {}),
+      },
+      IndexSizeBytes: store ? store.getLSIIndexSizeBytes(tableName, l.indexName) : 0,
+      ItemCount: store ? store.getLSIItemCount(tableName, l.indexName) : 0,
+    }));
+  }
+
+  if (schema.streamEnabled) {
+    table['StreamSpecification'] = {
+      StreamEnabled: true,
+      StreamViewType: schema.streamViewType ?? 'NEW_AND_OLD_IMAGES',
+    };
+    if (store) {
+      const latestStreamArn = store.streams.getStreamArn(tableName);
+      if (latestStreamArn) table['LatestStreamArn'] = latestStreamArn;
+    }
+  }
+
+  if (schema.deletionProtectionEnabled === true) {
+    table['DeletionProtectionEnabled'] = true;
+  }
+  if (schema.tableClass) {
+    table['TableClassSummary'] = { TableClass: schema.tableClass };
+  }
+  if (schema.sseDescription) {
+    const sse: Record<string, unknown> = { Status: schema.sseDescription.status };
+    if (schema.sseDescription.sseType) sse['SSEType'] = schema.sseDescription.sseType;
+    if (schema.sseDescription.kmsMasterKeyArn) sse['KMSMasterKeyArn'] = schema.sseDescription.kmsMasterKeyArn;
+    table['SSEDescription'] = sse;
+  }
+
+  if (globalTablesRegistry) {
+    const entry = globalTablesRegistry.tryDescribe(tableName);
+    if (entry) {
+      table['Replicas'] = Array.from(entry.replicas.values()).map(r => ({
+        RegionName: r.regionId,
+        ReplicaStatus: r.status,
+        ReplicaStatusDescription: undefined,
+        ReplicaStatusPercentProgress: r.status === 'ACTIVE' ? '100' : '50',
+        ...(r.lastUnreachableAt ? { ReplicaInaccessibleDateTime: r.lastUnreachableAt / 1000 } : {}),
+      }));
+    }
+  }
+
+  return table;
 }
 
 async function handleCreateTable(store: ItemStore, body: Record<string, unknown>): Promise<object> {
@@ -329,7 +474,8 @@ async function handleCreateTable(store: ItemStore, body: Record<string, unknown>
       ? { enabled: sseSpecRaw.Enabled, sseType: sseSpecRaw.SSEType, kmsMasterKeyId: sseSpecRaw.KMSMasterKeyId }
       : undefined,
   });
-  return { TableDescription: { TableName, TableStatus: 'CREATING' } };
+  const schema = store.getSchema(TableName);
+  return { TableDescription: buildTableDescription(schema, 'CREATING', 0, 0, store) };
 }
 
 async function handlePutItem(store: ItemStore, body: Record<string, unknown>, capacityManager?: CapacityManager): Promise<object> {
@@ -356,6 +502,7 @@ async function handlePutItem(store: ItemStore, body: Record<string, unknown>, ca
     item,
     conditionExpression: b.ConditionExpression,
     returnValues: b.ReturnValues,
+    returnValuesOnConditionCheckFailure: b.ReturnValuesOnConditionCheckFailure,
     expressionAttributeNames: b.ExpressionAttributeNames,
     expressionAttributeValues: b.ExpressionAttributeValues,
   });
@@ -443,6 +590,7 @@ async function handleUpdateItem(store: ItemStore, body: Record<string, unknown>,
     updateExpression: b.UpdateExpression,
     conditionExpression: b.ConditionExpression,
     returnValues: b.ReturnValues,
+    returnValuesOnConditionCheckFailure: b.ReturnValuesOnConditionCheckFailure,
     expressionAttributeNames: b.ExpressionAttributeNames,
     expressionAttributeValues: b.ExpressionAttributeValues,
   });
@@ -496,6 +644,7 @@ async function handleDeleteItem(store: ItemStore, body: Record<string, unknown>,
     key,
     conditionExpression: b.ConditionExpression,
     returnValues: b.ReturnValues,
+    returnValuesOnConditionCheckFailure: b.ReturnValuesOnConditionCheckFailure,
     expressionAttributeNames: b.ExpressionAttributeNames,
     expressionAttributeValues: b.ExpressionAttributeValues,
   });
@@ -601,100 +750,7 @@ async function handleDescribeTable(store: ItemStore, body: Record<string, unknow
   const schema = await store.describeTable(tableName);
   const itemCount = store.getItemCount(tableName);
   const tableSizeBytes = store.getTableSizeBytes(tableName);
-
-  const tableArn = `arn:aws:dynamodb:local:000000000000:table/${tableName}`;
-
-  const table: Record<string, unknown> = {
-    TableName: schema.tableName,
-    TableId: schema.tableId,
-    TableArn: tableArn,
-    TableStatus: 'ACTIVE',
-    KeySchema: buildKeySchema(schema),
-    ItemCount: itemCount,
-    TableSizeBytes: tableSizeBytes,
-    CreationDateTime: schema.createdAt ?? 0,
-    BillingModeSummary: {
-      BillingMode: schema.billingMode ?? 'PAY_PER_REQUEST',
-      ...(schema.billingMode !== 'PROVISIONED' ? { LastUpdateToPayPerRequestDateTime: schema.createdAt ?? 0 } : {}),
-    },
-  };
-
-  if (schema.streamEnabled) {
-    table['StreamSpecification'] = {
-      StreamEnabled: true,
-      StreamViewType: schema.streamViewType ?? 'NEW_AND_OLD_IMAGES',
-    };
-    const latestStreamArn = store.streams.getStreamArn(tableName);
-    if (latestStreamArn) {
-      table['LatestStreamArn'] = latestStreamArn;
-    }
-  }
-
-  if (schema.gsis && schema.gsis.length > 0) {
-    table['GlobalSecondaryIndexes'] = schema.gsis.map(g => ({
-      IndexName: g.indexName,
-      KeySchema: buildGSIKeySchema(g),
-      Projection: { ProjectionType: g.projection.type, ...(g.projection.nonKeyAttributes ? { NonKeyAttributes: g.projection.nonKeyAttributes } : {}) },
-      IndexStatus: 'ACTIVE',
-      ItemCount: store.getGSIItemCount(tableName, g.indexName),
-      IndexSizeBytes: store.getGSIIndexSizeBytes(tableName, g.indexName),
-    }));
-  }
-
-  if (schema.lsis && schema.lsis.length > 0) {
-    table['LocalSecondaryIndexes'] = schema.lsis.map(l => ({
-      IndexName: l.indexName,
-      KeySchema: [
-        { AttributeName: schema.hashKey.name, KeyType: 'HASH' },
-        { AttributeName: l.sortKey.name, KeyType: 'RANGE' },
-      ],
-      Projection: { ProjectionType: l.projection.type, ...(l.projection.nonKeyAttributes ? { NonKeyAttributes: l.projection.nonKeyAttributes } : {}) },
-      IndexSizeBytes: store.getLSIIndexSizeBytes(tableName, l.indexName),
-      ItemCount: store.getLSIItemCount(tableName, l.indexName),
-    }));
-  }
-
-  if (schema.provisionedThroughput) {
-    table['ProvisionedThroughput'] = {
-      ReadCapacityUnits: schema.provisionedThroughput.ReadCapacityUnits,
-      WriteCapacityUnits: schema.provisionedThroughput.WriteCapacityUnits,
-    };
-  }
-  // Previously-PARTIAL CreateTable fields now round-tripped via DescribeTable:
-  if (schema.deletionProtectionEnabled === true) {
-    table['DeletionProtectionEnabled'] = true;
-  }
-  if (schema.tableClass) {
-    table['TableClassSummary'] = { TableClass: schema.tableClass };
-  }
-  if (schema.sseDescription) {
-    const sse: Record<string, unknown> = { Status: schema.sseDescription.status };
-    if (schema.sseDescription.sseType) sse['SSEType'] = schema.sseDescription.sseType;
-    if (schema.sseDescription.kmsMasterKeyArn) sse['KMSMasterKeyArn'] = schema.sseDescription.kmsMasterKeyArn;
-    table['SSEDescription'] = sse;
-  }
-  if (schema.streamEnabled) {
-    table['StreamSpecification'] = {
-      StreamEnabled: true,
-      StreamViewType: schema.streamViewType ?? 'NEW_AND_OLD_IMAGES',
-    };
-  }
-
-  // Emit Replicas block for global tables. boto3 waiters poll ReplicaStatus
-  // and ReplicaStatusPercentProgress to decide when replication is ready.
-  if (ctx?.globalTablesRegistry) {
-    const entry = ctx.globalTablesRegistry.tryDescribe(tableName);
-    if (entry) {
-      table['Replicas'] = Array.from(entry.replicas.values()).map(r => ({
-        RegionName: r.regionId,
-        ReplicaStatus: r.status,
-        ReplicaStatusDescription: undefined,
-        ReplicaStatusPercentProgress: r.status === 'ACTIVE' ? '100' : '50',
-        ...(r.lastUnreachableAt ? { ReplicaInaccessibleDateTime: r.lastUnreachableAt / 1000 } : {}),
-      }));
-    }
-  }
-
+  const table = buildTableDescription(schema, 'ACTIVE', itemCount, tableSizeBytes, store, ctx?.globalTablesRegistry);
   return { Table: table };
 }
 
@@ -710,8 +766,32 @@ function buildGSIKeySchema(gsi: { hashKey: { name: string }; sortKey?: { name: s
   return ks;
 }
 
-async function handleListTables(store: ItemStore, _body: Record<string, unknown>): Promise<object> {
-  return { TableNames: await store.listTables() };
+async function handleListTables(store: ItemStore, body: Record<string, unknown>): Promise<object> {
+  const b = body as any;
+  const exclusiveStartTableName: string | undefined = b.ExclusiveStartTableName;
+  const rawLimit: unknown = b.Limit;
+  // AWS DynamoDB caps Limit at 100; default is 100 when not specified.
+  const limit = typeof rawLimit === 'number' ? Math.min(rawLimit, 100) : 100;
+
+  // Fetch all tables, sort alphabetically (AWS sorts)
+  const allTables = (await store.listTables()).sort((a, b) => a.localeCompare(b));
+
+  // Apply ExclusiveStartTableName: skip up to and including the start key
+  let startIdx = 0;
+  if (exclusiveStartTableName) {
+    const idx = allTables.indexOf(exclusiveStartTableName);
+    startIdx = idx === -1 ? allTables.length : idx + 1;
+  }
+
+  const page = allTables.slice(startIdx, startIdx + limit);
+  const resp: Record<string, unknown> = { TableNames: page };
+
+  // Emit LastEvaluatedTableName when there are more tables after this page
+  if (startIdx + limit < allTables.length) {
+    resp['LastEvaluatedTableName'] = page[page.length - 1];
+  }
+
+  return resp;
 }
 
 async function handleBatchGetItem(store: ItemStore, body: Record<string, unknown>, capacityManager?: CapacityManager): Promise<object> {
@@ -1322,8 +1402,10 @@ async function handleUpdateTable(store: ItemStore, body: Record<string, unknown>
     store.setSSEDescription(TableName, { enabled: sseRaw.Enabled, sseType: sseRaw.SSEType, kmsMasterKeyId: sseRaw.KMSMasterKeyId });
   }
 
-  const schema = out.tableDescription;
-  return { TableDescription: { TableName: schema.tableName, TableStatus: 'UPDATING', KeySchema: buildKeySchema(schema), GlobalSecondaryIndexes: schema.gsis?.map(g => ({ IndexName: g.indexName, KeySchema: buildGSIKeySchema(g), Projection: g.projection, IndexStatus: 'ACTIVE' })) ?? [] } };
+  const updatedSchema = store.getSchema(TableName);
+  const itemCount = store.getItemCount(TableName);
+  const tableSizeBytes = store.getTableSizeBytes(TableName);
+  return { TableDescription: buildTableDescription(updatedSchema, 'UPDATING', itemCount, tableSizeBytes, store, ctx?.globalTablesRegistry) };
 }
 
 async function handleDescribeTimeToLive(store: ItemStore, body: Record<string, unknown>): Promise<object> {

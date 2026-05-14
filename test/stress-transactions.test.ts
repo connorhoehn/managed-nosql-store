@@ -420,9 +420,9 @@ describe('Mixed ConditionCheck + Put + Update + Delete in single transaction', (
     expect(err).toBeDefined();
     expect(err!.cancellationReasons).toHaveLength(2);
     // First item (Put) should have no failure reason
-    expect(err!.cancellationReasons[0].code).toBe('None');
+    expect(err!.cancellationReasons[0].Code).toBe('None');
     // Second item (ConditionCheck) should have failed
-    expect(err!.cancellationReasons[1].code).toBe('ConditionalCheckFailed');
+    expect(err!.cancellationReasons[1].Code).toBe('ConditionalCheckFailed');
   });
 });
 
