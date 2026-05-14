@@ -59,9 +59,11 @@ are exercised by the shadow workloads.
 - **Batch ops.** BatchGetItem (100 keys), BatchWriteItem (25 requests).
   UnprocessedItems / UnprocessedKeys always emitted (DDB shape compat,
   even when empty).
-- **Transactions.** TransactWriteItems (ConditionCheck/Put/Update/Delete,
-  all-or-nothing), TransactGetItems. ClientRequestToken honored with an
-  idempotency window (wave-7).
+- **Transactions.** TransactWriteItems (ConditionCheck/Put/Update/Delete;
+  atomic pre-flight condition check, best-effort phase-2 apply — see
+  `docs/api-reference.md#transactwriteitems` and `ROADMAP.md` for the
+  honest rollback semantics), TransactGetItems. ClientRequestToken
+  honored with an idempotency window (wave-7).
 - **Indexes.** GSI up to 20 per table, LSI up to 5, all projection types
   (KEYS_ONLY / INCLUDE / ALL). GSI projection enforced on read
   (defense-in-depth, wave-7).

@@ -76,6 +76,32 @@ function validateClientRequestToken(token: string): void {
   }
 }
 
+/**
+ * TransactWriteItems — atomic pre-flight, best-effort apply.
+ *
+ * Honest semantics (the README's older "all-or-nothing ACID" framing
+ * overstated the contract — see ROADMAP.md "Honest TransactWriteItems
+ * rollback semantics"):
+ *
+ *  1. **Phase 1 (pre-flight).** Every `ConditionExpression` on every
+ *     `ConditionCheck` / `Put` / `Update` / `Delete` leg is evaluated
+ *     against the current store snapshot. If *any* condition fails, the
+ *     entire transaction is rolled back (no writes applied) via a
+ *     `TransactionCanceledException` with per-item cancellation reasons.
+ *     This is the true "all-or-nothing" guarantee.
+ *
+ *  2. **Phase 2 (apply).** Once every condition has passed, writes are
+ *     applied synchronously in order against the in-memory store. There
+ *     is **no journaled undo path**: a hypothetical mid-phase-2 throw
+ *     would leave earlier writes in the transaction applied and later
+ *     writes skipped.
+ *
+ * This is safe in practice today because phase-2 writes are synchronous
+ * `Map` operations (`store.put` / `store.delete`) that do not throw
+ * under normal operation. The journaled-undo follow-up — capture
+ * pre-images, replay on failure — is tracked in ROADMAP.md and is the
+ * route to true ACID rollback.
+ */
 export function transactWriteItems(store: ItemStore, input: TransactWriteItemsInput): void {
   if (input.clientRequestToken) {
     validateClientRequestToken(input.clientRequestToken);
@@ -195,7 +221,14 @@ function executeTransactWrite(store: ItemStore, input: TransactWriteItemsInput):
     throw new TransactionCanceledException(cancellationReasons);
   }
 
-  // Phase 2: apply all writes (all conditions passed)
+  // Phase 2: apply all writes (all conditions passed).
+  //
+  // No journaled undo here — see the JSDoc on `transactWriteItems` and
+  // ROADMAP.md "Honest TransactWriteItems rollback semantics". Phase-2
+  // writes are synchronous `Map` ops that don't throw, so a partial-apply
+  // tear is not reachable under normal operation. If this loop ever grows
+  // a call that *can* throw (async I/O, schema-derived validation, etc.),
+  // either add an undo log or restore the pre-images explicitly.
   for (const req of transactItems) {
     if ('Put' in req) {
       const { tableName, item } = req.Put;

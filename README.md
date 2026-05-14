@@ -315,7 +315,7 @@ Reads stay synchronous-against-hot for `GetItem` / `Query` / `Scan` — the cold
 - **CRUD:** PutItem, GetItem, UpdateItem, DeleteItem
 - **Query & Scan:** KeyConditionExpression, FilterExpression, ProjectionExpression, parallel scan (`Segment`/`TotalSegments`), pagination
 - **Batch:** BatchGetItem (100/op), BatchWriteItem (25/op)
-- **Transactions:** TransactWriteItems, TransactGetItems
+- **Transactions:** TransactWriteItems (atomic pre-flight condition check, best-effort apply — see [API Reference](docs/api-reference.md#transactwriteitems) for honest semantics), TransactGetItems (snapshot-isolated)
 - **Indexes:** GSI (up to 20/table, KEYS_ONLY/INCLUDE/ALL), LSI
 - **Expressions:** Condition, Update (SET/ADD/REMOVE/DELETE, `if_not_exists`, `list_append`, arithmetic), KeyCondition, Filter, Projection
 - **Streams:** `NEW_IMAGE` / `OLD_IMAGE` / `KEYS_ONLY` / `NEW_AND_OLD_IMAGES`; `GetShardIterator` / `GetRecords` with at-least-once consumer pattern (see `docs/streams-consumer-guide.md`)

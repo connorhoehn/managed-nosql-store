@@ -36,8 +36,8 @@ Roughly ordered by priority (top items unblock real users; bottom items are nice
 
 #### Honest `TransactWriteItems` rollback semantics
 - **Today:** two-phase condition-check-then-apply. Condition failures roll the whole txn back (pre-flight phase). There's no rollback once phase-2 begins; a mid-write throw leaves writes partially applied.
-- **Should:** journal phase-2 writes and roll them back on failure, *or* downgrade the README's "all-or-nothing ACID" wording to match what's actually delivered (best-effort apply after pre-flight condition check). Practically safe today because phase-2 writes are synchronous `Map` ops that don't throw — but the contract is stronger than the implementation.
-- **Effort:** ½ day to soften wording; 2–3 days to add a journaled undo path.
+- **Wording softened (wave1-mns-3):** README + `docs/api-reference.md` + `.planning/DYNAMODB_PAPER_PARITY.md` + the `transactWriteItems` JSDoc now describe the actual semantics: *pre-flight condition check rolls back the whole transaction; mid-phase-2 errors are not rolled back. The current implementation does not journal phase-2 writes; phase-2 writes are synchronous `Map` ops that do not throw under normal operation.* The previous "all-or-nothing ACID" framing overstated the contract.
+- **Future work — journaled undo path:** to deliver true ACID rollback, journal each phase-2 write (capture pre-image, append to an in-memory undo log) and replay the log in reverse on a mid-write throw. Estimated 2–3 days. Pick up when a real consumer needs the stronger contract (no consumer needs it today because phase-2 writes don't throw in practice).
 
 ### Closed
 

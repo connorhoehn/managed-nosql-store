@@ -70,7 +70,7 @@ The remaining gaps are primarily operational/cloud-native features (auto-scaling
 
 | Concept | Status | Implementation |
 |---------|--------|----------------|
-| TransactWriteItems (ACID) | ✅ Done | `transactWriteItems` — condition check + atomic apply |
+| TransactWriteItems (atomic pre-flight, best-effort apply) | ✅ Done | `transactWriteItems` — pre-flight condition check rolls back the whole txn on any failure; phase-2 writes are synchronous `Map` ops (no journaled undo today, safe because they don't throw). See `ROADMAP.md` for the journaled-undo follow-up. |
 | TransactGetItems | ✅ Done | `transactGetItems` — consistent snapshot reads |
 | Timestamp ordering | ✅ Done | HLC-based ordering in global tables |
 | Two-phase commit (cross-partition) | ✅ Done | `TwoPhaseTransactionCoordinator` (v0.15.0) |
