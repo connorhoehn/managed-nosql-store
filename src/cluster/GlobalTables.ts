@@ -25,15 +25,14 @@
  * and the `CrossDCReplicator` streams those mutations to all peer regions.
  */
 
-import { HybridLogicalClock } from 'distributed-core/dist/crdt/HybridLogicalClock';
-import type { HLCTimestamp } from 'distributed-core/dist/crdt/HybridLogicalClock';
-import { CrossDCReplicator } from 'distributed-core/dist/cluster/replication/CrossDCReplicator';
-import { InMemoryCrossDCCursorStore } from 'distributed-core/dist/cluster/replication/CrossDCCursorStore';
-import type { CrossDCCursorStore } from 'distributed-core/dist/cluster/replication/CrossDCCursorStore';
-import { InMemoryChangeFeed } from 'distributed-core/dist/cluster/changefeed/InMemoryChangeFeed';
-import type { ChangeFeed, Mutation } from 'distributed-core/dist/cluster/changefeed/ChangeFeed';
-import { LWWRegister } from 'distributed-core/dist/crdt/LWWRegister';
-import type { LWWRegisterState } from 'distributed-core/dist/crdt/LWWRegister';
+import { HybridLogicalClock, LWWRegister } from 'distributed-core/crdt';
+import type { HLCTimestamp, LWWRegisterState } from 'distributed-core/crdt';
+import {
+  CrossDCReplicator,
+  InMemoryCrossDCCursorStore,
+  InMemoryChangeFeed,
+} from 'distributed-core/cluster';
+import type { CrossDCCursorStore, ChangeFeed, Mutation } from 'distributed-core/cluster';
 import type { DurableItemStore } from '../store/DurableItemStore';
 import type { Item, Key, AttributeValue } from '../types';
 

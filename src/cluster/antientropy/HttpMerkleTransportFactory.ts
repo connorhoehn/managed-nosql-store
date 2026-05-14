@@ -9,8 +9,8 @@
  * `HttpAntiEntropyServer` (e.g., `http://node-b:4501`). The factory
  * appends the per-table subpath itself.
  */
-import { HttpMerkleTransport } from 'distributed-core/dist/cluster/antientropy/HttpMerkleTransport';
-import type { MerkleTransport } from 'distributed-core/dist/cluster/antientropy/MerkleTransport';
+import { HttpMerkleTransport } from 'distributed-core/cluster';
+import type { MerkleTransport } from 'distributed-core/cluster';
 import type { Item } from '../../types';
 import type { AntiEntropyTransportFactory } from './AntiEntropySweeper';
 

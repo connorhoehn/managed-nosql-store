@@ -14,9 +14,8 @@
  * local transactWriteItems function handles everything directly.
  */
 
-import { TransactionCoordinator, LocalSequencer } from 'distributed-core/dist/cluster/transaction/index';
-import type { TransactionExecutor } from 'distributed-core/dist/cluster/transaction/index';
-import type { TransactionStepResult, PartitionId } from 'distributed-core/dist/cluster/transaction/types';
+import { TransactionCoordinator, LocalSequencer } from 'distributed-core/cluster';
+import type { TransactionExecutor, TransactionStepResult, PartitionId } from 'distributed-core/cluster';
 import { ItemStore } from '../store/ItemStore';
 import { Item, Key } from '../types';
 import { transactWriteItems, TransactWriteRequest } from '../operations/transact';

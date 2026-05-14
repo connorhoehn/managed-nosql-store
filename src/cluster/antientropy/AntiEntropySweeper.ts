@@ -37,13 +37,12 @@
  *     quiescent 1000-item table is two scans + two hashes per peer — well
  *     under 1 ms in practice.
  */
-import { MerkleSyncer } from 'distributed-core/dist/cluster/antientropy/MerkleSyncer';
+import { MerkleSyncer, MerkleTree } from 'distributed-core/cluster';
 import type {
   ConflictResolver,
   MerkleSubtree,
-} from 'distributed-core/dist/cluster/antientropy/types';
-import type { MerkleTransport } from 'distributed-core/dist/cluster/antientropy/MerkleTransport';
-import { MerkleTree } from 'distributed-core/dist/cluster/antientropy/MerkleTree';
+  MerkleTransport,
+} from 'distributed-core/cluster';
 import {
   type KVEntry,
   type KeyRange,

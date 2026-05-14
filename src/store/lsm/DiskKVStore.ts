@@ -29,8 +29,7 @@ import {
   WALWriterImpl,
   WALReaderImpl,
 } from 'distributed-core';
-import { LeveledCompactionPolicy } from 'distributed-core/dist/persistence/kv/lsm/LeveledCompactionPolicy';
-import { CompactionScheduler } from 'distributed-core/dist/persistence/kv/lsm/CompactionScheduler';
+import { LeveledCompactionPolicy, CompactionScheduler } from 'distributed-core/persistence';
 import type {
   KVStore,
   KVEntry,
@@ -47,7 +46,7 @@ import type {
   CompactionTask,
   SegmentMeta,
   LevelStats,
-} from 'distributed-core/dist/persistence/kv/lsm/CompactionPolicy';
+} from 'distributed-core/persistence';
 
 import { Memtable, MemtableEntry } from './Memtable';
 import { SSTableReader, SSTableMeta, writeSSTable, openSSTable, SSTableEntry } from './SSTable';

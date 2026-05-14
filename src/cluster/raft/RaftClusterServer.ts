@@ -60,9 +60,7 @@ import { extractPartitionKeyString } from '../../server/handlers';
 import { TTLSweeper } from '../../ttl/TTLSweeper';
 import { deriveClusterIteratorSecret } from '../../streams/SignedShardIterator';
 import type { Item, Key } from '../../types';
-// RaftMembershipManager is not re-exported from the package root; use the subpath.
-// The ./dist/* wildcard export in distributed-core's package.json covers this path.
-import { RaftMembershipManager } from 'distributed-core/dist/cluster/raft/membership/RaftMembershipManager';
+import { RaftMembershipManager } from 'distributed-core/cluster';
 import { MembershipAdapter } from './MembershipAdapter';
 import { safeCompare } from './safeCompare';
 import { AuditLog } from '../../audit/AuditLog';
