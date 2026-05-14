@@ -146,13 +146,16 @@ export class BackupsRegistry {
     return r;
   }
 
-  listBackups(filter?: { tableName?: string; limit?: number; exclusiveStartBackupArn?: string }): {
+  listBackups(filter?: { tableName?: string; limit?: number; exclusiveStartBackupArn?: string; backupType?: string }): {
     records: BackupRecord[];
     lastEvaluatedBackupArn?: string;
   } {
     let all = Array.from(this.backups.values());
     if (filter?.tableName) {
       all = all.filter(r => r.tableName === filter.tableName);
+    }
+    if (filter?.backupType) {
+      all = all.filter(r => r.backupType === filter.backupType);
     }
     // AWS returns oldest-first by default? Actually it's recency-driven.
     // Match the SnapshotManager convention: most-recent first.

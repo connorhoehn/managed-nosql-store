@@ -573,7 +573,7 @@ async function handleScan(store: ItemStore, body: Record<string, unknown>, capac
   return resp;
 }
 
-async function handleDescribeTable(store: ItemStore, body: Record<string, unknown>): Promise<object> {
+async function handleDescribeTable(store: ItemStore, body: Record<string, unknown>, _cap?: CapacityManager, ctx?: DispatchContext): Promise<object> {
   validateTableName((body as any).TableName);
   const tableName = (body as any).TableName;
   const schema = await store.describeTable(tableName);
@@ -656,6 +656,21 @@ async function handleDescribeTable(store: ItemStore, body: Record<string, unknow
       StreamEnabled: true,
       StreamViewType: schema.streamViewType ?? 'NEW_AND_OLD_IMAGES',
     };
+  }
+
+  // Emit Replicas block for global tables. boto3 waiters poll ReplicaStatus
+  // and ReplicaStatusPercentProgress to decide when replication is ready.
+  if (ctx?.globalTablesRegistry) {
+    const entry = ctx.globalTablesRegistry.tryDescribe(tableName);
+    if (entry) {
+      table['Replicas'] = Array.from(entry.replicas.values()).map(r => ({
+        RegionName: r.regionId,
+        ReplicaStatus: r.status,
+        ReplicaStatusDescription: undefined,
+        ReplicaStatusPercentProgress: r.status === 'ACTIVE' ? '100' : '50',
+        ...(r.lastUnreachableAt ? { ReplicaInaccessibleDateTime: r.lastUnreachableAt / 1000 } : {}),
+      }));
+    }
   }
 
   return { Table: table };
@@ -1180,7 +1195,7 @@ async function handleDeleteTable(store: ItemStore, body: Record<string, unknown>
   return { TableDescription: { TableName: schema.tableName, TableStatus: out.tableDescription.tableStatus, KeySchema: buildKeySchema(schema), GlobalSecondaryIndexes: schema.gsis?.map(g => ({ IndexName: g.indexName, KeySchema: buildGSIKeySchema(g), Projection: g.projection, IndexStatus: 'DELETING' })) ?? [] } };
 }
 
-async function handleUpdateTable(store: ItemStore, body: Record<string, unknown>): Promise<object> {
+async function handleUpdateTable(store: ItemStore, body: Record<string, unknown>, _cap?: CapacityManager, ctx?: DispatchContext): Promise<object> {
   const b = body as any;
   validateTableName(b.TableName);
   if (b.GlobalSecondaryIndexUpdates !== undefined && !Array.isArray(b.GlobalSecondaryIndexUpdates)) {
@@ -1200,6 +1215,46 @@ async function handleUpdateTable(store: ItemStore, body: Record<string, unknown>
   const TableName: string = b.TableName;
   const attrDefs: Array<{ AttributeName: string; AttributeType: string }> = b.AttributeDefinitions ?? [];
   const attrType = (name: string) => attrDefs.find(a => a.AttributeName === name)?.AttributeType ?? 'S';
+
+  // Handle CDK/Terraform v2019 ReplicaUpdates (UpdateTable.ReplicaUpdates).
+  // CDK defaults to this shape — every CDK user gets bitten if we ignore it.
+  if (Array.isArray(b.ReplicaUpdates) && b.ReplicaUpdates.length > 0) {
+    if (!ctx?.globalTablesRegistry) {
+      throw new ValidationException('Global Tables not enabled on this server');
+    }
+    const registry = ctx.globalTablesRegistry;
+    const { createGlobalTable: createGT } = await import('../operations/global-tables');
+    for (const u of b.ReplicaUpdates as Array<Record<string, unknown>>) {
+      if (u.Create && typeof u.Create === 'object') {
+        const create = u.Create as { RegionName?: unknown };
+        if (typeof create.RegionName !== 'string') {
+          throw new ValidationException('ReplicaUpdates.Create missing RegionName');
+        }
+        // Auto-promote: if the table isn't a global table yet, create it first.
+        if (!registry.tryDescribe(TableName)) {
+          const localRegion = registry.getLocalRegionId();
+          await createGT(registry, {
+            GlobalTableName: TableName,
+            ReplicationGroup: [{ RegionName: localRegion }],
+          });
+        }
+        // Add the new replica (idempotent if it already exists due to prior promote).
+        try {
+          await registry.addReplica({ globalTableName: TableName, regionName: create.RegionName, endpoint: undefined });
+        } catch (e: unknown) {
+          // Swallow ResourceInUseException — replica already present after auto-promote.
+          if (!(e instanceof ResourceInUseException)) throw e;
+        }
+      } else if (u.Delete && typeof u.Delete === 'object') {
+        const del = u.Delete as { RegionName?: unknown };
+        if (typeof del.RegionName !== 'string') {
+          throw new ValidationException('ReplicaUpdates.Delete missing RegionName');
+        }
+        await registry.removeReplica({ globalTableName: TableName, regionName: del.RegionName });
+      }
+      // Update: no-op (settings ignored, same policy as legacy UpdateGlobalTable.Update)
+    }
+  }
 
   const gsiUpdates: GSIUpdate[] = (b.GlobalSecondaryIndexUpdates ?? []).map((u: any) => {
     if (u.Create) {
@@ -1447,16 +1502,16 @@ async function handleListGlobalTables(_store: ItemStore, body: Record<string, un
   return listGlobalTables(reg, body);
 }
 
-async function handleDescribeGlobalTableSettings(_store: ItemStore, body: Record<string, unknown>, _cap?: CapacityManager, ctx?: DispatchContext): Promise<object> {
+async function handleDescribeGlobalTableSettings(store: ItemStore, body: Record<string, unknown>, _cap?: CapacityManager, ctx?: DispatchContext): Promise<object> {
   const reg = requireGlobalTablesRegistry(ctx);
   const { describeGlobalTableSettings } = await import('../operations/global-tables');
-  return describeGlobalTableSettings(reg, body);
+  return describeGlobalTableSettings(reg, body, store);
 }
 
-async function handleUpdateGlobalTableSettings(_store: ItemStore, body: Record<string, unknown>, _cap?: CapacityManager, ctx?: DispatchContext): Promise<object> {
+async function handleUpdateGlobalTableSettings(store: ItemStore, body: Record<string, unknown>, _cap?: CapacityManager, ctx?: DispatchContext): Promise<object> {
   const reg = requireGlobalTablesRegistry(ctx);
   const { updateGlobalTableSettings } = await import('../operations/global-tables');
-  return updateGlobalTableSettings(reg, body);
+  return updateGlobalTableSettings(reg, body, store);
 }
 
 // ─── Backups + PITR admin handlers ────────────────────────────────────────
@@ -1516,6 +1571,78 @@ async function handleRestoreTableToPointInTime(_store: ItemStore, body: Record<s
   return restoreTableToPointInTime(reg, body);
 }
 
+// ─── AutoScaling + Kinesis + S3 export/import stubs ─────────────────────────
+
+/**
+ * Build the shared AutoScalingDescription shape used by items 1 and 2.
+ * Reads replica list from the global-tables registry when available; falls
+ * back to [{RegionName: 'local'}] for non-global tables.
+ */
+function autoScalingDescription(
+  tableName: string,
+  registry: import('../global-tables/GlobalTablesRegistry').GlobalTablesRegistry | undefined,
+): object {
+  const entry = registry?.tryDescribe(tableName);
+  const replicas = entry
+    ? Array.from(entry.replicas.values()).map((r) => ({
+        RegionName: r.regionId,
+        ReplicaStatus: 'ACTIVE',
+        ReplicaProvisionedReadCapacityAutoScalingSettings: { AutoScalingDisabled: true },
+        ReplicaProvisionedWriteCapacityAutoScalingSettings: { AutoScalingDisabled: true },
+      }))
+    : [
+        {
+          RegionName: 'local',
+          ReplicaStatus: 'ACTIVE',
+          ReplicaProvisionedReadCapacityAutoScalingSettings: { AutoScalingDisabled: true },
+          ReplicaProvisionedWriteCapacityAutoScalingSettings: { AutoScalingDisabled: true },
+        },
+      ];
+  return {
+    TableAutoScalingDescription: {
+      TableName: tableName,
+      TableStatus: 'ACTIVE',
+      Replicas: replicas,
+    },
+  };
+}
+
+async function handleDescribeTableReplicaAutoScaling(store: ItemStore, body: Record<string, unknown>, _cap?: CapacityManager, ctx?: DispatchContext): Promise<object> {
+  const tableName = (body as any).TableName as string;
+  validateTableName(tableName);
+  await store.describeTable(tableName); // throws ResourceNotFoundException if missing
+  return autoScalingDescription(tableName, ctx?.globalTablesRegistry);
+}
+
+async function handleUpdateTableReplicaAutoScaling(store: ItemStore, body: Record<string, unknown>, _cap?: CapacityManager, ctx?: DispatchContext): Promise<object> {
+  const tableName = (body as any).TableName as string;
+  validateTableName(tableName);
+  await store.describeTable(tableName); // throws ResourceNotFoundException if missing
+  return autoScalingDescription(tableName, ctx?.globalTablesRegistry);
+}
+
+async function handleUpdateKinesisStreamingDestination(_store: ItemStore, body: Record<string, unknown>): Promise<object> {
+  const tableName = (body.TableName as string) || '';
+  const streamArn = (body.StreamArn as string) || 'arn:aws:kinesis:local:000000000000:stream/placeholder';
+  const enableConfig = (body.EnableKinesisStreamingConfiguration as object | undefined) ?? {};
+  return {
+    TableName: tableName,
+    StreamArn: streamArn,
+    DestinationStatus: 'UPDATING',
+    EnableKinesisStreamingConfiguration: enableConfig,
+  };
+}
+
+async function handleExportTableToPointInTime(_store: ItemStore, _body: Record<string, unknown>): Promise<object> {
+  // S3 export is not supported. Throw a non-retryable ValidationException so
+  // SDK callers get a clear signal instead of the noisy UnknownOperationException.
+  throw new ValidationException('S3 export/import is not supported by this server');
+}
+
+async function handleImportTable(_store: ItemStore, _body: Record<string, unknown>): Promise<object> {
+  throw new ValidationException('S3 export/import is not supported by this server');
+}
+
 const HANDLERS: Record<string, Handler> = {
   CreateTable: handleCreateTable,
   PutItem: handlePutItem,
@@ -1552,10 +1679,15 @@ const HANDLERS: Record<string, Handler> = {
   DescribeKinesisStreamingDestination: handleDescribeKinesisStreamingDestination,
   EnableKinesisStreamingDestination: handleEnableKinesisStreamingDestination,
   DisableKinesisStreamingDestination: handleDisableKinesisStreamingDestination,
+  UpdateKinesisStreamingDestination: handleUpdateKinesisStreamingDestination,
   DescribeExport: handleDescribeExport,
   ListExports: handleListExports,
   ListImports: handleListImports,
   DescribeImport: handleDescribeImport,
+  ExportTableToPointInTime: handleExportTableToPointInTime,
+  ImportTable: handleImportTable,
+  DescribeTableReplicaAutoScaling: handleDescribeTableReplicaAutoScaling,
+  UpdateTableReplicaAutoScaling: handleUpdateTableReplicaAutoScaling,
   CreateGlobalTable: handleCreateGlobalTable,
   UpdateGlobalTable: handleUpdateGlobalTable,
   DescribeGlobalTable: handleDescribeGlobalTable,

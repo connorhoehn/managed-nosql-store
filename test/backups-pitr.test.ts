@@ -234,6 +234,34 @@ describe('Backups: Continuous Backups + PITR', () => {
   });
 });
 
+// ─── Item 10: ListBackups BackupType filter ───────────────────────────────────
+describe('Backups: ListBackups BackupType filter', () => {
+  beforeEach(async () => {
+    await makeTableWithItems('filter-t', 2);
+  });
+
+  it('BackupType=SYSTEM returns empty list (only USER backups exist)', async () => {
+    await call('CreateBackup', { TableName: 'filter-t', BackupName: 'user-backup' });
+    const res = await call('ListBackups', { BackupType: 'SYSTEM' });
+    expect(res.status).toBe(200);
+    expect((res.body as { BackupSummaries: unknown[] }).BackupSummaries).toHaveLength(0);
+  });
+
+  it('BackupType=AWS_BACKUP returns empty list (only USER backups exist)', async () => {
+    await call('CreateBackup', { TableName: 'filter-t', BackupName: 'user-backup-2' });
+    const res = await call('ListBackups', { BackupType: 'AWS_BACKUP' });
+    expect(res.status).toBe(200);
+    expect((res.body as { BackupSummaries: unknown[] }).BackupSummaries).toHaveLength(0);
+  });
+
+  it('BackupType=USER returns the user backup', async () => {
+    await call('CreateBackup', { TableName: 'filter-t', BackupName: 'user-backup-3' });
+    const res = await call('ListBackups', { BackupType: 'USER' });
+    expect(res.status).toBe(200);
+    expect((res.body as { BackupSummaries: unknown[] }).BackupSummaries).toHaveLength(1);
+  });
+});
+
 describe('Backups: registry not wired', () => {
   it('CreateBackup returns ResourceNotFoundException when registry absent', async () => {
     const res = await dispatch(new ItemStore(), 'CreateBackup', {
