@@ -1,6 +1,7 @@
 import { AttributeValue, Item, ExpressionContext } from '../types';
 import { ValidationException } from '../errors';
 import { assertSafeExpressionName } from './attribute-name-validator';
+import { compareDecimalStrings } from './decimal';
 
 type Token = { type: 'NAME' | 'PLACEHOLDER' | 'OP' | 'LPAREN' | 'RPAREN' | 'COMMA'; value: string };
 
@@ -83,63 +84,6 @@ function getAttrByPath(item: Item, path: string, ctx: ExpressionContext): Attrib
 
 function attrType(v: AttributeValue): string {
   return Object.keys(v)[0];
-}
-
-/**
- * Compare two decimal number strings without floating point.
- * Handles signs, leading zeros, decimal points, up to 38 significant digits.
- */
-function compareDecimalStrings(aStr: string, bStr: string): number {
-  const parseNum = (s: string) => {
-    s = s.trim();
-    let negative = false;
-    if (s.startsWith('-')) { negative = true; s = s.slice(1); }
-    else if (s.startsWith('+')) { s = s.slice(1); }
-    // Split on decimal point
-    let [intPart, fracPart] = s.split('.');
-    intPart = intPart || '0';
-    fracPart = fracPart || '';
-    // Remove leading zeros from integer part
-    intPart = intPart.replace(/^0+/, '') || '0';
-    // Remove trailing zeros from fractional part
-    fracPart = fracPart.replace(/0+$/, '');
-    return { negative, intPart, fracPart };
-  };
-
-  const a = parseNum(aStr);
-  const b = parseNum(bStr);
-
-  // Handle zeros: -0 == 0
-  const aIsZero = a.intPart === '0' && a.fracPart === '';
-  const bIsZero = b.intPart === '0' && b.fracPart === '';
-  if (aIsZero && bIsZero) return 0;
-
-  // Different signs
-  if (a.negative && !b.negative) return aIsZero ? 0 : -1;
-  if (!a.negative && b.negative) return bIsZero ? 0 : 1;
-
-  // Same sign — compare magnitudes
-  const cmpMag = (): number => {
-    // Compare integer part lengths (more digits = larger magnitude)
-    if (a.intPart.length !== b.intPart.length) {
-      return a.intPart.length < b.intPart.length ? -1 : 1;
-    }
-    // Same length integer parts — compare lexicographically
-    if (a.intPart !== b.intPart) {
-      return a.intPart < b.intPart ? -1 : 1;
-    }
-    // Integer parts equal — compare fractional parts digit by digit
-    const maxFrac = Math.max(a.fracPart.length, b.fracPart.length);
-    const af = a.fracPart.padEnd(maxFrac, '0');
-    const bf = b.fracPart.padEnd(maxFrac, '0');
-    if (af < bf) return -1;
-    if (af > bf) return 1;
-    return 0;
-  };
-
-  const mag = cmpMag();
-  // If both negative, flip the magnitude comparison
-  return a.negative ? -mag : mag;
 }
 
 function compareAttrs(a: AttributeValue, b: AttributeValue): number {
@@ -286,8 +230,17 @@ class ConditionParser {
       const prefix = resolveValue(this.consumePlaceholder(), this.ctx);
       this.expect('RPAREN');
       const v = getAttrByPath(this.item, path, this.ctx);
-      if (!v || !('S' in v) || !('S' in prefix)) return false;
-      return v.S.startsWith(prefix.S);
+      if (!v) return false;
+      // String prefix
+      if ('S' in v && 'S' in prefix) return v.S.startsWith(prefix.S);
+      // Binary prefix: byte-wise comparison
+      if ('B' in v && 'B' in prefix) {
+        const bufV = v.B instanceof Uint8Array ? Buffer.from(v.B) : Buffer.from(v.B as unknown as string, 'base64');
+        const bufP = prefix.B instanceof Uint8Array ? Buffer.from(prefix.B) : Buffer.from(prefix.B as unknown as string, 'base64');
+        if (bufP.length > bufV.length) return false;
+        return Buffer.compare(bufV.subarray(0, bufP.length), bufP) === 0;
+      }
+      return false;
     }
     if (fname === 'contains') {
       this.consume();
@@ -302,6 +255,18 @@ class ConditionParser {
       if ('L' in v) return v.L.some(el => JSON.stringify(el) === JSON.stringify(operand));
       if ('SS' in v && 'S' in operand) return v.SS.includes(operand.S);
       if ('NS' in v && 'N' in operand) return v.NS.includes(operand.N);
+      // Bug #4: Binary Set membership — compare base64 strings directly since BS elements are base64
+      if ('BS' in v && 'B' in operand) {
+        const opB = operand.B instanceof Uint8Array
+          ? Buffer.from(operand.B).toString('base64')
+          : (operand.B as unknown as string);
+        return v.BS.some(el => {
+          const elB = el instanceof Uint8Array
+            ? Buffer.from(el).toString('base64')
+            : (el as unknown as string);
+          return elB === opB;
+        });
+      }
       return false;
     }
     if (fname === 'size') {
@@ -330,6 +295,10 @@ class ConditionParser {
       vals.push(resolveValue(this.consumePlaceholder(), this.ctx));
       while (this.peek()?.type === 'COMMA') { this.consume(); vals.push(resolveValue(this.consumePlaceholder(), this.ctx)); }
       this.expect('RPAREN');
+      // Bug #7: AWS caps IN operand list at 100 values
+      if (vals.length > 100) {
+        throw new ValidationException('Invalid ConditionExpression: The IN operator supports up to 100 values');
+      }
       if (lhVal === undefined) return false;
       return vals.some(v => JSON.stringify(v) === JSON.stringify(lhVal));
     }
@@ -359,7 +328,8 @@ class ConditionParser {
         const path = this.consumeName();
         this.expect('RPAREN');
         const v = getAttrByPath(this.item, path, this.ctx);
-        if (!v) return { N: '0' };
+        // Bug #8: AWS returns undefined (not {N:'0'}) for missing attributes in size()
+        if (!v) return undefined;
         if ('S' in v) return { N: String(v.S.length) };
         if ('B' in v) {
           const buf = v.B instanceof Uint8Array ? v.B : Buffer.from(v.B as unknown as string, 'base64');

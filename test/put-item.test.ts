@@ -2,8 +2,9 @@ import { describe, it, expect, beforeEach } from 'vitest';
 import { ItemStore } from '../src/store/ItemStore';
 import { createTable } from '../src/operations/create-table';
 import { putItem } from '../src/operations/put-item';
-import { ConditionalCheckFailedException } from '../src/errors';
+import { ConditionalCheckFailedException, ValidationException } from '../src/errors';
 import { Item } from '../src/types';
+import { validateAttributeValueShape } from '../src/server/validation';
 
 let store: ItemStore;
 beforeEach(async () => {
@@ -70,5 +71,43 @@ describe('PutItem', () => {
       conditionExpression: 'status = :s',
       expressionAttributeValues: { ':s': { S: 'deleted' } },
     })).rejects.toThrow(ConditionalCheckFailedException);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Bug #6: Empty SS/NS/BS sets must be rejected at the validation layer
+// ─────────────────────────────────────────────────────────────────────────────
+describe('Empty set validation (Bug #6)', () => {
+  it('{ SS: [] } throws ValidationException', () => {
+    expect(() => validateAttributeValueShape({ SS: [] }, 'Item.foo'))
+      .toThrow(ValidationException);
+    expect(() => validateAttributeValueShape({ SS: [] }, 'Item.foo'))
+      .toThrow('An String Set may not be empty');
+  });
+
+  it('{ NS: [] } throws ValidationException', () => {
+    expect(() => validateAttributeValueShape({ NS: [] }, 'Item.foo'))
+      .toThrow(ValidationException);
+    expect(() => validateAttributeValueShape({ NS: [] }, 'Item.foo'))
+      .toThrow('An Number Set may not be empty');
+  });
+
+  it('{ BS: [] } throws ValidationException', () => {
+    expect(() => validateAttributeValueShape({ BS: [] }, 'Item.foo'))
+      .toThrow(ValidationException);
+    expect(() => validateAttributeValueShape({ BS: [] }, 'Item.foo'))
+      .toThrow('An Binary Set may not be empty');
+  });
+
+  it('non-empty SS is accepted', () => {
+    expect(() => validateAttributeValueShape({ SS: ['a', 'b'] }, 'Item.foo')).not.toThrow();
+  });
+
+  it('non-empty NS is accepted', () => {
+    expect(() => validateAttributeValueShape({ NS: ['1', '2'] }, 'Item.foo')).not.toThrow();
+  });
+
+  it('non-empty BS is accepted', () => {
+    expect(() => validateAttributeValueShape({ BS: ['aGVsbG8='] }, 'Item.foo')).not.toThrow();
   });
 });

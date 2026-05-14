@@ -5,8 +5,8 @@
  * the TTL background process so consumers can distinguish them from
  * user-initiated DeleteItem calls. The marker shape is fixed:
  *
- *   "userIdentity": { "type": "Service",
- *                     "principalId": "dynamodb.amazonaws.com" }
+ *   "userIdentity": { "Type": "Service",
+ *                     "PrincipalId": "dynamodb.amazonaws.com" }
  *
  * User-initiated DeleteItem records must NOT carry the `userIdentity` field
  * at all (its absence is the signal that the delete is user-driven).
@@ -48,7 +48,7 @@ afterEach(() => {
   if (sweeper) sweeper.stop();
 });
 
-async function drainStream(): Promise<Array<{ eventName: string; userIdentity?: { type: string; principalId: string } }>> {
+async function drainStream(): Promise<Array<{ eventName: string; userIdentity?: { Type: string; PrincipalId: string } }>> {
   const ls = listStreams(store, {}) as { Streams: Array<{ StreamArn: string; TableName: string }> };
   const target = ls.Streams.find(s => s.TableName === 'sessions');
   if (!target) throw new Error('no stream found for sessions');
@@ -62,7 +62,7 @@ async function drainStream(): Promise<Array<{ eventName: string; userIdentity?: 
     ShardIteratorType: 'TRIM_HORIZON',
   }) as { ShardIterator: string };
   const result = getRecords(store, { ShardIterator: iter.ShardIterator, Limit: 100 }) as {
-    Records: Array<{ eventName: string; userIdentity?: { type: string; principalId: string } }>;
+    Records: Array<{ eventName: string; userIdentity?: { Type: string; PrincipalId: string } }>;
   };
   return result.Records;
 }
@@ -90,8 +90,8 @@ describe('TTL stream parity: userIdentity marker', () => {
     const remove = removes[0];
     expect(remove.userIdentity).toBeDefined();
     expect(remove.userIdentity).toEqual({
-      type: 'Service',
-      principalId: 'dynamodb.amazonaws.com',
+      Type: 'Service',
+      PrincipalId: 'dynamodb.amazonaws.com',
     });
   });
 
@@ -153,8 +153,8 @@ describe('TTL stream parity: userIdentity marker', () => {
 
     const ttlRecord = removes.find(r => r.userIdentity)!;
     expect(ttlRecord.userIdentity).toEqual({
-      type: 'Service',
-      principalId: 'dynamodb.amazonaws.com',
+      Type: 'Service',
+      PrincipalId: 'dynamodb.amazonaws.com',
     });
     const userRecord = removes.find(r => !r.userIdentity)!;
     expect(Object.prototype.hasOwnProperty.call(userRecord, 'userIdentity')).toBe(false);
