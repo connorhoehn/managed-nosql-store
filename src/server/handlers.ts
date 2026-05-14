@@ -130,6 +130,13 @@ export interface DispatchContext {
    * Global Tables aren't configured on this node.
    */
   globalTablesRegistry?: import('../global-tables/GlobalTablesRegistry').GlobalTablesRegistry;
+  /**
+   * Optional Backups + PITR registry. When set, the 8 Backups admin APIs
+   * are enabled. Without it, those APIs short-circuit with a typed
+   * `ResourceNotFoundException` so SDK consumers can detect that
+   * backups aren't configured on this node.
+   */
+  backupsRegistry?: import('../backup/BackupsRegistry').BackupsRegistry;
 }
 
 type Handler = (store: ItemStore, body: Record<string, unknown>, capacityManager?: CapacityManager, ctx?: DispatchContext) => Promise<object>;
@@ -1412,6 +1419,63 @@ async function handleUpdateGlobalTableSettings(_store: ItemStore, body: Record<s
   return updateGlobalTableSettings(reg, body);
 }
 
+// ─── Backups + PITR admin handlers ────────────────────────────────────────
+
+function requireBackupsRegistry(ctx: DispatchContext | undefined): import('../backup/BackupsRegistry').BackupsRegistry {
+  if (!ctx?.backupsRegistry) {
+    throw new ResourceNotFoundException('Backups are not enabled on this node');
+  }
+  return ctx.backupsRegistry;
+}
+
+async function handleCreateBackup(_store: ItemStore, body: Record<string, unknown>, _cap?: CapacityManager, ctx?: DispatchContext): Promise<object> {
+  const reg = requireBackupsRegistry(ctx);
+  const { createBackup } = await import('../operations/backups');
+  return createBackup(reg, body);
+}
+
+async function handleDeleteBackup(_store: ItemStore, body: Record<string, unknown>, _cap?: CapacityManager, ctx?: DispatchContext): Promise<object> {
+  const reg = requireBackupsRegistry(ctx);
+  const { deleteBackup } = await import('../operations/backups');
+  return deleteBackup(reg, body);
+}
+
+async function handleDescribeBackup(_store: ItemStore, body: Record<string, unknown>, _cap?: CapacityManager, ctx?: DispatchContext): Promise<object> {
+  const reg = requireBackupsRegistry(ctx);
+  const { describeBackup } = await import('../operations/backups');
+  return describeBackup(reg, body);
+}
+
+async function handleListBackups(_store: ItemStore, body: Record<string, unknown>, _cap?: CapacityManager, ctx?: DispatchContext): Promise<object> {
+  const reg = requireBackupsRegistry(ctx);
+  const { listBackups } = await import('../operations/backups');
+  return listBackups(reg, body);
+}
+
+async function handleRestoreTableFromBackup(_store: ItemStore, body: Record<string, unknown>, _cap?: CapacityManager, ctx?: DispatchContext): Promise<object> {
+  const reg = requireBackupsRegistry(ctx);
+  const { restoreTableFromBackup } = await import('../operations/backups');
+  return restoreTableFromBackup(reg, body);
+}
+
+async function handleDescribeContinuousBackups(_store: ItemStore, body: Record<string, unknown>, _cap?: CapacityManager, ctx?: DispatchContext): Promise<object> {
+  const reg = requireBackupsRegistry(ctx);
+  const { describeContinuousBackups } = await import('../operations/backups');
+  return describeContinuousBackups(reg, body);
+}
+
+async function handleUpdateContinuousBackups(_store: ItemStore, body: Record<string, unknown>, _cap?: CapacityManager, ctx?: DispatchContext): Promise<object> {
+  const reg = requireBackupsRegistry(ctx);
+  const { updateContinuousBackups } = await import('../operations/backups');
+  return updateContinuousBackups(reg, body);
+}
+
+async function handleRestoreTableToPointInTime(_store: ItemStore, body: Record<string, unknown>, _cap?: CapacityManager, ctx?: DispatchContext): Promise<object> {
+  const reg = requireBackupsRegistry(ctx);
+  const { restoreTableToPointInTime } = await import('../operations/backups');
+  return restoreTableToPointInTime(reg, body);
+}
+
 const HANDLERS: Record<string, Handler> = {
   CreateTable: handleCreateTable,
   PutItem: handlePutItem,
@@ -1458,6 +1522,14 @@ const HANDLERS: Record<string, Handler> = {
   ListGlobalTables: handleListGlobalTables,
   DescribeGlobalTableSettings: handleDescribeGlobalTableSettings,
   UpdateGlobalTableSettings: handleUpdateGlobalTableSettings,
+  CreateBackup: handleCreateBackup,
+  DeleteBackup: handleDeleteBackup,
+  DescribeBackup: handleDescribeBackup,
+  ListBackups: handleListBackups,
+  RestoreTableFromBackup: handleRestoreTableFromBackup,
+  DescribeContinuousBackups: handleDescribeContinuousBackups,
+  UpdateContinuousBackups: handleUpdateContinuousBackups,
+  RestoreTableToPointInTime: handleRestoreTableToPointInTime,
 };
 
 export async function dispatch(store: ItemStore, target: string, body: Record<string, unknown>, capacityManagerOrCtx?: CapacityManager | DispatchContext): Promise<{ status: number; body: object }> {
