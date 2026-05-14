@@ -84,6 +84,27 @@ interface TableData {
   items: SyncKV<Item>;
   gsiStores: Map<string, SyncKV<Item>>;
   /**
+   * One sorted store per Local Secondary Index. Mirrors the GSI store
+   * pattern: keys are `JSON.stringify([basePK, lsiSortKey, basePK])` so the
+   * KVStore yields items in (basePK, lsiSortKey) order and Query/Scan can
+   * do an O(log n) range scan instead of a full base-partition scan.
+   *
+   * LSIs share the partition key with the base table (no separate hash
+   * key), so the index entry's hash component is always the base table's
+   * partition key. The trailing `basePK` suffix guarantees uniqueness
+   * when two items in the same partition share an LSI sort key (rare
+   * but legal in DDB).
+   *
+   * The LSI index stores the projected image only — items evicted to the
+   * cold tier still have their LSI entry retained here (the index is a
+   * hot-only structure indexing every item that has the LSI sort-key
+   * attribute, regardless of whether the full item is currently in the
+   * hot tier of `items`). This means LSI Query on a cold-tiered table
+   * does NOT need to fault the entire base partition — a regression
+   * over the previous partition-scan approach that surfaced in audit.
+   */
+  lsiStores: Map<string, SyncKV<Item>>;
+  /**
    * Optional async cold tier for evicted items. When set, `prefetch` faults
    * from here on hot-tier miss. Sync hot-path operations (`get`, `put`,
    * `delete`, `scan`) never consult this store — eviction is driven
@@ -267,10 +288,16 @@ export class ItemStore {
     for (const gsi of schemaWithTimestamp.gsis ?? []) {
       gsiStores.set(gsi.indexName, new SyncKV<Item>());
     }
+    // One store per LSI (see TableData.lsiStores doc).
+    const lsiStores = new Map<string, SyncKV<Item>>();
+    for (const lsi of schemaWithTimestamp.lsis ?? []) {
+      lsiStores.set(lsi.indexName, new SyncKV<Item>());
+    }
     this.tables.set(schemaWithTimestamp.tableName, {
       schema: schemaWithTimestamp,
       items: new SyncKV<Item>(),
       gsiStores,
+      lsiStores,
       coldFaultsTotal: 0,
     });
     if (schemaWithTimestamp.streamEnabled) {
@@ -420,6 +447,26 @@ export class ItemStore {
       const newGsiKey = buildGSIKey(gsi, item, k);
       if (newGsiKey !== null) {
         gsiStore.put(newGsiKey, projectForGSI(td.schema, gsi, item));
+      }
+    }
+
+    // Maintain LSI stores (mirrors the GSI loop above; see TableData.lsiStores).
+    // LSIs are sparse on the LSI sort key — an item without the LSI sort
+    // attribute is NOT indexed (matches AWS DynamoDB semantics).
+    for (const lsi of td.schema.lsis ?? []) {
+      const lsiStore = td.lsiStores.get(lsi.indexName)!;
+      if (old) {
+        const oldLsiKey = buildLSIKey(td.schema, lsi, old, k);
+        if (oldLsiKey !== null) {
+          const newLsiKey = buildLSIKey(td.schema, lsi, item, k);
+          if (oldLsiKey !== newLsiKey) {
+            lsiStore.delete(oldLsiKey);
+          }
+        }
+      }
+      const newLsiKey = buildLSIKey(td.schema, lsi, item, k);
+      if (newLsiKey !== null) {
+        lsiStore.put(newLsiKey, projectForLSI(td.schema, lsi, item));
       }
     }
 
@@ -747,6 +794,15 @@ export class ItemStore {
           gsiStore.delete(gsiKey);
         }
       }
+      // Also clean up LSI entries — sparse-LSI semantics mean we only have
+      // an entry for items that had the LSI sort key.
+      for (const lsi of td.schema.lsis ?? []) {
+        const lsiKey = buildLSIKey(td.schema, lsi, old, k);
+        if (lsiKey !== null) {
+          const lsiStore = td.lsiStores.get(lsi.indexName)!;
+          lsiStore.delete(lsiKey);
+        }
+      }
     }
 
     // Cold-tier delete-through: fire-and-forget. We don't await because
@@ -878,6 +934,62 @@ export class ItemStore {
 
     const entries = gsiStore.range(lo, hi);
     return entries.map(e => ({ ...e.value }));
+  }
+
+  /**
+   * Query an LSI by partition-key value. Returns items in (basePK,
+   * lsiSortKey) order via O(log n) range scan on the LSI's KVStore.
+   *
+   * LSIs share the partition key with the base table, so the LSI store's
+   * hash component is always the base table's partition key. Sparse-LSI
+   * semantics: only items that had the LSI sort attribute are present;
+   * items missing the LSI sort attribute are silently excluded
+   * (DynamoDB-compatible).
+   *
+   * Unlike `queryByHashKey`, this path does NOT consult the cold tier
+   * because the LSI store retains every indexed item's projected image
+   * in hot memory regardless of base-table eviction. That's an explicit
+   * tradeoff: LSI Query never blocks on async cold faults.
+   */
+  queryLSI(tableName: string, indexName: string, basePartitionKeyValue: AttributeValue): Item[] {
+    const td = this.getTable(tableName);
+    const lsi = td.schema.lsis?.find(l => l.indexName === indexName);
+    if (!lsi) {
+      throw new ValidationException(`LSI not found: ${indexName}`);
+    }
+    const lsiStore = td.lsiStores.get(indexName);
+    if (!lsiStore) {
+      throw new ValidationException(`LSI store not found: ${indexName}`);
+    }
+    // Mirrors the GSI range computation. Keys are
+    // `JSON.stringify([basePK, lsiSortKey, basePK])`; we want every key
+    // that starts with `[basePK,` (after the hash key).
+    const prefix = JSON.stringify([basePartitionKeyValue]);
+    const prefixWithoutClose = prefix.slice(0, -1);
+    const lo = prefixWithoutClose + ',';
+    const hi = prefixWithoutClose + '}';
+    const entries = lsiStore.range(lo, hi);
+    return entries.map(e => ({ ...e.value }));
+  }
+
+  /** Number of items in an LSI. */
+  getLSIItemCount(tableName: string, indexName: string): number {
+    const td = this.getTable(tableName);
+    const lsiStore = td.lsiStores.get(indexName);
+    if (!lsiStore) return 0;
+    return lsiStore.size();
+  }
+
+  /** Approximate byte size of the LSI's projected images. */
+  getLSIIndexSizeBytes(tableName: string, indexName: string): number {
+    const td = this.getTable(tableName);
+    const lsiStore = td.lsiStores.get(indexName);
+    if (!lsiStore) return 0;
+    let total = 0;
+    for (const [, item] of lsiStore.entries()) {
+      total += JSON.stringify(item).length;
+    }
+    return total;
   }
 
   extractKey(tableName: string, item: Item): Key {
@@ -1022,5 +1134,46 @@ export function projectForGSI(schema: TableSchema, gsi: GSISchema, item: Item): 
     }
   }
 
+  return projected;
+}
+
+/**
+ * Build an LSI key. Format: JSON.stringify([basePK, lsiSortKey, basePK]).
+ * Hash component is the base table's partition key (LSIs share partition
+ * with the base table). The trailing `basePK` suffix is for uniqueness
+ * when two items in the same partition share an LSI sort-key value.
+ *
+ * Returns null for sparse-LSI items — i.e. items that have the base
+ * partition key but lack the LSI sort attribute. (DynamoDB silently
+ * omits such items from the index.)
+ */
+function buildLSIKey(schema: TableSchema, lsi: import('../types').LSISchema, item: Item, basePK: string): string | null {
+  const basePartitionKeyValue = item[schema.hashKey.name];
+  const lsiSortKeyValue = item[lsi.sortKey.name];
+  if (!basePartitionKeyValue || !lsiSortKeyValue) return null; // sparse
+  // [basePK, lsiSortKey, basePK-encoded-as-uniqueness-suffix]
+  return JSON.stringify([basePartitionKeyValue, lsiSortKeyValue, { S: basePK }]);
+}
+
+/**
+ * Project an item for storage in an LSI per the LSI's projection spec.
+ * Follows the GSI projection rules: ALL = full item; KEYS_ONLY = base
+ * keys + LSI sort key; INCLUDE = keys + listed non-key attrs.
+ */
+export function projectForLSI(schema: TableSchema, lsi: import('../types').LSISchema, item: Item): Item {
+  if (lsi.projection.type === 'ALL') return { ...item };
+
+  const projected: Item = {};
+  if (item[schema.hashKey.name]) projected[schema.hashKey.name] = item[schema.hashKey.name];
+  if (schema.sortKey && item[schema.sortKey.name]) {
+    projected[schema.sortKey.name] = item[schema.sortKey.name];
+  }
+  if (item[lsi.sortKey.name]) projected[lsi.sortKey.name] = item[lsi.sortKey.name];
+
+  if (lsi.projection.type === 'INCLUDE' && lsi.projection.nonKeyAttributes) {
+    for (const attr of lsi.projection.nonKeyAttributes) {
+      if (item[attr]) projected[attr] = item[attr];
+    }
+  }
   return projected;
 }

@@ -166,7 +166,7 @@ function buildItemCollectionMetrics(
 }
 
 async function handleCreateTable(store: ItemStore, body: Record<string, unknown>): Promise<object> {
-  const { TableName, KeySchema, GlobalSecondaryIndexes } = body as any;
+  const { TableName, KeySchema, GlobalSecondaryIndexes, LocalSecondaryIndexes } = body as any;
   validateTableName(TableName);
   validateKeySchema(KeySchema, 'KeySchema');
   if (GlobalSecondaryIndexes !== undefined) {
@@ -178,6 +178,56 @@ async function handleCreateTable(store: ItemStore, body: Record<string, unknown>
         throw new ValidationException('GlobalSecondaryIndexes entry missing IndexName');
       }
       validateKeySchema(g.KeySchema, `GlobalSecondaryIndexes["${g.IndexName}"].KeySchema`);
+    }
+  }
+  // LSI input validation. AWS DynamoDB rules:
+  //   - max 5 LSIs per table
+  //   - each LSI's KeySchema must declare a HASH that EXACTLY matches the
+  //     base table's HASH key (LSIs share the partition with the base
+  //     table — they're "local"); a different HASH is rejected
+  //   - each LSI's RANGE key must be different from the base table's
+  //     RANGE key (AWS only allows defining LSIs on a table that has its
+  //     own RANGE key, since the base table's range provides the default
+  //     sort order)
+  //   - LSIs can only be created at CreateTable time; UpdateTable cannot
+  //     add or remove LSIs (enforced in updateTable handler, not here)
+  if (LocalSecondaryIndexes !== undefined) {
+    if (!Array.isArray(LocalSecondaryIndexes)) {
+      throw new ValidationException('LocalSecondaryIndexes must be an array');
+    }
+    if (LocalSecondaryIndexes.length > 5) {
+      throw new ValidationException(`Too many local secondary indexes: ${LocalSecondaryIndexes.length}. Maximum allowed is 5.`);
+    }
+    const baseKeySchema: Array<{ AttributeName: string; KeyType: string }> = KeySchema;
+    const baseHash = baseKeySchema.find(k => k.KeyType === 'HASH')!;
+    const baseRange = baseKeySchema.find(k => k.KeyType === 'RANGE');
+    if (!baseRange) {
+      throw new ValidationException(
+        'LocalSecondaryIndexes can only be defined on tables that have a RANGE key in their KeySchema',
+      );
+    }
+    for (const l of LocalSecondaryIndexes) {
+      if (!l || typeof l !== 'object' || typeof l.IndexName !== 'string') {
+        throw new ValidationException('LocalSecondaryIndexes entry missing IndexName');
+      }
+      validateKeySchema(l.KeySchema, `LocalSecondaryIndexes["${l.IndexName}"].KeySchema`);
+      const lsiHash = l.KeySchema.find((k: any) => k.KeyType === 'HASH');
+      const lsiRange = l.KeySchema.find((k: any) => k.KeyType === 'RANGE');
+      if (!lsiHash || lsiHash.AttributeName !== baseHash.AttributeName) {
+        throw new ValidationException(
+          `LocalSecondaryIndex "${l.IndexName}" HASH key must match base table HASH key "${baseHash.AttributeName}"`,
+        );
+      }
+      if (!lsiRange) {
+        throw new ValidationException(
+          `LocalSecondaryIndex "${l.IndexName}" must declare a RANGE key`,
+        );
+      }
+      if (lsiRange.AttributeName === baseRange.AttributeName) {
+        throw new ValidationException(
+          `LocalSecondaryIndex "${l.IndexName}" RANGE key "${lsiRange.AttributeName}" must differ from base table RANGE key`,
+        );
+      }
     }
   }
   const keySchema: Array<{ AttributeName: string; KeyType: string }> = KeySchema;
@@ -202,6 +252,15 @@ async function handleCreateTable(store: ItemStore, body: Record<string, unknown>
         hashKey: { name: gsiHash.AttributeName, type: attrType(gsiHash.AttributeName) as any },
         sortKey: gsiRange ? { name: gsiRange.AttributeName, type: attrType(gsiRange.AttributeName) as any } : undefined,
         projection: proj === 'INCLUDE' ? { INCLUDE: g.Projection?.NonKeyAttributes ?? [] } : proj,
+      };
+    }),
+    lsis: LocalSecondaryIndexes?.map((l: any) => {
+      const lsiRange = l.KeySchema.find((k: any) => k.KeyType === 'RANGE');
+      const proj = l.Projection?.ProjectionType ?? 'ALL';
+      return {
+        indexName: l.IndexName,
+        sortKey: { name: lsiRange.AttributeName, type: attrType(lsiRange.AttributeName) as any },
+        projection: proj === 'INCLUDE' ? { INCLUDE: l.Projection?.NonKeyAttributes ?? [] } : proj,
       };
     }),
     streamEnabled: streamSpec?.StreamEnabled ?? false,
@@ -529,8 +588,8 @@ async function handleDescribeTable(store: ItemStore, body: Record<string, unknow
         { AttributeName: l.sortKey.name, KeyType: 'RANGE' },
       ],
       Projection: { ProjectionType: l.projection.type, ...(l.projection.nonKeyAttributes ? { NonKeyAttributes: l.projection.nonKeyAttributes } : {}) },
-      IndexSizeBytes: 0,
-      ItemCount: 0,
+      IndexSizeBytes: store.getLSIIndexSizeBytes(tableName, l.indexName),
+      ItemCount: store.getLSIItemCount(tableName, l.indexName),
     }));
   }
 
@@ -1034,6 +1093,14 @@ async function handleUpdateTable(store: ItemStore, body: Record<string, unknown>
   validateTableName(b.TableName);
   if (b.GlobalSecondaryIndexUpdates !== undefined && !Array.isArray(b.GlobalSecondaryIndexUpdates)) {
     throw new ValidationException('GlobalSecondaryIndexUpdates must be an array');
+  }
+  // AWS DynamoDB does not allow LSIs to be added, modified, or removed via
+  // UpdateTable — LSIs can only be defined at CreateTable time. Reject with
+  // the AWS-canonical message so SDK consumers get the same parse path.
+  if (b.LocalSecondaryIndexUpdates !== undefined) {
+    throw new ValidationException(
+      'LocalSecondaryIndexes can only be created when a table is created; UpdateTable does not support modifying LSIs',
+    );
   }
   for (const u of b.GlobalSecondaryIndexUpdates ?? []) {
     if (u?.Create) validateKeySchema(u.Create.KeySchema, `GlobalSecondaryIndexUpdates.Create["${u.Create.IndexName}"].KeySchema`);
