@@ -342,3 +342,84 @@ describe('v2: INSERT VALUE ? with M-type parameter', () => {
     ).toThrow('INSERT VALUE ? parameter must be of type M (map)');
   });
 });
+
+// ─────────────────────────────────────────────────────────────────────────────
+// ── ExecuteStatement: Limit + NextToken pagination ───────────────────────────
+// ─────────────────────────────────────────────────────────────────────────────
+//
+// AWS DynamoDB applies Limit AFTER the filter pass and returns an opaque
+// NextToken when the result is truncated. Our token is a base64-encoded JSON
+// {offset, statementHash} so a token issued for query A is rejected on query B.
+
+describe('ExecuteStatement Limit + NextToken pagination', () => {
+  it('Limit:2 on a 6-item result set returns 2 items + a NextToken', () => {
+    // The shared store has 6 items in 'records' (p1:a/b/c/d, p2:x/y).
+    const out = executeStatement(store, {
+      Statement: `SELECT * FROM "records" WHERE pk = 'p1' OR pk = 'p2'`,
+      Limit: 2,
+    });
+    expect(out.Items).toHaveLength(2);
+    expect(out.NextToken).toBeDefined();
+  });
+
+  it('NextToken from first page returns the next page', () => {
+    const stmt = `SELECT * FROM "records" WHERE pk = 'p1' OR pk = 'p2'`;
+    const page1 = executeStatement(store, { Statement: stmt, Limit: 2 });
+    expect(page1.NextToken).toBeDefined();
+
+    const page2 = executeStatement(store, { Statement: stmt, Limit: 2, NextToken: page1.NextToken });
+    expect(page2.Items).toHaveLength(2);
+    // Page 3 exhausts the 6-item set (2 remaining).
+    const page3 = executeStatement(store, { Statement: stmt, Limit: 2, NextToken: page2.NextToken });
+    expect(page3.Items).toHaveLength(2);
+    expect(page3.NextToken).toBeUndefined();
+  });
+
+  it('NextToken issued for query A is rejected on query B (statementHash mismatch)', () => {
+    const stmtA = `SELECT * FROM "records" WHERE pk = 'p1' OR pk = 'p2'`;
+    const stmtB = `SELECT * FROM "records" WHERE pk = 'p1'`;
+    const page1 = executeStatement(store, { Statement: stmtA, Limit: 2 });
+    expect(page1.NextToken).toBeDefined();
+
+    expect(() =>
+      executeStatement(store, { Statement: stmtB, NextToken: page1.NextToken }),
+    ).toThrow('NextToken was issued for a different statement');
+  });
+
+  it('Limit:100 on a 6-item table returns all 6 items, no NextToken', () => {
+    const out = executeStatement(store, {
+      Statement: `SELECT * FROM "records" WHERE pk = 'p1' OR pk = 'p2'`,
+      Limit: 100,
+    });
+    expect(out.Items).toHaveLength(6);
+    expect(out.NextToken).toBeUndefined();
+  });
+
+  it('Limit on INSERT has no effect — item is inserted and no NextToken returned', () => {
+    const out = executeStatement(store, {
+      Statement: `INSERT INTO "records" VALUE {'pk': 'plim', 'sk': 'z', 'status': 'ok'}`,
+      Limit: 1,
+    });
+    expect(out.NextToken).toBeUndefined();
+    expect(store.get('records', { pk: { S: 'plim' }, sk: { S: 'z' } })).toBeDefined();
+  });
+
+  it('Limit on UPDATE has no effect — update still executes, no NextToken', () => {
+    const out = executeStatement(store, {
+      Statement: `UPDATE "records" SET status = 'limited' WHERE pk = 'p1' AND sk = 'a'`,
+      Limit: 1,
+    });
+    expect(out.NextToken).toBeUndefined();
+    const item = store.get('records', { pk: { S: 'p1' }, sk: { S: 'a' } });
+    expect(item?.status?.S).toBe('limited');
+  });
+
+  it('Limit on DELETE has no effect — delete still executes, no NextToken', () => {
+    const out = executeStatement(store, {
+      Statement: `DELETE FROM "records" WHERE pk = 'p1' AND sk = 'a'`,
+      Limit: 1,
+    });
+    expect(out.NextToken).toBeUndefined();
+    expect(store.get('records', { pk: { S: 'p1' }, sk: { S: 'a' } })).toBeUndefined();
+  });
+});
