@@ -181,7 +181,10 @@ async function writeWithLeaderRedirect(
   throw new Error(`writeWithLeaderRedirect exhausted ${maxAttempts} attempts`);
 }
 
-const TIMEOUT = 180_000;
+// 240 s per test-case: with 5 nodes the WAL grows larger across sequential
+// it.each runs (the cluster accumulates all prior writes), so catchup of the
+// corrupted follower takes longer than it does at 3 nodes.
+const TIMEOUT = 240_000;
 
 describe.skipIf(!STRESS)(`WAL corruption — torn-tail follower recovery (${NODE_COUNT}-node)`, () => {
   beforeAll(async () => {
