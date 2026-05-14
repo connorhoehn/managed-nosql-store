@@ -470,6 +470,35 @@ export class DistributedRaftNode {
   }
 
   /**
+   * Propose a raw Raft command (e.g., 'config-change') through consensus.
+   * Used by MembershipAdapter so RaftMembershipManager can drive joint-consensus
+   * membership transitions without needing access to the internal RaftNode.
+   */
+  async proposeConfigChange(command: import('distributed-core').RaftCommand): Promise<{ index: number; result: unknown }> {
+    const raftNode = this.getRaftNode();
+    if (!raftNode) {
+      throw new Error('DistributedRaftNode not started or Raft not initialized');
+    }
+    return raftNode.propose(command);
+  }
+
+  /**
+   * Read the current RaftClusterConfig from the stateMachine. The stateMachine
+   * updates _clusterConfig on every applied 'config-change' entry, so this
+   * always reflects the committed membership — not the startup-time env list.
+   */
+  getClusterConfigFromStateMachine(): import('distributed-core').RaftClusterConfig {
+    const raftNode = this.getRaftNode();
+    if (!raftNode) {
+      // Before start: fall back to the launch-time member list.
+      return { members: [this.config.nodeId, ...this.config.peers] };
+    }
+    const sm = raftNode.getStateMachine?.() as { clusterConfig?: import('distributed-core').RaftClusterConfig } | null;
+    if (sm?.clusterConfig) return sm.clusterConfig;
+    return { members: [this.config.nodeId, ...this.config.peers] };
+  }
+
+  /**
    * Propose a DynamoDB command through the Raft log.
    * Uses the RaftNode's propose() method directly.
    */
