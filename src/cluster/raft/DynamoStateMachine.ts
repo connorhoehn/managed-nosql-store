@@ -340,7 +340,27 @@ export class DynamoStateMachine extends RaftStateMachineBase<DynamoCommand, Dyna
             streamViewType: command.input.streamViewType,
             billingMode: command.input.billingMode,
             provisionedThroughput: command.input.provisionedThroughput,
+            // Bug 3 fix: propagate all optional CreateTable fields so every
+            // node applies the same schema. Previously these were silently
+            // dropped in the Raft apply path.
+            deletionProtectionEnabled: command.input.deletionProtectionEnabled,
+            tableClass: command.input.tableClass,
+            sseDescription: command.input.sseSpecification?.enabled
+              ? {
+                  status: 'ENABLED' as const,
+                  sseType: command.input.sseSpecification.sseType ?? 'AES256',
+                  ...(command.input.sseSpecification.kmsMasterKeyId
+                    ? { kmsMasterKeyArn: command.input.sseSpecification.kmsMasterKeyId }
+                    : {}),
+                }
+              : undefined,
           });
+          // Apply tags idempotently after table creation (same as create-table.ts).
+          if (command.input.tags && command.input.tags.length > 0) {
+            for (const t of command.input.tags) {
+              this.store.addTag(command.input.tableName, t.Key, t.Value);
+            }
+          }
         } catch (err: any) {
           // Table already exists — idempotent (replay safety)
           if (err?.name !== 'ResourceInUseException') throw err;

@@ -32,7 +32,7 @@ import {
   type AdmissionResponse,
 } from 'distributed-core';
 import { DistributedRaftNode, DistributedRaftNodeConfig } from './DistributedRaftNode';
-import { dispatch } from '../../server/handlers';
+import { dispatch, buildTableDescription, buildItemCollectionMetrics } from '../../server/handlers';
 import {
   RequestThrottle,
   RequestThrottleConfig,
@@ -53,7 +53,8 @@ import {
 } from '../../server/glue';
 import { extractTraceContext, runWithTrace, currentTraceId } from '../../server/trace';
 import { assertJsonDepthAndKeys } from '../../server/validation';
-import { ValidationException } from '../../errors';
+import { ValidationException, ConditionalCheckFailedException } from '../../errors';
+import { evaluateCondition } from '../../expressions/condition';
 import { CapacityManager, calculateItemSizeBytes } from '../../capacity/CapacityManager';
 import { buildWriteCapacityWithGSIs } from '../../operations/capacity';
 import { extractPartitionKeyString } from '../../server/handlers';
@@ -1016,6 +1017,13 @@ export class RaftClusterServer {
         const attrType = (name: string) => attrDefs.find((a: any) => a.AttributeName === name)?.AttributeType ?? 'S';
 
         const ss = b.StreamSpecification as { StreamEnabled?: boolean; StreamViewType?: string } | undefined;
+        const tagsRaw = b.Tags as Array<{ Key: string; Value: string }> | undefined;
+        const sseSpecRaw = b.SSESpecification as { Enabled?: boolean; SSEType?: 'AES256' | 'KMS'; KMSMasterKeyId?: string } | undefined;
+
+        // Bug 3 fix: propagate ALL CreateTable fields through Raft so every
+        // node creates the table with the complete schema: LSIs, BillingMode,
+        // ProvisionedThroughput, Tags, DeletionProtectionEnabled, TableClass,
+        // SSESpecification.
         await this.raftNode.createTable({
           tableName: b.TableName,
           hashKey: { name: hashKeyEntry.AttributeName, type: attrType(hashKeyEntry.AttributeName) as any },
@@ -1031,15 +1039,35 @@ export class RaftClusterServer {
               projection: proj === 'INCLUDE' ? { INCLUDE: g.Projection?.NonKeyAttributes ?? [] } : proj,
             };
           }),
-          lsis: [],
+          lsis: b.LocalSecondaryIndexes?.map((l: any) => {
+            const lsiRange = l.KeySchema.find((k: any) => k.KeyType === 'RANGE');
+            const proj = l.Projection?.ProjectionType ?? 'ALL';
+            return {
+              indexName: l.IndexName,
+              sortKey: { name: lsiRange.AttributeName, type: attrType(lsiRange.AttributeName) as any },
+              projection: proj === 'INCLUDE' ? { INCLUDE: l.Projection?.NonKeyAttributes ?? [] } : proj,
+            };
+          }),
           // Propagate streams through Raft so every node enables the
           // stream + agrees on the view type. Without this CreateTable
           // with StreamSpecification was silently dropping the stream
           // config in cluster mode.
           streamEnabled: ss?.StreamEnabled === true,
           streamViewType: ss?.StreamViewType as any,
+          billingMode: b.BillingMode,
+          provisionedThroughput: b.ProvisionedThroughput,
+          tags: tagsRaw,
+          deletionProtectionEnabled: b.DeletionProtectionEnabled === true ? true : undefined,
+          tableClass: b.TableClass,
+          sseSpecification: sseSpecRaw
+            ? { enabled: sseSpecRaw.Enabled, sseType: sseSpecRaw.SSEType, kmsMasterKeyId: sseSpecRaw.KMSMasterKeyId }
+            : undefined,
         });
-        return { status: 200, body: { TableDescription: { TableName: b.TableName, TableStatus: 'CREATING' } } };
+        // Bug 4 fix: return full TableDescription shape (not a stub) by reading
+        // back the schema from the now-applied local store.
+        const storeForCreate = this.raftNode.getStore();
+        const schemaForCreate = storeForCreate.getSchema(b.TableName);
+        return { status: 200, body: { TableDescription: buildTableDescription(schemaForCreate, 'CREATING', 0, 0, storeForCreate) } };
       }
 
       case 'DeleteTable': {
@@ -1048,9 +1076,10 @@ export class RaftClusterServer {
         // We check on the leader before proposing — the Raft log entry only
         // lands if the table is genuinely deletable at this moment.
         const storeForDel = this.raftNode.getStore();
+        let schemaBeforeDelete: import('../../types').TableSchema | undefined;
         try {
-          const schemaForDel = storeForDel.getSchema(b.TableName);
-          if (schemaForDel.deletionProtectionEnabled === true) {
+          schemaBeforeDelete = storeForDel.getSchema(b.TableName);
+          if (schemaBeforeDelete.deletionProtectionEnabled === true) {
             return {
               status: 400,
               body: {
@@ -1062,17 +1091,43 @@ export class RaftClusterServer {
         } catch {
           // Table not found — let deleteTable surface the proper error.
         }
+        // Bug 4 fix: capture the full schema BEFORE deletion so we can return
+        // a full TableDescription in the response (not a stub).
         await this.raftNode.deleteTable(b.TableName);
+        if (schemaBeforeDelete) {
+          return { status: 200, body: { TableDescription: buildTableDescription(schemaBeforeDelete, 'DELETING', 0, 0) } };
+        }
         return { status: 200, body: { TableDescription: { TableName: b.TableName, TableStatus: 'DELETING' } } };
       }
 
       case 'PutItem': {
         const store = this.raftNode.getStore();
-        if (b.ConditionExpression) {
-          const result = await dispatch(store, `DynamoDB_20120810.PutItem`, body, this.buildDispatchCtx());
-          if (result.status !== 200) return result;
-        }
         const item = b.Item as Item;
+        // Bug 2 fix: PutItem with ConditionExpression was calling dispatch()
+        // which wrote the item to the leader's store as a side-effect, then
+        // raftNode.put() wrote it again through Raft (double-write on leader,
+        // single-write on followers → diverged state + duplicate stream events).
+        // Instead, evaluate the condition directly (read-only) and only proceed
+        // to raftNode.put() if it passes. The pre-image for ReturnValues is
+        // captured before Raft replication.
+        if (b.ConditionExpression) {
+          const schema = store.getSchema(b.TableName);
+          const key: Key = { [schema.hashKey.name]: item[schema.hashKey.name] };
+          if (schema.sortKey) key[schema.sortKey.name] = item[schema.sortKey.name];
+          const existing = store.get(b.TableName, key) ?? {} as Item;
+          const ctx = {
+            expressionAttributeNames: b.ExpressionAttributeNames as Record<string, string> | undefined,
+            expressionAttributeValues: b.ExpressionAttributeValues as Record<string, import('../../types').AttributeValue> | undefined,
+          };
+          if (!evaluateCondition(b.ConditionExpression as string, existing, ctx)) {
+            const preImage = b.ReturnValuesOnConditionCheckFailure === 'ALL_OLD'
+              ? (store.get(b.TableName, key) ?? undefined) : undefined;
+            const err = new ConditionalCheckFailedException(preImage as Record<string, unknown> | undefined);
+            const respBody: Record<string, unknown> = { __type: 'ConditionalCheckFailedException', message: err.message };
+            if (preImage) respBody['Item'] = preImage;
+            return { status: 400, body: respBody };
+          }
+        }
         // Charge local capacity before the proposal so throughput shows up
         // on the leader's metrics even when the apply completes elsewhere.
         try {
@@ -1086,12 +1141,37 @@ export class RaftClusterServer {
         }
         const cc = buildWriteCapacityWithGSIs(b.ReturnConsumedCapacity, b.TableName, item, store.getSchema(b.TableName));
         if (cc) responseBody['ConsumedCapacity'] = cc;
+        // Bug 6 fix: include ItemCollectionMetrics when the table has LSIs.
+        const icmPut = buildItemCollectionMetrics(store, b.TableName, item, b.ReturnItemCollectionMetrics as string | undefined);
+        if (icmPut) responseBody['ItemCollectionMetrics'] = icmPut;
         return { status: 200, body: responseBody };
       }
 
       case 'DeleteItem': {
         const store = this.raftNode.getStore();
         const key = b.Key as Key;
+        // Bug 1 fix: DeleteItem with ConditionExpression was bypassed entirely —
+        // the condition was never checked, so writes that should have been
+        // rejected by a failing condition were accepted silently.
+        // Mirror the corrected PutItem pattern: evaluate the condition read-only
+        // against the leader's current state; only proceed to raftNode.delete()
+        // if the condition passes (or if there is no condition at all).
+        if (b.ConditionExpression) {
+          const existing = store.get(b.TableName, key);
+          const evalBase = existing ?? {} as Item;
+          const ctx = {
+            expressionAttributeNames: b.ExpressionAttributeNames as Record<string, string> | undefined,
+            expressionAttributeValues: b.ExpressionAttributeValues as Record<string, import('../../types').AttributeValue> | undefined,
+          };
+          if (!evaluateCondition(b.ConditionExpression as string, evalBase, ctx)) {
+            const preImage = b.ReturnValuesOnConditionCheckFailure === 'ALL_OLD'
+              ? (existing ?? undefined) : undefined;
+            const err = new ConditionalCheckFailedException(preImage as Record<string, unknown> | undefined);
+            const respBody: Record<string, unknown> = { __type: 'ConditionalCheckFailedException', message: err.message };
+            if (preImage) respBody['Item'] = preImage;
+            return { status: 400, body: respBody };
+          }
+        }
         try {
           const pk = extractPartitionKeyString(store, b.TableName, key);
           // DeleteItem charges 1 WCU regardless of item size (matches DDB).
@@ -1106,7 +1186,10 @@ export class RaftClusterServer {
         // (or 0 when no item existed — still charged 1 WCU for the attempted delete).
         const cc = buildWriteCapacityWithGSIs(b.ReturnConsumedCapacity, b.TableName, previousItem ?? key, store.getSchema(b.TableName));
         if (cc) responseBody['ConsumedCapacity'] = cc;
-        return { status: 200, body: previousItem || cc ? responseBody : {} };
+        // Bug 6 fix: include ItemCollectionMetrics when the table has LSIs.
+        const icmDel = buildItemCollectionMetrics(store, b.TableName, key, b.ReturnItemCollectionMetrics as string | undefined);
+        if (icmDel) responseBody['ItemCollectionMetrics'] = icmDel;
+        return { status: 200, body: previousItem || cc || icmDel ? responseBody : {} };
       }
 
       case 'UpdateItem':
@@ -1219,30 +1302,19 @@ export class RaftClusterServer {
           });
         }
 
-        // Read back the now-applied schema for the response (apply is synchronous
-        // on the leader's state machine — by the time proposeUpdateTable returns,
-        // the commit has already applied locally).
+        // Bug 4 fix: read back the now-applied schema and return a full
+        // TableDescription shape via buildTableDescription (not a hand-crafted
+        // stub that had raw internal Projection shapes and was missing LSIs,
+        // BillingMode, SSE, DeletionProtectionEnabled, etc.).
+        // apply is synchronous on the leader's state machine — by the time
+        // proposeUpdateTable returns, the commit has already applied locally.
         const updatedSchema = store.getSchema(TableName);
+        const updatedItemCount = store.getItemCount(TableName);
+        const updatedSizeBytes = store.getTableSizeBytes(TableName);
         return {
           status: 200,
           body: {
-            TableDescription: {
-              TableName: updatedSchema.tableName,
-              TableStatus: 'UPDATING',
-              KeySchema: [
-                { AttributeName: updatedSchema.hashKey.name, KeyType: 'HASH' },
-                ...(updatedSchema.sortKey ? [{ AttributeName: updatedSchema.sortKey.name, KeyType: 'RANGE' }] : []),
-              ],
-              GlobalSecondaryIndexes: (updatedSchema.gsis ?? []).map(g => ({
-                IndexName: g.indexName,
-                KeySchema: [
-                  { AttributeName: g.hashKey.name, KeyType: 'HASH' },
-                  ...(g.sortKey ? [{ AttributeName: g.sortKey.name, KeyType: 'RANGE' }] : []),
-                ],
-                Projection: g.projection,
-                IndexStatus: 'ACTIVE',
-              })),
-            },
+            TableDescription: buildTableDescription(updatedSchema, 'UPDATING', updatedItemCount, updatedSizeBytes, store, this.globalTablesRegistry),
           },
         };
       }
@@ -1512,7 +1584,16 @@ export class RaftClusterServer {
   ): Promise<void> {
     const baseHeaders = { 'Content-Type': DDB_CT, ...traceHeaders };
     const store = this.raftNode.getStore();
-    const consistentRead = (body as any).ConsistentRead === true;
+    // Bug 5 fix: for BatchGetItem, ConsistentRead is nested per-table inside
+    // RequestItems[tableName].ConsistentRead — not at the top level. Scan all
+    // per-table flags so a follower correctly gates strongly-consistent batch reads.
+    let consistentRead = (body as any).ConsistentRead === true;
+    if (!consistentRead && opName === 'BatchGetItem') {
+      const requestItems = (body as any).RequestItems as Record<string, { ConsistentRead?: boolean }> | undefined;
+      if (requestItems) {
+        consistentRead = Object.values(requestItems).some(t => t?.ConsistentRead === true);
+      }
+    }
 
     if (consistentRead && !this.raftNode.isLeader()) {
       const leaderId = this.raftNode.getLeaderId();
