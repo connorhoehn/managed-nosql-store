@@ -99,7 +99,11 @@ export class DistributedRaftNode {
       // election-time assertion in the chaos test.
       electionTimeoutMinMs: config.electionTimeoutMinMs ?? 800,
       electionTimeoutMaxMs: config.electionTimeoutMaxMs ?? 1600,
-      heartbeatIntervalMs: config.heartbeatIntervalMs ?? 100,
+      // Faster heartbeats (50ms) reduce the chance a single slow event-loop
+      // tick under heavy HTTP load delays the heartbeat past the election
+      // timeout. With 800ms-min election timeout and 50ms heartbeats,
+      // 16 heartbeats fit per follower-timeout window — generous slack.
+      heartbeatIntervalMs: config.heartbeatIntervalMs ?? 50,
       useInMemoryTransport: config.useInMemoryTransport ?? false,
     };
   }

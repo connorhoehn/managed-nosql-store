@@ -654,12 +654,42 @@ describe.skipIf(!STRESS)('SIGKILL leader — fsync / drain bypass stress', () =>
     const SENTINEL_DEADLINE_MS = 90_000;
     const sentinelDeadline = Date.now() + SENTINEL_DEADLINE_MS;
     let sentinelArrived = false;
+    // Diagnostic: sample cluster state during the wait to distinguish
+    // (a) cluster still re-electing (leader churn), (b) cluster stable
+    // but replication to rejoined node stalled, (c) rejoined node
+    // somehow lost or transitioned again.
+    let nextStatusSampleAt = Date.now() + 5_000;
+    const stateHistory: Array<{ t: number; nodes: Array<{ id: string; role: string; term: number; leader: string | null }> }> = [];
     while (Date.now() < sentinelDeadline) {
       const v = await readOnce(restartedPort, sentinelKey);
       if (v === sentinelVal) { sentinelArrived = true; break; }
+      if (Date.now() >= nextStatusSampleAt) {
+        const snapshot = await Promise.all(CONTAINERS.map(async (c, i) => {
+          try {
+            const s = await getStatus(PORTS[i], 1500);
+            return { id: c, role: s.role, term: s.term, leader: s.leader };
+          } catch (e) {
+            return { id: c, role: 'unreachable', term: -1, leader: null };
+          }
+        }));
+        stateHistory.push({ t: Date.now(), nodes: snapshot });
+        console.log(`[sigkill][sentinel-wait+${Math.round((Date.now() - (sentinelDeadline - SENTINEL_DEADLINE_MS)) / 1000)}s] ${snapshot.map(n => `${n.id}=${n.role}/t${n.term}/L:${n.leader}`).join(' ')}`);
+        nextStatusSampleAt = Date.now() + 5_000;
+      }
       await new Promise(r => setTimeout(r, 300));
     }
     console.log(`[sigkill] Sentinel ${sentinelKey} arrived on ${killedContainer}: ${sentinelArrived}`);
+    if (!sentinelArrived) {
+      // Dump all survivor + rejoined-node logs — last 100 lines each.
+      for (const c of CONTAINERS) {
+        try {
+          const logs = execSync(`docker logs --tail 100 ${c} 2>&1`, { encoding: 'utf8' });
+          console.log(`[sigkill] --- ${c} log tail (last 100 lines) ---\n${logs}\n--- end ${c} ---`);
+        } catch (e) {
+          console.log(`[sigkill] could not fetch logs for ${c}: ${e instanceof Error ? e.message : e}`);
+        }
+      }
+    }
     expect(sentinelArrived, `sentinel ${sentinelKey} never reached rejoined node — replication catchup stalled`).toBe(true);
 
     const divergent: string[] = [];
