@@ -4,6 +4,7 @@ import { AttributeValue, Item, Key, TableSchema, GSISchema, BillingMode, Provisi
 import { ResourceNotFoundException, ResourceInUseException, ValidationException, TableAlreadyExistsException } from '../errors';
 import { StreamManager } from '../streams/StreamManager';
 import { TTL_USER_IDENTITY } from '../streams/projections';
+import type { SchemaPersistence, PersistedSchemaState } from './SchemaPersistence';
 
 function keyString(schema: TableSchema, key: Key): string {
   const hv = key[schema.hashKey.name];
@@ -262,9 +263,85 @@ export class ItemStore {
    */
   private tags = new Map<string, Map<string, string>>();
   readonly streams: StreamManager;
+  /** Optional schema persistence backend (standalone mode only). */
+  private readonly schemaPersistence: SchemaPersistence | undefined;
 
-  constructor(streams?: StreamManager) {
+  constructor(streams?: StreamManager, schemaPersistence?: SchemaPersistence) {
     this.streams = streams ?? new StreamManager();
+    this.schemaPersistence = schemaPersistence;
+  }
+
+  /**
+   * Snapshot the current schema state into the shape expected by
+   * `SchemaPersistence.save`. Returns every table's schema plus all tags.
+   */
+  snapshotSchemaState(): PersistedSchemaState {
+    const tables: TableSchema[] = [];
+    for (const td of this.tables.values()) {
+      tables.push({ ...td.schema });
+    }
+    const tags: Array<{ tableName: string; tags: Record<string, string> }> = [];
+    for (const [tableName, bucket] of this.tags.entries()) {
+      const t: Record<string, string> = {};
+      for (const [k, v] of bucket.entries()) t[k] = v;
+      tags.push({ tableName, tags: t });
+    }
+    return { version: 1, tables, tags };
+  }
+
+  /**
+   * Seed the in-memory maps from a previously persisted state. Safe to call
+   * on a fresh ItemStore — tables and tags that already exist are skipped so
+   * this is idempotent.
+   */
+  loadSchemaState(state: PersistedSchemaState): void {
+    for (const schema of state.tables) {
+      if (this.tables.has(schema.tableName)) continue;
+      const gsiStores = new Map<string, SyncKV<Item>>();
+      for (const gsi of schema.gsis ?? []) {
+        gsiStores.set(gsi.indexName, new SyncKV<Item>());
+      }
+      const lsiStores = new Map<string, SyncKV<Item>>();
+      for (const lsi of schema.lsis ?? []) {
+        lsiStores.set(lsi.indexName, new SyncKV<Item>());
+      }
+      this.tables.set(schema.tableName, {
+        schema,
+        items: new SyncKV<Item>(),
+        gsiStores,
+        lsiStores,
+        coldFaultsTotal: 0,
+      });
+      if (schema.streamEnabled) {
+        this.streams.enableStream(schema.tableName, schema);
+      }
+    }
+    for (const { tableName, tags } of state.tags) {
+      if (!this.tables.has(tableName)) continue;
+      let bucket = this.tags.get(tableName);
+      if (!bucket) {
+        bucket = new Map<string, string>();
+        this.tags.set(tableName, bucket);
+      }
+      for (const [k, v] of Object.entries(tags)) {
+        bucket.set(k, v);
+      }
+    }
+  }
+
+  /**
+   * Best-effort fire-and-forget schema save. A save failure is logged to
+   * stderr but never propagates to callers — schema mutations always succeed
+   * regardless of persistence health.
+   */
+  private persistSchema(): void {
+    if (!this.schemaPersistence) return;
+    const state = this.snapshotSchemaState();
+    void this.schemaPersistence.save(state).catch((err: unknown) => {
+      process.stderr.write(
+        `[SchemaPersistence] save failed: ${err instanceof Error ? err.message : String(err)}\n`,
+      );
+    });
   }
 
   /**
@@ -312,6 +389,7 @@ export class ItemStore {
       this.streams.enableStream(schemaWithTimestamp.tableName, schemaWithTimestamp);
     }
     for (const obs of this.writeObservers) obs.onTableCreated?.(schemaWithTimestamp);
+    this.persistSchema();
   }
 
   describeTable(tableName: string): TableSchema {
@@ -328,6 +406,7 @@ export class ItemStore {
     this.streams.removeStream(tableName);
     this.tags.delete(tableName);
     for (const obs of this.writeObservers) obs.onTableDeleted?.(tableName);
+    this.persistSchema();
   }
 
   /**
@@ -346,6 +425,7 @@ export class ItemStore {
       this.tags.set(tableName, bucket);
     }
     bucket.set(key, value);
+    this.persistSchema();
   }
 
   /**
@@ -355,6 +435,7 @@ export class ItemStore {
   removeTag(tableName: string, key: string): void {
     this.requireTable(tableName);
     this.tags.get(tableName)?.delete(key);
+    this.persistSchema();
   }
 
   /**
@@ -1015,6 +1096,7 @@ export class ItemStore {
   setTtlAttribute(tableName: string, attributeName: string | undefined): void {
     const td = this.getTable(tableName);
     td.schema = { ...td.schema, ttlAttribute: attributeName };
+    this.persistSchema();
   }
 
   /**
@@ -1025,12 +1107,14 @@ export class ItemStore {
   setDeletionProtection(tableName: string, enabled: boolean): void {
     const td = this.getTable(tableName);
     td.schema = { ...td.schema, deletionProtectionEnabled: enabled };
+    this.persistSchema();
   }
 
   /** Update the storage-tier hint (Standard vs Standard-IA). Echo-only locally. */
   setTableClass(tableName: string, tableClass: import('../types').TableClass): void {
     const td = this.getTable(tableName);
     td.schema = { ...td.schema, tableClass, tableClassLastUpdatedAt: Date.now() / 1000 };
+    this.persistSchema();
   }
 
   /**
@@ -1052,6 +1136,7 @@ export class ItemStore {
         },
       };
     }
+    this.persistSchema();
   }
 
   /**
@@ -1065,6 +1150,7 @@ export class ItemStore {
     if (td.schema.streamEnabled && td.schema.streamViewType === normalized) return;
     td.schema = { ...td.schema, streamEnabled: true, streamViewType: normalized };
     this.streams.enableStream(tableName, td.schema);
+    this.persistSchema();
   }
 
   /** Disable streams on an existing table. Idempotent. */
@@ -1073,6 +1159,7 @@ export class ItemStore {
     if (!td.schema.streamEnabled) return;
     td.schema = { ...td.schema, streamEnabled: false };
     this.streams.removeStream(tableName);
+    this.persistSchema();
   }
 
   getTtlAttribute(tableName: string): string | undefined {
@@ -1098,6 +1185,7 @@ export class ItemStore {
     }
     td.gsiStores.set(gsi.indexName, gsiStore);
     td.schema = { ...td.schema, gsis: [...existing, gsi] };
+    this.persistSchema();
   }
 
   /** Remove a GSI from an existing table. Throws if it doesn't exist. */
@@ -1109,6 +1197,7 @@ export class ItemStore {
     }
     td.gsiStores.delete(indexName);
     td.schema = { ...td.schema, gsis: existing.filter(g => g.indexName !== indexName) };
+    this.persistSchema();
   }
 
   /**
@@ -1129,6 +1218,7 @@ export class ItemStore {
     // Fire onTableUpdated so observers (per-table backpressure) can react
     // to throughput changes from UpdateTable / ProvisionedThroughput.
     for (const obs of this.writeObservers) obs.onTableUpdated?.(td.schema);
+    this.persistSchema();
   }
 
   private getTable(name: string): TableData {
