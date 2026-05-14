@@ -25,6 +25,7 @@
 
 import http from 'http';
 import * as fs from 'fs';
+import * as crypto from 'crypto';
 import {
   AdmissionHttpServer,
   type AdmissionRequest,
@@ -164,6 +165,20 @@ export interface RaftClusterServerConfig {
    * would just waste the slot). On leaders it gates everything.
    */
   perTableThrottle?: Partial<PerTableThrottleConfig>;
+  /**
+   * HTTP addresses of peer nodes for snapshot replication.
+   *
+   * Maps nodeId → base URL (e.g. `{ 'node-1': 'http://127.0.0.1:8001' }`).
+   * When set, the leader pushes the snapshot bytes to every peer listed here
+   * immediately after CreateBackup commits. If unset, replication is skipped
+   * and the cluster falls back to v0.4 leader-local-file behavior (any restore
+   * on a different leader will trigger a pull-from-peer fallback if peers are
+   * reachable via this map, or fail with ResourceNotFoundException if the map
+   * is empty).
+   *
+   * Operators wire this via env or the config object passed to RaftClusterServer.
+   */
+  httpPeerEndpoints?: Record<string, string>;
 }
 
 /**
@@ -218,6 +233,11 @@ export class RaftClusterServer {
   /** Serializes membership changes — rejects concurrent add/remove. */
   private membershipChangeInProgress = false;
   private readonly membershipManager = new RaftMembershipManager();
+  /**
+   * HTTP peer endpoints for snapshot replication.
+   * Populated from RaftClusterServerConfig.httpPeerEndpoints at construction.
+   */
+  private readonly httpPeerEndpoints: Record<string, string>;
 
   constructor(config: RaftClusterServerConfig) {
     this.httpPort = config.httpPort ?? 8000;
@@ -243,6 +263,8 @@ export class RaftClusterServer {
       ? Math.max(0, Number.parseInt(envBuckets, 10) || 0)
       : 256;
     this.capacityManager = new CapacityManager({ partitionBuckets });
+
+    this.httpPeerEndpoints = config.httpPeerEndpoints ?? {};
 
     const envLimits = loadBodyLimitsFromEnv();
     const limits = { ...envLimits, ...(config.bodyLimits ?? {}) };
@@ -527,6 +549,19 @@ export class RaftClusterServer {
     // Joint-consensus protocol is handled by RaftMembershipManager (distributed-core).
     if (req.method === 'POST' && (req.url === '/cluster/membership/add' || req.url === '/cluster/membership/remove')) {
       return this.handleMembershipChange(req, res);
+    }
+
+    // Snapshot replication: receive snapshot bytes from the leader.
+    // Bypasses the admission body-size cap — snapshots can be large.
+    if (req.method === 'POST' && req.url === '/backup/snapshot-replicate') {
+      return this.handleSnapshotReplicate(req, res);
+    }
+
+    // Snapshot fetch: peer-pull fallback for restore on a node that missed
+    // the push (e.g. was offline during CreateBackup).
+    const fetchMatch = req.method === 'GET' && req.url?.match(/^\/backup\/snapshot\/([^/]+)$/);
+    if (fetchMatch) {
+      return this.handleSnapshotFetch(fetchMatch[1], res);
     }
 
     // Drain guard: once `drain()` has been called, reject new writes/reads
@@ -1131,8 +1166,9 @@ export class RaftClusterServer {
           return { status: 400, body: { __type: 'ResourceNotFoundException', message: 'Backups are not enabled on this node' } };
         }
         // Leader creates the snapshot file locally, then proposes the record
-        // so every node's registry converges. The file stays on this leader's
-        // disk; snapshot replication across leaders is not implemented.
+        // so every node's registry converges. After the Raft proposal applies
+        // we push the raw snapshot bytes to every peer that has an HTTP
+        // endpoint configured so any future leader can restore from the file.
         const record = this.backupsRegistry.createBackup({
           tableName: b.TableName,
           backupName: b.BackupName,
@@ -1153,6 +1189,14 @@ export class RaftClusterServer {
           backupType: record.backupType as 'USER',
           snapshotId: record.snapshotId,
         });
+
+        // Best-effort push to every peer. We do this AFTER the Raft proposal
+        // commits so the registry record is visible on all nodes before the
+        // file lands. Unreachable peers are logged but don't fail the request.
+        this.pushSnapshotToPeers(record.backupArn, record.snapshotId).catch(err => {
+          process.stderr.write(`[SnapshotReplication] push failed: ${err instanceof Error ? err.message : String(err)}\n`);
+        });
+
         return {
           status: 200,
           body: {
@@ -1215,17 +1259,21 @@ export class RaftClusterServer {
         if (!this.backupsRegistry) {
           return { status: 400, body: { __type: 'ResourceNotFoundException', message: 'Backups are not enabled on this node' } };
         }
-        // Snapshot file must exist on this leader's disk. When the backup was
-        // created on a different leader, the file won't be here — cross-leader
-        // snapshot replication is not yet implemented.
+        // If the snapshot file isn't local (e.g. we became leader after
+        // CreateBackup ran on a different node), attempt to pull it from a
+        // peer before giving up. This makes restore resilient to leader
+        // changes that happen between CreateBackup and RestoreTableFromBackup.
         if (!this.backupsRegistry.snapshotExists(b.BackupArn)) {
-          return {
-            status: 400,
-            body: {
-              __type: 'ResourceNotFoundException',
-              message: 'Snapshot file not available on the current leader (was likely created on a different leader). Cross-leader snapshot replication is not yet implemented.',
-            },
-          };
+          const pulled = await this.pullSnapshotFromPeer(b.BackupArn);
+          if (!pulled) {
+            return {
+              status: 400,
+              body: {
+                __type: 'ResourceNotFoundException',
+                message: 'Snapshot file not available on the current leader or any reachable peer.',
+              },
+            };
+          }
         }
         return await dispatch(this.raftNode.getStore(), `DynamoDB_20120810.RestoreTableFromBackup`, body, this.buildDispatchCtx());
       }
@@ -1292,5 +1340,241 @@ export class RaftClusterServer {
       backupsRegistry: this.backupsRegistry,
       serverEndpoint: this.serverEndpoint,
     };
+  }
+
+  // ─── Snapshot replication helpers ─────────────────────────────────────────
+
+  /**
+   * Push the snapshot bytes to every peer in httpPeerEndpoints. Called
+   * after CreateBackup's Raft proposal commits. Best-effort: per-peer
+   * timeout of 10 s; unreachable peers are logged but don't fail the caller.
+   */
+  private async pushSnapshotToPeers(backupArn: string, snapshotId: string): Promise<void> {
+    if (!this.backupsRegistry) return;
+    const peerEntries = Object.entries(this.httpPeerEndpoints);
+    if (peerEntries.length === 0) return;
+
+    let bytes: Buffer;
+    try {
+      bytes = (this.backupsRegistry as any).snapshotManager.readSnapshotBytes(snapshotId) as Buffer;
+    } catch (err) {
+      process.stderr.write(`[SnapshotReplication] cannot read snapshot ${snapshotId}: ${err instanceof Error ? err.message : String(err)}\n`);
+      return;
+    }
+
+    const checksum = crypto.createHash('sha256').update(bytes).digest('hex');
+    const b64 = bytes.toString('base64');
+    const payload = JSON.stringify({ backupArn, snapshotId, bytes: b64, checksum });
+
+    const PUSH_TIMEOUT_MS = 10_000;
+    await Promise.all(
+      peerEntries.map(([nodeId, baseUrl]) =>
+        this.postToPeer(baseUrl, '/backup/snapshot-replicate', payload, PUSH_TIMEOUT_MS)
+          .then(({ status }) => {
+            if (status !== 200) {
+              process.stderr.write(`[SnapshotReplication] peer ${nodeId} responded ${status} for arn=${backupArn}\n`);
+            }
+          })
+          .catch(err => {
+            process.stderr.write(`[SnapshotReplication] push to ${nodeId} (${baseUrl}) failed: ${err instanceof Error ? err.message : String(err)}\n`);
+          }),
+      ),
+    );
+  }
+
+  /**
+   * Pull the snapshot for a given backupArn from any reachable peer. Returns
+   * true if the file was successfully fetched and written locally.
+   *
+   * This is the fallback for RestoreTableFromBackup when the current leader
+   * does not have the snapshot on disk (e.g. it became leader after the
+   * backup was created on a different node).
+   */
+  private async pullSnapshotFromPeer(backupArn: string): Promise<boolean> {
+    if (!this.backupsRegistry) return false;
+    const peerEntries = Object.entries(this.httpPeerEndpoints);
+    if (peerEntries.length === 0) return false;
+
+    // Look up the snapshotId from the local registry (the record propagated
+    // via Raft even if the file didn't).
+    const record = (this.backupsRegistry as any).backups?.get(backupArn) as
+      | { snapshotId: string }
+      | undefined;
+    if (!record) return false;
+    const { snapshotId } = record;
+
+    for (const [nodeId, baseUrl] of peerEntries) {
+      try {
+        const { status, body } = await this.getFromPeer(baseUrl, `/backup/snapshot/${snapshotId}`, 30_000);
+        if (status !== 200 || !body) continue;
+
+        let parsed: { bytes?: string; checksum?: string };
+        try {
+          parsed = JSON.parse(body);
+        } catch {
+          process.stderr.write(`[SnapshotReplication] peer ${nodeId} returned unparseable body for ${snapshotId}\n`);
+          continue;
+        }
+
+        if (!parsed.bytes) continue;
+
+        const buf = Buffer.from(parsed.bytes, 'base64');
+
+        // Verify checksum if provided.
+        if (parsed.checksum) {
+          const actual = crypto.createHash('sha256').update(buf).digest('hex');
+          if (actual !== parsed.checksum) {
+            process.stderr.write(`[SnapshotReplication] checksum mismatch from peer ${nodeId} for ${snapshotId}: expected ${parsed.checksum} got ${actual}\n`);
+            continue;
+          }
+        }
+
+        (this.backupsRegistry as any).snapshotManager.writeSnapshotBytes(snapshotId, buf);
+        return true;
+      } catch (err) {
+        process.stderr.write(`[SnapshotReplication] pull from ${nodeId} (${baseUrl}) failed: ${err instanceof Error ? err.message : String(err)}\n`);
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Receive snapshot bytes from a peer (or the leader), verify checksum, and
+   * write them to disk. Idempotent.
+   */
+  private async handleSnapshotReplicate(req: AdmissionRequest, res: AdmissionResponse): Promise<void> {
+    if (!this.backupsRegistry) {
+      res.json(400, { error: 'Backups not enabled' });
+      return;
+    }
+
+    // Read raw body. AdmissionHttpServer may have already consumed it into
+    // req.body (string). If not, stream it.
+    let raw: string;
+    if (req.body) {
+      raw = req.body;
+    } else {
+      raw = await new Promise<string>((resolve, reject) => {
+        const chunks: Buffer[] = [];
+        (req as unknown as NodeJS.ReadableStream).on('data', (c: Buffer) => chunks.push(c));
+        (req as unknown as NodeJS.ReadableStream).on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+        (req as unknown as NodeJS.ReadableStream).on('error', reject);
+      });
+    }
+
+    let payload: { backupArn?: string; snapshotId?: string; bytes?: string; checksum?: string };
+    try {
+      payload = JSON.parse(raw);
+    } catch {
+      res.json(400, { error: 'Invalid JSON' });
+      return;
+    }
+
+    const { backupArn, snapshotId, bytes: b64, checksum } = payload;
+    if (!backupArn || !snapshotId || !b64) {
+      res.json(400, { error: 'backupArn, snapshotId, and bytes are required' });
+      return;
+    }
+
+    const buf = Buffer.from(b64, 'base64');
+
+    // Verify checksum when provided; reject on mismatch (corrupt payload).
+    if (checksum) {
+      const actual = crypto.createHash('sha256').update(buf).digest('hex');
+      if (actual !== checksum) {
+        process.stderr.write(`[SnapshotReplicate] checksum mismatch for ${snapshotId}: expected ${checksum} got ${actual}\n`);
+        res.json(400, { error: 'Checksum mismatch' });
+        return;
+      }
+    }
+
+    (this.backupsRegistry as any).snapshotManager.writeSnapshotBytes(snapshotId, buf);
+    res.json(200, { ok: true, snapshotId });
+  }
+
+  /**
+   * Serve snapshot bytes for a given snapshotId so peers can pull it.
+   * Returns 404 when the snapshot is not on this node's disk.
+   */
+  private handleSnapshotFetch(snapshotId: string, res: AdmissionResponse): void {
+    if (!this.backupsRegistry) {
+      res.json(400, { error: 'Backups not enabled' });
+      return;
+    }
+    let buf: Buffer;
+    try {
+      buf = (this.backupsRegistry as any).snapshotManager.readSnapshotBytes(snapshotId) as Buffer;
+    } catch {
+      res.json(404, { error: 'Snapshot not found' });
+      return;
+    }
+    const checksum = crypto.createHash('sha256').update(buf).digest('hex');
+    res.json(200, { snapshotId, bytes: buf.toString('base64'), checksum });
+  }
+
+  /**
+   * Make an HTTP POST to a peer node. Returns status + response body string.
+   * Rejects on network error or timeout.
+   */
+  private postToPeer(
+    baseUrl: string,
+    path: string,
+    body: string,
+    timeoutMs: number,
+  ): Promise<{ status: number; body: string }> {
+    return new Promise((resolve, reject) => {
+      const url = new URL(path, baseUrl);
+      const opts: http.RequestOptions = {
+        hostname: url.hostname,
+        port: url.port ? Number(url.port) : 80,
+        path: url.pathname,
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Content-Length': Buffer.byteLength(body),
+        },
+      };
+      const req = http.request(opts, rsp => {
+        let raw = '';
+        rsp.on('data', (c: string | Buffer) => { raw += c; });
+        rsp.on('end', () => resolve({ status: rsp.statusCode ?? 0, body: raw }));
+      });
+      req.on('error', reject);
+      req.setTimeout(timeoutMs, () => {
+        req.destroy(new Error(`POST ${path} timed out after ${timeoutMs}ms`));
+      });
+      req.write(body);
+      req.end();
+    });
+  }
+
+  /**
+   * Make an HTTP GET to a peer node. Returns status + response body string.
+   * Rejects on network error or timeout.
+   */
+  private getFromPeer(
+    baseUrl: string,
+    path: string,
+    timeoutMs: number,
+  ): Promise<{ status: number; body: string }> {
+    return new Promise((resolve, reject) => {
+      const url = new URL(path, baseUrl);
+      const opts: http.RequestOptions = {
+        hostname: url.hostname,
+        port: url.port ? Number(url.port) : 80,
+        path: url.pathname,
+        method: 'GET',
+      };
+      const req = http.request(opts, rsp => {
+        let raw = '';
+        rsp.on('data', (c: string | Buffer) => { raw += c; });
+        rsp.on('end', () => resolve({ status: rsp.statusCode ?? 0, body: raw }));
+      });
+      req.on('error', reject);
+      req.setTimeout(timeoutMs, () => {
+        req.destroy(new Error(`GET ${path} timed out after ${timeoutMs}ms`));
+      });
+      req.end();
+    });
   }
 }
