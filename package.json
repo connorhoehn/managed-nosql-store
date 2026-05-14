@@ -1,6 +1,6 @@
 {
   "name": "managed-nosql-store",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "DynamoDB-equivalent durable KV store layered on distributed-core",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
