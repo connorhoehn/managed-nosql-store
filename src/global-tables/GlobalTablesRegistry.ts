@@ -40,6 +40,8 @@ export interface ReplicaInfo {
   endpoint: string;
   status: ReplicaStatus;
   createdAt: number;
+  /** Epoch-ms when the replica was last detected unreachable. Populated by transport-heartbeat failure hooks. */
+  lastUnreachableAt?: number;
 }
 
 export interface GlobalTableEntry {
@@ -239,6 +241,11 @@ export class GlobalTablesRegistry {
     const entry = this.tables.get(globalTableName);
     if (!entry) throw new ResourceNotFoundException(`Global table not found: ${globalTableName}`);
     return entry;
+  }
+
+  /** Non-throwing variant of describeGlobalTable. Returns undefined when the table is not a global table. */
+  tryDescribe(globalTableName: string): GlobalTableEntry | undefined {
+    return this.tables.get(globalTableName);
   }
 
   listGlobalTables(): GlobalTableEntry[] {

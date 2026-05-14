@@ -82,9 +82,26 @@ describe('UpdateTable operation', () => {
     })).rejects.toThrow(ValidationException);
   });
 
-  it('rejects GSIUpdate.Update (throughput change) instead of silently no-oping', async () => {
-    await expect(async () => await updateTable(store, {
+  it('accepts GSIUpdate.Update on a PPR table (silently, AWS behavior)', async () => {
+    // foo is created without explicit billing mode → PAY_PER_REQUEST (default).
+    // AWS itself ignores ProvisionedThroughput on GSI.Update under PPR, so we do too.
+    const out = await updateTable(store, {
       tableName: 'foo',
+      gsiUpdates: [{ Update: { indexName: 'gsi1' } }],
+    });
+    expect(out.tableDescription.tableStatus).toBe('UPDATING');
+  });
+
+  it('rejects GSIUpdate.Update on a PROVISIONED table', async () => {
+    store = new ItemStore();
+    await createTable(store, {
+      tableName: 'prov',
+      hashKey: { name: 'id', type: 'S' },
+      billingMode: 'PROVISIONED',
+      provisionedThroughput: { ReadCapacityUnits: 5, WriteCapacityUnits: 5 },
+    });
+    await expect(async () => await updateTable(store, {
+      tableName: 'prov',
       gsiUpdates: [{ Update: { indexName: 'gsi1' } }],
     })).rejects.toThrow(/not supported.*provisioned throughput/);
   });

@@ -77,11 +77,13 @@ export function listBackups(reg: BackupsRegistry, body: Record<string, unknown>)
     TableName?: unknown;
     Limit?: unknown;
     ExclusiveStartBackupArn?: unknown;
+    BackupType?: unknown;
   };
   const filter = {
     tableName: typeof b.TableName === 'string' ? b.TableName : undefined,
     limit: typeof b.Limit === 'number' ? b.Limit : undefined,
     exclusiveStartBackupArn: typeof b.ExclusiveStartBackupArn === 'string' ? b.ExclusiveStartBackupArn : undefined,
+    backupType: typeof b.BackupType === 'string' ? b.BackupType : undefined,
   };
   const result = reg.listBackups(filter);
   const resp: Record<string, unknown> = {

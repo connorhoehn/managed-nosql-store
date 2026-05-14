@@ -14,6 +14,7 @@
  */
 import { ValidationException } from '../errors';
 import type { GlobalTableEntry, GlobalTablesRegistry } from '../global-tables/GlobalTablesRegistry';
+import type { ItemStore } from '../store/ItemStore';
 
 function entryToDescription(entry: GlobalTableEntry): object {
   return {
@@ -120,9 +121,42 @@ export function listGlobalTables(
   };
 }
 
+function buildReplicaSettings(entry: GlobalTableEntry, store: ItemStore): object[] {
+  // Look up the actual billing mode from the underlying table schema so we
+  // echo back PROVISIONED tables correctly (AWS does the same).
+  let billingMode: string = 'PAY_PER_REQUEST';
+  let readCapacityUnits: number | undefined;
+  let writeCapacityUnits: number | undefined;
+  try {
+    const schema = store.describeTable(entry.globalTableName);
+    billingMode = schema.billingMode ?? 'PAY_PER_REQUEST';
+    if (billingMode === 'PROVISIONED' && schema.provisionedThroughput) {
+      readCapacityUnits = schema.provisionedThroughput.ReadCapacityUnits;
+      writeCapacityUnits = schema.provisionedThroughput.WriteCapacityUnits;
+    }
+  } catch {
+    // Table not found locally — default to PPR
+  }
+  return Array.from(entry.replicas.values()).map((r) => {
+    const replicaSummary: Record<string, unknown> = {
+      RegionName: r.regionId,
+      ReplicaStatus: r.status,
+      ReplicaBillingModeSummary: { BillingMode: billingMode },
+    };
+    if (billingMode === 'PROVISIONED') {
+      replicaSummary['ReplicaProvisionedReadCapacityUnits'] = readCapacityUnits;
+      replicaSummary['ReplicaProvisionedWriteCapacityUnits'] = writeCapacityUnits;
+      replicaSummary['ReplicaProvisionedReadCapacityAutoScalingSettings'] = { AutoScalingDisabled: true };
+      replicaSummary['ReplicaProvisionedWriteCapacityAutoScalingSettings'] = { AutoScalingDisabled: true };
+    }
+    return replicaSummary;
+  });
+}
+
 export function describeGlobalTableSettings(
   registry: GlobalTablesRegistry,
   body: Record<string, unknown>,
+  store: ItemStore,
 ): object {
   const b = body as { GlobalTableName?: unknown };
   if (typeof b.GlobalTableName !== 'string') {
@@ -131,36 +165,24 @@ export function describeGlobalTableSettings(
   const entry = registry.describeGlobalTable(b.GlobalTableName);
   return {
     GlobalTableName: entry.globalTableName,
-    ReplicaSettings: Array.from(entry.replicas.values()).map((r) => ({
-      RegionName: r.regionId,
-      ReplicaStatus: r.status,
-      // The minimal surface; AWS exposes per-replica provisioned throughput
-      // + auto-scaling + contributor insights, all of which are AWS-only
-      // billing-plane concerns and out of scope here.
-      ReplicaBillingModeSummary: { BillingMode: 'PAY_PER_REQUEST' },
-    })),
+    ReplicaSettings: buildReplicaSettings(entry, store),
   };
 }
 
 export async function updateGlobalTableSettings(
   registry: GlobalTablesRegistry,
   body: Record<string, unknown>,
+  store: ItemStore,
 ): Promise<object> {
   const b = body as { GlobalTableName?: unknown };
   if (typeof b.GlobalTableName !== 'string') {
     throw new ValidationException('GlobalTableName is required');
   }
-  // Pure stub: AWS surfaces provisioned-throughput / auto-scaling / contributor
-  // insights toggles. The local store is hot-only with no billing plane, so
-  // we describe the current settings unchanged. Returns the same shape AWS
-  // would return after a no-op update so SDK consumers don't error.
+  // Accepts and echoes the current settings unchanged. Returns the same shape
+  // AWS would return after a no-op update so SDK consumers don't error.
   const entry = registry.describeGlobalTable(b.GlobalTableName);
   return {
     GlobalTableName: entry.globalTableName,
-    ReplicaSettings: Array.from(entry.replicas.values()).map((r) => ({
-      RegionName: r.regionId,
-      ReplicaStatus: r.status,
-      ReplicaBillingModeSummary: { BillingMode: 'PAY_PER_REQUEST' },
-    })),
+    ReplicaSettings: buildReplicaSettings(entry, store),
   };
 }

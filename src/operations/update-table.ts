@@ -73,13 +73,18 @@ export function updateTable(store: ItemStore, input: UpdateTableInput): UpdateTa
     } else if (u.Delete) {
       store.removeGSI(input.tableName, u.Delete.indexName);
     } else if (u.Update) {
-      // GSI throughput updates are only meaningful when capacity is enforced.
-      // We don't track WCU/RCU, so accepting silently would be a footgun —
-      // clients would think their throughput change took effect.
-      throw new ValidationException(
-        `GlobalSecondaryIndexUpdate.Update for index '${u.Update.indexName}' is not supported: ` +
-        `this server does not enforce provisioned throughput. Use BillingMode=PAY_PER_REQUEST.`
-      );
+      // Under PAY_PER_REQUEST, AWS itself silently ignores GSI.Update
+      // (there's no provisioned throughput to change). Under PROVISIONED,
+      // reject — we don't track per-GSI WCU/RCU so the change would be
+      // invisible to the caller, which is a worse footgun than a clear error.
+      const effectiveBillingMode = input.billingMode ?? schema.billingMode ?? 'PAY_PER_REQUEST';
+      if (effectiveBillingMode !== 'PAY_PER_REQUEST') {
+        throw new ValidationException(
+          `GlobalSecondaryIndexUpdate.Update for index '${u.Update.indexName}' is not supported: ` +
+          `this server does not enforce provisioned throughput. Use BillingMode=PAY_PER_REQUEST.`
+        );
+      }
+      // PPR: silently accept — no store mutation needed, index already exists.
     }
   }
 
