@@ -136,6 +136,18 @@ export class GlobalTablesRegistry {
         // string for routing on the receiving side.
         const itemKey = this.itemKey(tableName, item);
         const hlcTs = this.hlc.tick();
+        // Track this local write in lwwStates so subsequent inbound events
+        // from peer regions merge correctly against the current local value.
+        // Without this update, a remote write arriving after a local write
+        // would always overwrite (merge sees empty state) even if the local
+        // write has a higher HLC timestamp.
+        let state = entry.lwwStates.get(itemKey);
+        if (!state) {
+          state = new ItemLWWState();
+          entry.lwwStates.set(itemKey, state);
+        }
+        const lwwTs = hlcTs.l * 1000 + hlcTs.c;
+        state.merge(item, lwwTs, this.localRegionId);
         const mutation: Mutation<string, Item> = {
           type: 'put',
           key: itemKey,
