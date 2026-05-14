@@ -4,6 +4,9 @@
   "description": "DynamoDB-equivalent durable KV store layered on distributed-core",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
+  "bin": {
+    "mns-admin": "dist/cli/mns-admin.js"
+  },
   "scripts": {
     "build": "tsc",
     "start": "node dist/main.js",
