@@ -2,7 +2,7 @@
  * ConditionExpression evaluator tests: full DDB grammar coverage.
  * Acceptance: 100+ unit-test cases covering grammar corner cases (function calls, comparison, logical ops, parentheses).
  */
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, beforeAll, afterAll } from 'vitest';
 import { ItemStore } from '../src/store/ItemStore';
 import { createTable } from '../src/operations/create-table';
 import { putItem } from '../src/operations/put-item';
@@ -10,6 +10,7 @@ import { updateItem } from '../src/operations/update-item';
 import { deleteItem } from '../src/operations/delete-item';
 import { query } from '../src/operations/query';
 import { ConditionalCheckFailedException } from '../src/errors';
+import { HttpServer } from '../src/server/HttpServer';
 
 let store: ItemStore;
 
@@ -536,5 +537,141 @@ describe('Edge Cases', () => {
         conditionExpression: 'value = :empty',
         expressionAttributeValues: { ':new': { S: 'not empty' }, ':empty': { S: '' } },
       });
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// ReturnValuesOnConditionCheckFailure wire tests (HTTP handler level)
+// ─────────────────────────────────────────────────────────────────────────────
+describe('ReturnValuesOnConditionCheckFailure', () => {
+  let httpServer: HttpServer;
+  let httpPort: number;
+
+  async function rawRequest(action: string, body: object): Promise<{ status: number; body: any }> {
+    const res = await fetch(`http://127.0.0.1:${httpPort}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-amz-json-1.0',
+        'X-Amz-Target': `DynamoDB_20120810.${action}`,
+      },
+      body: JSON.stringify(body),
+    });
+    return { status: res.status, body: await res.json() };
+  }
+
+  beforeAll(async () => {
+    httpServer = new HttpServer(undefined, { port: 0 });
+    await httpServer.start();
+    httpPort = (httpServer as any).server.address().port;
+    // Create table for testing
+    await rawRequest('CreateTable', {
+      TableName: 'rvcf-test',
+      KeySchema: [{ AttributeName: 'id', KeyType: 'HASH' }],
+      AttributeDefinitions: [{ AttributeName: 'id', AttributeType: 'S' }],
+      BillingMode: 'PAY_PER_REQUEST',
+    });
+    // Seed an item
+    await rawRequest('PutItem', {
+      TableName: 'rvcf-test',
+      Item: { id: { S: 'item1' }, status: { S: 'active' }, score: { N: '42' } },
+    });
+  });
+
+  afterAll(async () => {
+    await httpServer.stop();
+  });
+
+  it('PutItem: condition fails + ALL_OLD → response includes Item with pre-write state', async () => {
+    const res = await rawRequest('PutItem', {
+      TableName: 'rvcf-test',
+      Item: { id: { S: 'item1' }, status: { S: 'new-value' } },
+      ConditionExpression: 'attribute_not_exists(id)',
+      ReturnValuesOnConditionCheckFailure: 'ALL_OLD',
+    });
+    expect(res.status).toBe(400);
+    expect(res.body.__type).toBe('ConditionalCheckFailedException');
+    expect(res.body).toHaveProperty('Item');
+    expect(res.body.Item).toHaveProperty('id');
+    expect(res.body.Item).toHaveProperty('status');
+    expect(res.body.Item.status).toEqual({ S: 'active' });
+  });
+
+  it('PutItem: condition fails + NONE → no Item in response', async () => {
+    const res = await rawRequest('PutItem', {
+      TableName: 'rvcf-test',
+      Item: { id: { S: 'item1' }, status: { S: 'new-value' } },
+      ConditionExpression: 'attribute_not_exists(id)',
+      ReturnValuesOnConditionCheckFailure: 'NONE',
+    });
+    expect(res.status).toBe(400);
+    expect(res.body.__type).toBe('ConditionalCheckFailedException');
+    expect(res.body.Item).toBeUndefined();
+  });
+
+  it('PutItem: condition fails + absent → no Item in response', async () => {
+    const res = await rawRequest('PutItem', {
+      TableName: 'rvcf-test',
+      Item: { id: { S: 'item1' }, status: { S: 'new-value' } },
+      ConditionExpression: 'attribute_not_exists(id)',
+    });
+    expect(res.status).toBe(400);
+    expect(res.body.__type).toBe('ConditionalCheckFailedException');
+    expect(res.body.Item).toBeUndefined();
+  });
+
+  it('UpdateItem: condition fails + ALL_OLD → response includes Item', async () => {
+    const res = await rawRequest('UpdateItem', {
+      TableName: 'rvcf-test',
+      Key: { id: { S: 'item1' } },
+      UpdateExpression: 'SET score = :v',
+      ConditionExpression: 'score > :high',
+      ExpressionAttributeValues: { ':v': { N: '99' }, ':high': { N: '1000' } },
+      ReturnValuesOnConditionCheckFailure: 'ALL_OLD',
+    });
+    expect(res.status).toBe(400);
+    expect(res.body.__type).toBe('ConditionalCheckFailedException');
+    expect(res.body).toHaveProperty('Item');
+    expect(res.body.Item.score).toEqual({ N: '42' });
+  });
+
+  it('UpdateItem: condition fails + NONE → no Item in response', async () => {
+    const res = await rawRequest('UpdateItem', {
+      TableName: 'rvcf-test',
+      Key: { id: { S: 'item1' } },
+      UpdateExpression: 'SET score = :v',
+      ConditionExpression: 'score > :high',
+      ExpressionAttributeValues: { ':v': { N: '99' }, ':high': { N: '1000' } },
+      ReturnValuesOnConditionCheckFailure: 'NONE',
+    });
+    expect(res.status).toBe(400);
+    expect(res.body.__type).toBe('ConditionalCheckFailedException');
+    expect(res.body.Item).toBeUndefined();
+  });
+
+  it('DeleteItem: condition fails + ALL_OLD → response includes Item', async () => {
+    const res = await rawRequest('DeleteItem', {
+      TableName: 'rvcf-test',
+      Key: { id: { S: 'item1' } },
+      ConditionExpression: 'status = :s',
+      ExpressionAttributeValues: { ':s': { S: 'deleted' } },
+      ReturnValuesOnConditionCheckFailure: 'ALL_OLD',
+    });
+    expect(res.status).toBe(400);
+    expect(res.body.__type).toBe('ConditionalCheckFailedException');
+    expect(res.body).toHaveProperty('Item');
+    expect(res.body.Item.status).toEqual({ S: 'active' });
+  });
+
+  it('DeleteItem: condition fails + NONE → no Item in response', async () => {
+    const res = await rawRequest('DeleteItem', {
+      TableName: 'rvcf-test',
+      Key: { id: { S: 'item1' } },
+      ConditionExpression: 'status = :s',
+      ExpressionAttributeValues: { ':s': { S: 'deleted' } },
+      ReturnValuesOnConditionCheckFailure: 'NONE',
+    });
+    expect(res.status).toBe(400);
+    expect(res.body.__type).toBe('ConditionalCheckFailedException');
+    expect(res.body.Item).toBeUndefined();
   });
 });

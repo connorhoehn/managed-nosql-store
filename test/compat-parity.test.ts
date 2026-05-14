@@ -153,6 +153,84 @@ describe('ListTables — response shape', () => {
   });
 });
 
+describe('ListTables — pagination', () => {
+  // The beforeAll creates parity-main, parity-lsi, parity-simple plus any
+  // tables created by other tests. We create a predictable set here.
+  const pagTableNames = ['pag-alpha', 'pag-bravo', 'pag-charlie', 'pag-delta', 'pag-echo'];
+
+  beforeAll(async () => {
+    for (const name of pagTableNames) {
+      await rawRequest('CreateTable', {
+        TableName: name,
+        KeySchema: [{ AttributeName: 'id', KeyType: 'HASH' }],
+        AttributeDefinitions: [{ AttributeName: 'id', AttributeType: 'S' }],
+        BillingMode: 'PAY_PER_REQUEST',
+      });
+    }
+  });
+
+  it('tables are returned in alphabetically sorted order', async () => {
+    const res = await rawRequest('ListTables', {});
+    expect(res.status).toBe(200);
+    const names: string[] = res.body.TableNames;
+    expect(Array.isArray(names)).toBe(true);
+    expect(names).toEqual([...names].sort());
+  });
+
+  it('Limit=2 returns 2 tables and LastEvaluatedTableName', async () => {
+    const res = await rawRequest('ListTables', { Limit: 2 });
+    expect(res.status).toBe(200);
+    expect(res.body.TableNames).toHaveLength(2);
+    expect(res.body).toHaveProperty('LastEvaluatedTableName');
+    expect(typeof res.body.LastEvaluatedTableName).toBe('string');
+    // LastEvaluatedTableName must be the LAST table in the page
+    expect(res.body.LastEvaluatedTableName).toBe(res.body.TableNames[1]);
+  });
+
+  it('ExclusiveStartTableName resumes pagination from the right place', async () => {
+    // Page 1
+    const p1 = await rawRequest('ListTables', { Limit: 2 });
+    expect(p1.status).toBe(200);
+    const last1 = p1.body.LastEvaluatedTableName as string;
+
+    // Page 2 starting after last from page 1
+    const p2 = await rawRequest('ListTables', { ExclusiveStartTableName: last1, Limit: 2 });
+    expect(p2.status).toBe(200);
+    const names2: string[] = p2.body.TableNames;
+    expect(names2.length).toBeGreaterThan(0);
+    // Page 2 names must all sort after the last name on page 1
+    for (const name of names2) {
+      expect(name.localeCompare(last1)).toBeGreaterThan(0);
+    }
+    // No overlap between pages
+    const set1 = new Set(p1.body.TableNames as string[]);
+    for (const name of names2) {
+      expect(set1.has(name)).toBe(false);
+    }
+  });
+
+  it('Limit > total tables: returns all tables and no LastEvaluatedTableName', async () => {
+    // Use a very high limit that exceeds total table count
+    const res = await rawRequest('ListTables', { Limit: 100 });
+    expect(res.status).toBe(200);
+    expect(Array.isArray(res.body.TableNames)).toBe(true);
+    // With limit >= total, no pagination token
+    expect(res.body.LastEvaluatedTableName).toBeUndefined();
+  });
+
+  it('ExclusiveStartTableName past end returns empty list and no token', async () => {
+    // Get all tables to find the last one
+    const all = await rawRequest('ListTables', { Limit: 100 });
+    const allNames: string[] = all.body.TableNames;
+    const lastTable = allNames[allNames.length - 1];
+
+    const res = await rawRequest('ListTables', { ExclusiveStartTableName: lastTable });
+    expect(res.status).toBe(200);
+    expect(res.body.TableNames).toHaveLength(0);
+    expect(res.body.LastEvaluatedTableName).toBeUndefined();
+  });
+});
+
 // ─────────────────────────────────────────────────────────────────────────────
 // DescribeTable
 // ─────────────────────────────────────────────────────────────────────────────
@@ -198,6 +276,88 @@ describe('DescribeTable — response shape', () => {
     expect(res.status).toBe(400);
     expect(res.body.__type).toBe('ResourceNotFoundException');
     expect(res.body).toHaveProperty('message');
+  });
+
+  it('emits AttributeDefinitions sorted alphabetically', async () => {
+    const res = await rawRequest('DescribeTable', { TableName: 'parity-main' });
+    expect(res.status).toBe(200);
+    const attrDefs: Array<{ AttributeName: string; AttributeType: string }> = res.body.Table.AttributeDefinitions;
+    expect(Array.isArray(attrDefs)).toBe(true);
+    expect(attrDefs.length).toBeGreaterThanOrEqual(2);
+    // Each entry must have AttributeName and AttributeType
+    for (const def of attrDefs) {
+      expect(typeof def.AttributeName).toBe('string');
+      expect(['S', 'N', 'B']).toContain(def.AttributeType);
+    }
+    // Must be sorted alphabetically
+    const names = attrDefs.map(d => d.AttributeName);
+    expect(names).toEqual([...names].sort());
+    // GSI attribute included
+    expect(attrDefs.some(d => d.AttributeName === 'gsiPk')).toBe(true);
+  });
+
+  it('emits AttributeDefinitions on LSI table including LSI sort key', async () => {
+    const res = await rawRequest('DescribeTable', { TableName: 'parity-lsi' });
+    expect(res.status).toBe(200);
+    const attrDefs: Array<{ AttributeName: string; AttributeType: string }> = res.body.Table.AttributeDefinitions;
+    expect(Array.isArray(attrDefs)).toBe(true);
+    // LSI sort key (createdAt) must appear
+    expect(attrDefs.some(d => d.AttributeName === 'createdAt')).toBe(true);
+    // Each name must be unique (no duplicates)
+    const names = attrDefs.map(d => d.AttributeName);
+    expect(new Set(names).size).toBe(names.length);
+  });
+
+  it('previously emitted fields still present (Replicas not tested here, ItemCount, etc.)', async () => {
+    const res = await rawRequest('DescribeTable', { TableName: 'parity-main' });
+    const t = res.body.Table;
+    expect(typeof t.ItemCount).toBe('number');
+    expect(typeof t.TableSizeBytes).toBe('number');
+    expect(t).toHaveProperty('TableArn');
+    expect(t).toHaveProperty('BillingModeSummary');
+    expect(t).toHaveProperty('KeySchema');
+    expect(t).toHaveProperty('CreationDateTime');
+  });
+});
+
+describe('CreateTable — AttributeDefinitions in response', () => {
+  it('returns TableDescription.AttributeDefinitions on create', async () => {
+    const res = await rawRequest('CreateTable', {
+      TableName: 'parity-attr-def-test',
+      KeySchema: [
+        { AttributeName: 'userId', KeyType: 'HASH' },
+        { AttributeName: 'timestamp', KeyType: 'RANGE' },
+      ],
+      AttributeDefinitions: [
+        { AttributeName: 'userId', AttributeType: 'S' },
+        { AttributeName: 'timestamp', AttributeType: 'N' },
+        { AttributeName: 'categoryId', AttributeType: 'S' },
+      ],
+      GlobalSecondaryIndexes: [{
+        IndexName: 'category-index',
+        KeySchema: [{ AttributeName: 'categoryId', KeyType: 'HASH' }],
+        Projection: { ProjectionType: 'ALL' },
+      }],
+      BillingMode: 'PAY_PER_REQUEST',
+    });
+    expect(res.status).toBe(200);
+    const td = res.body.TableDescription;
+    expect(td).toHaveProperty('AttributeDefinitions');
+    const attrDefs: Array<{ AttributeName: string; AttributeType: string }> = td.AttributeDefinitions;
+    expect(Array.isArray(attrDefs)).toBe(true);
+    // All three attributes should be present
+    const names = attrDefs.map((d: any) => d.AttributeName);
+    expect(names).toContain('userId');
+    expect(names).toContain('timestamp');
+    expect(names).toContain('categoryId');
+    // Each attribute appears exactly once
+    expect(new Set(names).size).toBe(names.length);
+    // Sorted alphabetically
+    expect(names).toEqual([...names].sort());
+    // TableStatus is CREATING
+    expect(td.TableStatus).toBe('CREATING');
+    // KeySchema present
+    expect(td).toHaveProperty('KeySchema');
   });
 });
 

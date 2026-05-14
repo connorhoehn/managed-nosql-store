@@ -9,6 +9,7 @@ export interface DeleteItemInput {
   key: Key;
   conditionExpression?: string;
   returnValues?: 'NONE' | 'ALL_OLD';
+  returnValuesOnConditionCheckFailure?: 'NONE' | 'ALL_OLD';
   expressionAttributeNames?: Record<string, string>;
   expressionAttributeValues?: Record<string, Item[string]>;
 }
@@ -18,7 +19,7 @@ export interface DeleteItemOutput {
 }
 
 export function deleteItem(store: ItemStore, input: DeleteItemInput): DeleteItemOutput {
-  const { tableName, key, conditionExpression, returnValues = 'NONE' } = input;
+  const { tableName, key, conditionExpression, returnValues = 'NONE', returnValuesOnConditionCheckFailure } = input;
   // H-3: fail fast on a malicious EAN map.
   validateExpressionAttributeNames(input.expressionAttributeNames);
   const ctx: ExpressionContext = {
@@ -27,9 +28,11 @@ export function deleteItem(store: ItemStore, input: DeleteItemInput): DeleteItem
   };
 
   if (conditionExpression) {
-    const existing = store.get(tableName, key) ?? {} as Item;
-    if (!evaluateCondition(conditionExpression, existing, ctx)) {
-      throw new ConditionalCheckFailedException();
+    const existing = store.get(tableName, key);
+    const evalBase = existing ?? {} as Item;
+    if (!evaluateCondition(conditionExpression, evalBase, ctx)) {
+      const preImage = returnValuesOnConditionCheckFailure === 'ALL_OLD' ? (existing ?? undefined) : undefined;
+      throw new ConditionalCheckFailedException(preImage as Record<string, unknown> | undefined);
     }
   }
 

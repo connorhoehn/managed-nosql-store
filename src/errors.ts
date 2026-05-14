@@ -6,7 +6,12 @@ export class DynamoDBError extends Error {
 }
 
 export class ConditionalCheckFailedException extends DynamoDBError {
-  constructor() { super('ConditionalCheckFailedException', 'The conditional request failed'); }
+  /** Pre-condition item image; present when ReturnValuesOnConditionCheckFailure=ALL_OLD */
+  readonly item?: Record<string, unknown>;
+  constructor(item?: Record<string, unknown>) {
+    super('ConditionalCheckFailedException', 'The conditional request failed');
+    this.item = item;
+  }
 }
 
 export class ResourceNotFoundException extends DynamoDBError {
@@ -26,7 +31,7 @@ export class TransactionConflictException extends DynamoDBError {
 }
 
 export class TransactionCanceledException extends DynamoDBError {
-  constructor(public readonly cancellationReasons: Array<{ code: string; message: string }>) {
+  constructor(public readonly cancellationReasons: Array<{ Code: string; Message: string; Item?: Record<string, unknown> }>) {
     super('TransactionCanceledException', 'Transaction cancelled, please refer cancellationReasons for specific reasons');
   }
 }

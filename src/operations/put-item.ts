@@ -13,6 +13,7 @@ export interface PutItemInput {
   item: Item;
   conditionExpression?: string;
   returnValues?: 'NONE' | 'ALL_OLD';
+  returnValuesOnConditionCheckFailure?: 'NONE' | 'ALL_OLD';
   expressionAttributeNames?: Record<string, string>;
   expressionAttributeValues?: Record<string, Item[string]>;
 }
@@ -22,7 +23,7 @@ export interface PutItemOutput {
 }
 
 export function putItem(store: ItemStore, input: PutItemInput): PutItemOutput {
-  const { tableName, item, conditionExpression, returnValues = 'NONE' } = input;
+  const { tableName, item, conditionExpression, returnValues = 'NONE', returnValuesOnConditionCheckFailure } = input;
   // H-3: reject prototype-pollution attribute names on the inbound item BEFORE
   // any condition evaluation or store mutation.
   validateItemAttributeNames(item as unknown as Record<string, unknown>);
@@ -47,7 +48,10 @@ export function putItem(store: ItemStore, input: PutItemInput): PutItemOutput {
   if (conditionExpression) {
     const existing = store.get(tableName, key) ?? {} as Item;
     if (!evaluateCondition(conditionExpression, existing, ctx)) {
-      throw new ConditionalCheckFailedException();
+      const preImage = returnValuesOnConditionCheckFailure === 'ALL_OLD'
+        ? (store.get(tableName, key) ?? undefined)
+        : undefined;
+      throw new ConditionalCheckFailedException(preImage as Record<string, unknown> | undefined);
     }
   }
 

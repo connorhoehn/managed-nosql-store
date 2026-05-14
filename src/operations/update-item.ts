@@ -12,6 +12,7 @@ export interface UpdateItemInput {
   updateExpression: string;
   conditionExpression?: string;
   returnValues?: 'NONE' | 'ALL_OLD' | 'ALL_NEW' | 'UPDATED_OLD' | 'UPDATED_NEW';
+  returnValuesOnConditionCheckFailure?: 'NONE' | 'ALL_OLD';
   expressionAttributeNames?: Record<string, string>;
   expressionAttributeValues?: Record<string, Item[string]>;
 }
@@ -21,7 +22,7 @@ export interface UpdateItemOutput {
 }
 
 export function updateItem(store: ItemStore, input: UpdateItemInput): UpdateItemOutput {
-  const { tableName, key, updateExpression, conditionExpression, returnValues = 'NONE' } = input;
+  const { tableName, key, updateExpression, conditionExpression, returnValues = 'NONE', returnValuesOnConditionCheckFailure } = input;
   // H-3: validate the entire ExpressionAttributeNames map up-front so a
   // malicious entry rejects even if the updateExpression never references
   // its placeholder.
@@ -36,7 +37,8 @@ export function updateItem(store: ItemStore, input: UpdateItemInput): UpdateItem
 
   if (conditionExpression) {
     if (!evaluateCondition(conditionExpression, base, ctx)) {
-      throw new ConditionalCheckFailedException();
+      const preImage = returnValuesOnConditionCheckFailure === 'ALL_OLD' ? existing : undefined;
+      throw new ConditionalCheckFailedException(preImage as Record<string, unknown> | undefined);
     }
   }
 

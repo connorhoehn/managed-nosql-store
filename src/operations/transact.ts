@@ -189,7 +189,7 @@ function executeTransactWrite(store: ItemStore, input: TransactWriteItemsInput):
     }
   }
 
-  const cancellationReasons: Array<{ code: string; message: string }> = [];
+  const cancellationReasons: Array<{ Code: string; Message: string }> = [];
 
   // Phase 1: evaluate all conditions, collect failures
   for (const req of transactItems) {
@@ -203,13 +203,13 @@ function executeTransactWrite(store: ItemStore, input: TransactWriteItemsInput):
       } else if ('Delete' in req && req.Delete.conditionExpression) {
         checkDeleteCondition(store, req.Delete);
       } else {
-        cancellationReasons.push({ code: 'None', message: '' });
+        cancellationReasons.push({ Code: 'None', Message: '' });
         continue;
       }
-      cancellationReasons.push({ code: 'None', message: '' });
+      cancellationReasons.push({ Code: 'None', Message: '' });
     } catch (e) {
       if (e instanceof ConditionalCheckFailedException) {
-        cancellationReasons.push({ code: 'ConditionalCheckFailed', message: e.message });
+        cancellationReasons.push({ Code: 'ConditionalCheckFailed', Message: e.message });
       } else {
         throw e;
       }
@@ -217,7 +217,7 @@ function executeTransactWrite(store: ItemStore, input: TransactWriteItemsInput):
   }
 
   // If any condition failed, cancel the entire transaction
-  if (cancellationReasons.some(r => r.code !== 'None')) {
+  if (cancellationReasons.some(r => r.Code !== 'None')) {
     throw new TransactionCanceledException(cancellationReasons);
   }
 
