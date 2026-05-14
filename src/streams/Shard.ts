@@ -24,7 +24,8 @@
  *     (DynamoDB exposes only one parent id; the merge fact is implicit in
  *     timing). The harness records both parents internally for retention.
  */
-import { InMemoryChangeFeed, type Mutation } from 'distributed-core';
+import { InMemoryChangeFeed } from 'distributed-core/dist/cluster/changefeed/InMemoryChangeFeed';
+import type { Mutation } from 'distributed-core/dist/cluster/changefeed/ChangeFeed';
 import { ChangeFeedEntry } from './projections';
 import { createHash } from 'crypto';
 

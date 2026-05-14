@@ -1,4 +1,6 @@
-import { InMemoryChangeFeed, CursorEvictedError, type Mutation } from 'distributed-core';
+import { InMemoryChangeFeed } from 'distributed-core/dist/cluster/changefeed/InMemoryChangeFeed';
+import { CursorEvictedError } from 'distributed-core/dist/cluster/changefeed/ChangeFeed';
+import type { Mutation } from 'distributed-core/dist/cluster/changefeed/ChangeFeed';
 import { Item, TableSchema } from '../types';
 import { ShardIteratorManager, ShardIteratorType } from './ShardIteratorManager';
 import { ChangeFeedEntry, EventName, projectStreamRecord, StreamRecord, StreamViewType } from './projections';

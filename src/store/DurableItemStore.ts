@@ -1,7 +1,9 @@
 import { AttributeValue, Item, Key, TableSchema, KeyDefinition, ProjectionType } from '../types';
 import { ResourceNotFoundException, ResourceInUseException, ValidationException } from '../errors';
-import { MemoryKVStore, WALWriterImpl, InMemoryChangeFeed } from 'distributed-core';
-import type { KVStore, EntityUpdate, ChangeFeed, Mutation } from 'distributed-core';
+import { MemoryKVStore, WALWriterImpl } from 'distributed-core';
+import { InMemoryChangeFeed } from 'distributed-core/dist/cluster/changefeed/InMemoryChangeFeed';
+import type { KVStore, EntityUpdate } from 'distributed-core';
+import type { ChangeFeed, Mutation } from 'distributed-core/dist/cluster/changefeed/ChangeFeed';
 
 /**
  * Durable ItemStore backed by distributed-core KVStore + WAL.

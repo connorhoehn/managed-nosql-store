@@ -25,7 +25,7 @@
 import {
   HttpMerkleServer,
   type HttpMerkleServerConfig,
-} from 'distributed-core';
+} from 'distributed-core/dist/cluster/antientropy/HttpMerkleServer';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'http';
 import type { ItemStore } from '../../store/ItemStore';
 import type { Item } from '../../types';

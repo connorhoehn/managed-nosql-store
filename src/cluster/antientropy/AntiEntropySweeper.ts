@@ -37,20 +37,22 @@
  *     quiescent 1000-item table is two scans + two hashes per peer — well
  *     under 1 ms in practice.
  */
+import { MerkleSyncer } from 'distributed-core/dist/cluster/antientropy/MerkleSyncer';
+import type {
+  ConflictResolver,
+  MerkleSubtree,
+} from 'distributed-core/dist/cluster/antientropy/types';
+import type { MerkleTransport } from 'distributed-core/dist/cluster/antientropy/MerkleTransport';
+import { MerkleTree } from 'distributed-core/dist/cluster/antientropy/MerkleTree';
 import {
-  MerkleSyncer,
-  type ConflictResolver,
   type KVEntry,
   type KeyRange,
-  type MerkleSubtree,
-  type MerkleTransport,
   type Partition,
   makePartition,
 } from 'distributed-core';
 import type { Item } from '../../types';
 import type { ReplicaNode } from '../MultiNodeCluster';
 import { ItemStoreKVAdapter, itemKeyString } from './ItemStoreKVAdapter';
-import { MerkleTree } from 'distributed-core';
 
 /**
  * Factory that produces a `MerkleTransport` for a given (table, peer)

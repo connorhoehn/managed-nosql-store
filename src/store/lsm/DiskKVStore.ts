@@ -28,9 +28,9 @@ import * as path from 'path';
 import {
   WALWriterImpl,
   WALReaderImpl,
-  LeveledCompactionPolicy,
-  CompactionScheduler,
 } from 'distributed-core';
+import { LeveledCompactionPolicy } from 'distributed-core/dist/persistence/kv/lsm/LeveledCompactionPolicy';
+import { CompactionScheduler } from 'distributed-core/dist/persistence/kv/lsm/CompactionScheduler';
 import type {
   KVStore,
   KVEntry,
@@ -40,12 +40,14 @@ import type {
   PagedScanOptions,
   PagedScanResult,
   ScanCursor,
+  EntityUpdate,
+} from 'distributed-core';
+import type {
   CompactionState,
   CompactionTask,
   SegmentMeta,
   LevelStats,
-  EntityUpdate,
-} from 'distributed-core';
+} from 'distributed-core/dist/persistence/kv/lsm/CompactionPolicy';
 
 import { Memtable, MemtableEntry } from './Memtable';
 import { SSTableReader, SSTableMeta, writeSSTable, openSSTable, SSTableEntry } from './SSTable';

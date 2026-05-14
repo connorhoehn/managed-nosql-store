@@ -25,8 +25,9 @@
  * is a follow-up.
  */
 import type { ItemStore, WriteObserver } from '../store/ItemStore';
-import { HybridLogicalClock } from 'distributed-core';
-import type { HLCTimestamp, Mutation } from 'distributed-core';
+import { HybridLogicalClock } from 'distributed-core/dist/crdt/HybridLogicalClock';
+import type { HLCTimestamp } from 'distributed-core/dist/crdt/HybridLogicalClock';
+import type { Mutation } from 'distributed-core/dist/cluster/changefeed/ChangeFeed';
 import { ItemLWWState, ReplicationEvent, ReplicationTransport } from '../cluster/GlobalTables';
 import { ResourceInUseException, ResourceNotFoundException, ValidationException } from '../errors';
 import type { Item, Key } from '../types';

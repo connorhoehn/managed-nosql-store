@@ -19,7 +19,7 @@ import {
   HttpMerkleTransport,
   MerkleTransportError,
   MerkleTransportTimeoutError,
-} from 'distributed-core';
+} from 'distributed-core/dist/cluster/antientropy/HttpMerkleTransport';
 import { MultiNodeCluster } from '../src/cluster/MultiNodeCluster';
 import { ItemStore } from '../src/store/ItemStore';
 import { createTable } from '../src/operations/create-table';
