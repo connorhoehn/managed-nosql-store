@@ -2,6 +2,233 @@ import { AttributeValue, Item, ExpressionContext } from '../types';
 import { ValidationException } from '../errors';
 import { assertSafeExpressionName } from './attribute-name-validator';
 
+// ---------------------------------------------------------------------------
+// Document-path tokenizer
+// ---------------------------------------------------------------------------
+
+export type PathToken =
+  | { kind: 'attr'; name: string }
+  | { kind: 'index'; idx: number };
+
+/**
+ * Tokenize a raw DynamoDB document-path expression into an ordered sequence
+ * of PathTokens. Supports:
+ *   - `.`-separated attribute names  (e.g. `address.city`)
+ *   - `[n]` list-index selectors     (e.g. `tags[0]`)
+ *   - `#placeholder` names           (resolved against `expressionAttributeNames`)
+ *   - Any combination thereof        (e.g. `#a[0].#b[2]`)
+ *
+ * Validates each resolved name via assertSafeExpressionName.
+ * Throws ValidationException on malformed input (trailing `.`, mismatched
+ * brackets, non-numeric indices, etc.).
+ */
+export function parseDocumentPath(raw: string, ctx: ExpressionContext): PathToken[] {
+  const tokens: PathToken[] = [];
+  const s = raw.trim();
+  let i = 0;
+
+  // Helper: resolve a raw name segment (possibly starting with '#')
+  function resolveSegment(seg: string): string {
+    const name = resolveName(seg, ctx);
+    return name;
+  }
+
+  // Consume one attribute-name segment starting at position i.
+  // A segment is a sequence of [A-Za-z0-9_#] characters (the '#' prefix for
+  // ExpressionAttributeNames placeholders is included as the first character).
+  function consumeAttrSegment(): void {
+    if (i >= s.length) {
+      throw new ValidationException(`Invalid document path (empty segment): ${raw}`);
+    }
+    let j = i;
+    // First char can be '#' for placeholder, or alpha/underscore
+    if (s[j] === '#') {
+      j++; // skip '#'
+      while (j < s.length && /[\w]/.test(s[j])) j++;
+    } else if (/[A-Za-z_]/.test(s[j])) {
+      while (j < s.length && /[\w]/.test(s[j])) j++;
+    } else {
+      throw new ValidationException(`Invalid document path (unexpected char '${s[j]}'): ${raw}`);
+    }
+    const seg = s.slice(i, j);
+    i = j;
+    tokens.push({ kind: 'attr', name: resolveSegment(seg) });
+
+    // After a name segment, consume any immediately-following index selectors
+    while (i < s.length && s[i] === '[') {
+      consumeIndexSelector();
+    }
+  }
+
+  // Consume a `[n]` index selector starting at position i (which must be '[').
+  function consumeIndexSelector(): void {
+    i++; // skip '['
+    let j = i;
+    while (j < s.length && s[j] !== ']') j++;
+    if (j >= s.length) {
+      throw new ValidationException(`Invalid document path (unmatched '['): ${raw}`);
+    }
+    const idxStr = s.slice(i, j).trim();
+    if (!/^\d+$/.test(idxStr)) {
+      throw new ValidationException(`Invalid document path (non-numeric index '${idxStr}'): ${raw}`);
+    }
+    const idx = parseInt(idxStr, 10);
+    i = j + 1; // skip ']'
+    tokens.push({ kind: 'index', idx });
+
+    // Allow more index selectors immediately after
+    while (i < s.length && s[i] === '[') {
+      consumeIndexSelector();
+    }
+  }
+
+  if (s.length === 0) {
+    throw new ValidationException(`Invalid document path (empty): ${raw}`);
+  }
+
+  // Parse the first segment
+  consumeAttrSegment();
+
+  // Parse remaining segments separated by '.'
+  while (i < s.length) {
+    if (s[i] !== '.') {
+      throw new ValidationException(`Invalid document path (unexpected char '${s[i]}' at position ${i}): ${raw}`);
+    }
+    i++; // skip '.'
+    if (i >= s.length) {
+      throw new ValidationException(`Invalid document path (trailing '.'): ${raw}`);
+    }
+    consumeAttrSegment();
+  }
+
+  if (tokens.length === 0) {
+    throw new ValidationException(`Invalid document path (no tokens): ${raw}`);
+  }
+
+  return tokens;
+}
+
+// ---------------------------------------------------------------------------
+// Document-path navigator
+// ---------------------------------------------------------------------------
+
+type Container = Record<string, AttributeValue> | AttributeValue[];
+
+/**
+ * Walk `path` tokens from the item root. Returns the parent container and the
+ * last key (string for map entries, number for list indices) so that callers
+ * can read, write, or delete the leaf.
+ *
+ * @param create  When true, create missing intermediate Maps (`{M:{}}`) along
+ *                the path. When false, return `parent: undefined` if any
+ *                intermediate is missing or has the wrong type.
+ */
+export function navigatePath(
+  item: Item,
+  path: PathToken[],
+  opts: { create?: boolean },
+): { parent: Container | undefined; lastKey: string | number } {
+  const create = opts.create ?? false;
+
+  if (path.length === 0) {
+    throw new ValidationException('navigatePath called with empty path');
+  }
+
+  // The root container is the item itself (a Record<string, AttributeValue>)
+  let parent: Container = item;
+  // The "current key" in `parent` points to the current node as we descend.
+  // We start with the first token's key and advance one step behind — i.e. we
+  // keep track of (parent, key) so the caller can do parent[key] = ...
+
+  // We iterate through all tokens *except the last*; for each intermediate
+  // token we navigate into the child, optionally creating it.
+  for (let i = 0; i < path.length - 1; i++) {
+    const tok = path[i];
+    let child: AttributeValue | undefined;
+
+    if (tok.kind === 'attr') {
+      if (!Array.isArray(parent)) {
+        const rec = parent as Record<string, AttributeValue>;
+        child = rec[tok.name];
+        if (child === undefined) {
+          if (!create) return { parent: undefined, lastKey: '' };
+          // Create a new map
+          const newMap: AttributeValue = { M: {} };
+          rec[tok.name] = newMap;
+          child = newMap;
+        }
+      } else {
+        // Trying to do attr access on a list — not valid
+        if (!create) return { parent: undefined, lastKey: '' };
+        throw new ValidationException(
+          `Document path navigates into a list with attribute name '${tok.name}'`
+        );
+      }
+    } else {
+      // index token
+      if (!Array.isArray(parent)) {
+        // parent could be an AttributeValue with L
+        // But navigatePath works at the AttributeValue level for intermediate
+        // nodes. At root level parent is Item (Record). So we need to look
+        // at the child as an AttributeValue and descend into its L.
+        // This case means the previous token should have moved us into an L.
+        // If parent is not an array here, that's an error.
+        if (!create) return { parent: undefined, lastKey: '' };
+        throw new ValidationException(
+          `Document path uses list index [${tok.idx}] on a non-list value`
+        );
+      }
+      const arr = parent as AttributeValue[];
+      child = arr[tok.idx];
+      if (child === undefined) {
+        if (!create) return { parent: undefined, lastKey: '' };
+        // AWS: extend with NULLs
+        while (arr.length <= tok.idx) arr.push({ NULL: true });
+        child = arr[tok.idx];
+        if (child === undefined) {
+          const newMap: AttributeValue = { M: {} };
+          arr[tok.idx] = newMap;
+          child = newMap;
+        }
+      }
+    }
+
+    // Descend into child — unwrap M or L
+    if ('M' in (child as AttributeValue)) {
+      parent = (child as { M: Record<string, AttributeValue> }).M;
+    } else if ('L' in (child as AttributeValue)) {
+      parent = (child as { L: AttributeValue[] }).L;
+    } else {
+      // Intermediate node is a scalar — can't navigate further
+      if (!create) return { parent: undefined, lastKey: '' };
+      throw new ValidationException(
+        `Document path tries to navigate through a scalar (non-map, non-list) value`
+      );
+    }
+  }
+
+  // Now return (parent, lastKey) for the final token
+  const last = path[path.length - 1];
+  if (last.kind === 'attr') {
+    if (Array.isArray(parent)) {
+      throw new ValidationException(
+        `Document path uses attribute name '${last.name}' on a list`
+      );
+    }
+    return { parent, lastKey: last.name };
+  } else {
+    if (!Array.isArray(parent)) {
+      // parent is a map Record — we need to get the L from a value if it's a list
+      // This shouldn't happen in normal flow since we unwrap L above, but be defensive
+      if (!create) return { parent: undefined, lastKey: 0 };
+      throw new ValidationException(
+        `Document path uses list index [${last.idx}] on a non-list value`
+      );
+    }
+    return { parent, lastKey: last.idx };
+  }
+}
+
 /**
  * H-2 — Recursive call cap for nested function calls inside SET clauses.
  *
@@ -222,6 +449,16 @@ function resolveOperand(
     return resolveSetValue(t, item, ctx, depth, maxDepth);
   }
   if (t.startsWith(':')) return resolveValue(t, ctx);
+  // Support nested paths as operands (e.g. SET x = addr.count + :inc)
+  if (t.includes('.') || t.includes('[')) {
+    const pathTokens = parseDocumentPath(t, ctx);
+    const nav = navigatePath(item, pathTokens, { create: false });
+    if (nav.parent === undefined) return undefined as unknown as AttributeValue;
+    if (Array.isArray(nav.parent)) {
+      return (nav.parent as AttributeValue[])[nav.lastKey as number] as AttributeValue;
+    }
+    return (nav.parent as Record<string, AttributeValue>)[nav.lastKey as string] as AttributeValue;
+  }
   return item[resolveName(t, ctx)] as AttributeValue;
 }
 
@@ -300,8 +537,28 @@ function applySet(body: string, item: Item, ctx: ExpressionContext, maxDepth: nu
     if (eqIdx < 0) throw new ValidationException('Invalid SET clause: ' + assignment);
     const rawAttr = assignment.slice(0, eqIdx).trim();
     const rawVal = assignment.slice(eqIdx + 1).trim();
-    const attrName = resolveName(rawAttr, ctx);
-    item[attrName] = resolveSetValue(rawVal, item, ctx, 0, maxDepth);
+    const value = resolveSetValue(rawVal, item, ctx, 0, maxDepth);
+
+    // Fast path: single-token path (no '.' and no '[') — keep old top-level behavior
+    if (!rawAttr.includes('.') && !rawAttr.includes('[')) {
+      const attrName = resolveName(rawAttr, ctx);
+      item[attrName] = value;
+    } else {
+      const path = parseDocumentPath(rawAttr, ctx);
+      const nav = navigatePath(item, path, { create: true });
+      if (nav.parent === undefined) {
+        throw new ValidationException(`Cannot SET nested path: ${rawAttr}`);
+      }
+      if (Array.isArray(nav.parent)) {
+        // list parent — extend if needed, then assign
+        const arr = nav.parent as AttributeValue[];
+        const idx = nav.lastKey as number;
+        while (arr.length <= idx) arr.push({ NULL: true });
+        arr[idx] = value;
+      } else {
+        (nav.parent as Record<string, AttributeValue>)[nav.lastKey as string] = value;
+      }
+    }
   }
 }
 
@@ -340,9 +597,26 @@ function resolveSetValue(
     const inner = raw.slice('if_not_exists('.length, raw.lastIndexOf(')'));
     const splitIdx = findTopLevelComma(inner);
     if (splitIdx >= 0) {
-      const path = resolveName(inner.slice(0, splitIdx).trim(), ctx);
+      const rawPath = inner.slice(0, splitIdx).trim();
       const fallback = resolveOperand(inner.slice(splitIdx + 1).trim(), item, ctx, depth + 1, maxDepth);
-      return item[path] ?? fallback;
+      // Support nested paths (e.g. if_not_exists(addr.city, :default))
+      if (!rawPath.includes('.') && !rawPath.includes('[')) {
+        const attrName = resolveName(rawPath, ctx);
+        return item[attrName] ?? fallback;
+      } else {
+        const pathTokens = parseDocumentPath(rawPath, ctx);
+        const nav = navigatePath(item, pathTokens, { create: false });
+        if (nav.parent === undefined) {
+          return fallback;
+        }
+        let existing: AttributeValue | undefined;
+        if (Array.isArray(nav.parent)) {
+          existing = (nav.parent as AttributeValue[])[nav.lastKey as number];
+        } else {
+          existing = (nav.parent as Record<string, AttributeValue>)[nav.lastKey as string];
+        }
+        return existing ?? fallback;
+      }
     }
   }
   // list_append(a, b)
@@ -366,7 +640,24 @@ function applyRemove(body: string, item: Item, ctx: ExpressionContext): void {
   for (const raw of splitOnCommas(body)) {
     const trimmed = raw.trim();
     if (!trimmed) continue;
-    delete item[resolveName(trimmed, ctx)];
+
+    // Fast path: single-token (no '.' and no '[') — top-level delete
+    if (!trimmed.includes('.') && !trimmed.includes('[')) {
+      delete item[resolveName(trimmed, ctx)];
+    } else {
+      const path = parseDocumentPath(trimmed, ctx);
+      const nav = navigatePath(item, path, { create: false });
+      // AWS spec: REMOVE on a missing path is a no-op
+      if (nav.parent === undefined) continue;
+      if (Array.isArray(nav.parent)) {
+        // REMOVE on a list index: splice out the element (list shrinks)
+        const arr = nav.parent as AttributeValue[];
+        const idx = nav.lastKey as number;
+        if (idx < arr.length) arr.splice(idx, 1);
+      } else {
+        delete (nav.parent as Record<string, AttributeValue>)[nav.lastKey as string];
+      }
+    }
   }
 }
 
@@ -374,7 +665,14 @@ function applyAdd(body: string, item: Item, ctx: ExpressionContext): void {
   for (const assignment of splitOnCommas(body)) {
     const parts = assignment.trim().match(/^([^\s]+)\s+([^\s]+)$/);
     if (!parts) throw new ValidationException('Invalid ADD clause: ' + assignment);
-    const attrName = resolveName(parts[1], ctx);
+    // AWS spec: ADD only operates on top-level attributes
+    const rawPath = parts[1];
+    if (rawPath.includes('.') || rawPath.includes('[')) {
+      throw new ValidationException(
+        `ADD requires a top-level attribute path; nested paths are not supported: ${rawPath}`
+      );
+    }
+    const attrName = resolveName(rawPath, ctx);
     const delta = resolveValue(parts[2], ctx);
     const existing = item[attrName];
     if (!existing) {
@@ -398,7 +696,14 @@ function applyDelete(body: string, item: Item, ctx: ExpressionContext): void {
   for (const assignment of splitOnCommas(body)) {
     const parts = assignment.trim().match(/^([^\s]+)\s+([^\s]+)$/);
     if (!parts) throw new ValidationException('Invalid DELETE clause: ' + assignment);
-    const attrName = resolveName(parts[1], ctx);
+    // AWS spec: DELETE (set-delete) only operates on top-level attributes
+    const rawPath = parts[1];
+    if (rawPath.includes('.') || rawPath.includes('[')) {
+      throw new ValidationException(
+        `DELETE requires a top-level attribute path; nested paths are not supported: ${rawPath}`
+      );
+    }
+    const attrName = resolveName(rawPath, ctx);
     const delta = resolveValue(parts[2], ctx);
     const existing = item[attrName];
     if (!existing) return;

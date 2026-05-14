@@ -202,3 +202,74 @@ describe('UpdateItem', () => {
     expect((item['tags'] as { SS: string[] }).SS.sort()).toEqual(['a', 'c']);
   });
 });
+
+describe('UpdateItem — nested document paths (data-corruption regression)', () => {
+  it('SET addr.city = :v creates nested attribute under existing map', async () => {
+    await putItem(store, {
+      tableName: 'posts',
+      item: {
+        roomId: { S: 'r1' }, postId: { S: 'p1' },
+        addr: { M: { zip: { S: '10001' } } },
+      },
+    });
+    await updateItem(store, {
+      tableName: 'posts', key,
+      updateExpression: 'SET addr.city = :v',
+      expressionAttributeValues: { ':v': { S: 'New York' } },
+    });
+    const item = (await getItem(store, { tableName: 'posts', key })).item!;
+    expect((item['addr'] as { M: Record<string, unknown> }).M['city']).toEqual({ S: 'New York' });
+    expect((item['addr'] as { M: Record<string, unknown> }).M['zip']).toEqual({ S: '10001' });
+    // Must NOT create a top-level key literally named 'addr.city'
+    expect(item['addr.city']).toBeUndefined();
+  });
+
+  it('SET addr.city = :v auto-creates addr map when missing', async () => {
+    await updateItem(store, {
+      tableName: 'posts', key,
+      updateExpression: 'SET addr.city = :v',
+      expressionAttributeValues: { ':v': { S: 'Boston' } },
+    });
+    const item = (await getItem(store, { tableName: 'posts', key })).item!;
+    expect(item['addr']).toBeDefined();
+    expect((item['addr'] as { M: Record<string, unknown> }).M['city']).toEqual({ S: 'Boston' });
+  });
+
+  it('SET addr.city = :v where addr is a string → ValidationException', async () => {
+    await putItem(store, {
+      tableName: 'posts',
+      item: { roomId: { S: 'r1' }, postId: { S: 'p1' }, addr: { S: 'flat' } },
+    });
+    await expect(async () =>
+      updateItem(store, {
+        tableName: 'posts', key,
+        updateExpression: 'SET addr.city = :v',
+        expressionAttributeValues: { ':v': { S: 'fail' } },
+      })
+    ).rejects.toThrow(ValidationException);
+  });
+
+  it('REMOVE addr.city removes nested key; addr map remains', async () => {
+    await putItem(store, {
+      tableName: 'posts',
+      item: {
+        roomId: { S: 'r1' }, postId: { S: 'p1' },
+        addr: { M: { city: { S: 'NYC' }, zip: { S: '10001' } } },
+      },
+    });
+    await updateItem(store, {
+      tableName: 'posts', key,
+      updateExpression: 'REMOVE addr.city',
+    });
+    const item = (await getItem(store, { tableName: 'posts', key })).item!;
+    const addrM = (item['addr'] as { M: Record<string, unknown> }).M;
+    expect(addrM['city']).toBeUndefined();
+    expect(addrM['zip']).toEqual({ S: '10001' });
+  });
+
+  it('REMOVE missing.path is a no-op (no error thrown)', () => {
+    expect(() =>
+      updateItem(store, { tableName: 'posts', key, updateExpression: 'REMOVE missing.path' })
+    ).not.toThrow();
+  });
+});
