@@ -80,6 +80,18 @@ const WRITE_OPERATIONS = new Set([
   // schema's ttlAttribute and must replicate so every node's TTLSweeper
   // sees the same expiry index.
   'UpdateTimeToLive',
+  // UpdateTable covers many orthogonal schema sub-ops (GSI add/delete,
+  // billing mode, ProvisionedThroughput, StreamSpecification, TableClass,
+  // DeletionProtectionEnabled, SSESpecification). All of them mutate the
+  // schema and must replicate through Raft so every follower's DescribeTable
+  // returns a consistent view. Each sub-op is translated to a set of
+  // `update-table` Raft commands below in proposeWrite.
+  'UpdateTable',
+  // Tag mutations: TagResource / UntagResource mutate per-table metadata that
+  // must be consistent across replicas (ListTagsOfResource is a read-path that
+  // reads from local state — it diverges if tags aren't Raft-replicated).
+  'TagResource',
+  'UntagResource',
   // Global Tables admin: membership changes must be Raft-coordinated so
   // every cluster node converges on the same global-tables registry view.
   'CreateGlobalTable',
@@ -107,6 +119,10 @@ const READ_OPERATIONS = new Set([
   'DescribeStream',
   'GetShardIterator',
   'GetRecords',
+  // Tag reads: local state kept in sync via TagResource / UntagResource Raft path.
+  'ListTagsOfResource',
+  // TTL describe: local schema kept in sync via UpdateTimeToLive Raft path.
+  'DescribeTimeToLive',
   // Global Tables: describe/list are reads from the local registry view
   // (which is kept in sync via the Raft-coordinated write path).
   'DescribeGlobalTable',
@@ -790,6 +806,25 @@ export class RaftClusterServer {
       }
 
       case 'DeleteTable': {
+        // Mirror the standalone handler's DeletionProtectionEnabled guard so
+        // cluster mode rejects DeleteTable the same way as standalone mode.
+        // We check on the leader before proposing — the Raft log entry only
+        // lands if the table is genuinely deletable at this moment.
+        const storeForDel = this.raftNode.getStore();
+        try {
+          const schemaForDel = storeForDel.getSchema(b.TableName);
+          if (schemaForDel.deletionProtectionEnabled === true) {
+            return {
+              status: 400,
+              body: {
+                __type: 'ResourceInUseException',
+                message: `Table "${b.TableName}" cannot be deleted while DeletionProtection is enabled. Use UpdateTable to set DeletionProtectionEnabled=false first.`,
+              },
+            };
+          }
+        } catch {
+          // Table not found — let deleteTable surface the proper error.
+        }
         await this.raftNode.deleteTable(b.TableName);
         return { status: 200, body: { TableDescription: { TableName: b.TableName, TableStatus: 'DELETING' } } };
       }
@@ -843,6 +878,184 @@ export class RaftClusterServer {
         const store = this.raftNode.getStore();
         const target = `DynamoDB_20120810.${opName}`;
         return await dispatch(store, target, body, this.buildDispatchCtx());
+      }
+
+      case 'UpdateTable': {
+        // UpdateTable covers many orthogonal schema sub-operations. We validate
+        // the payload locally on the leader first (re-using the standalone handler
+        // for validation and the ReplicaUpdates / globalTablesRegistry path), then
+        // translate every mutating sub-op into one or more `update-table` Raft
+        // commands so every follower applies the identical schema delta.
+        //
+        // IMPORTANT: We do NOT call dispatch(store, 'UpdateTable', ...) here
+        // because that would mutate the leader's local store directly before Raft
+        // commits the change — followers would never see the mutation (double-apply
+        // bug). Instead we perform validation + Raft proposal only; the apply phase
+        // on every node (including the leader) does the actual store mutation.
+        const store = this.raftNode.getStore();
+        const TableName: string = b.TableName;
+        if (typeof TableName !== 'string' || !TableName) {
+          return { status: 400, body: { __type: 'ValidationException', message: 'TableName is required' } };
+        }
+
+        // ReplicaUpdates v2019: route through globalTablesRegistry via dispatch
+        // (this path mutates the registry, not the table schema, so it's already
+        // Raft-coordinated via register-/add-/remove-global-table-replica commands).
+        if (Array.isArray(b.ReplicaUpdates) && b.ReplicaUpdates.length > 0) {
+          return await dispatch(store, 'DynamoDB_20120810.UpdateTable', body, this.buildDispatchCtx());
+        }
+
+        // Validate GSI key schemas (mirrors handleUpdateTable validation).
+        if (b.GlobalSecondaryIndexUpdates !== undefined && !Array.isArray(b.GlobalSecondaryIndexUpdates)) {
+          return { status: 400, body: { __type: 'ValidationException', message: 'GlobalSecondaryIndexUpdates must be an array' } };
+        }
+        const attrDefs: Array<{ AttributeName: string; AttributeType: string }> = b.AttributeDefinitions ?? [];
+        const attrType = (name: string) => attrDefs.find((a: any) => a.AttributeName === name)?.AttributeType ?? 'S';
+
+        // Each GSI create/delete becomes its own Raft proposal (DynamoDB also
+        // applies GSI changes one at a time). Billing + misc fields are batched
+        // into a single proposal at the end.
+        const gsiUpdates: Array<any> = b.GlobalSecondaryIndexUpdates ?? [];
+        for (const u of gsiUpdates) {
+          if (u?.Create) {
+            const gsiHash = u.Create.KeySchema?.find((k: any) => k.KeyType === 'HASH');
+            const gsiRange = u.Create.KeySchema?.find((k: any) => k.KeyType === 'RANGE');
+            if (!gsiHash) {
+              return { status: 400, body: { __type: 'ValidationException', message: 'GSI Create missing HASH key' } };
+            }
+            const proj = u.Create.Projection?.ProjectionType ?? 'ALL';
+            await this.raftNode.proposeUpdateTable({
+              type: 'update-table',
+              tableName: TableName,
+              addGSI: {
+                indexName: u.Create.IndexName,
+                hashKey: { name: gsiHash.AttributeName, type: attrType(gsiHash.AttributeName) as any },
+                sortKey: gsiRange ? { name: gsiRange.AttributeName, type: attrType(gsiRange.AttributeName) as any } : undefined,
+                projection: proj === 'INCLUDE'
+                  ? { INCLUDE: u.Create.Projection?.NonKeyAttributes ?? [] }
+                  : proj,
+              },
+            });
+          } else if (u?.Delete) {
+            await this.raftNode.proposeUpdateTable({
+              type: 'update-table',
+              tableName: TableName,
+              deleteGSI: u.Delete.IndexName,
+            });
+          }
+          // GSI Update (PPR provisioning change): no-op per update-table.ts.
+        }
+
+        // Billing mode, provisioned throughput, stream toggle, deletion protection,
+        // table class, SSE — batch into a single Raft proposal when any are set.
+        const hasBillingChange = b.BillingMode !== undefined || b.ProvisionedThroughput !== undefined;
+        const ss = b.StreamSpecification as { StreamEnabled?: boolean; StreamViewType?: string } | undefined;
+        const hasStreamChange = ss && (typeof ss.StreamEnabled === 'boolean');
+        const hasDeletionProtection = typeof b.DeletionProtectionEnabled === 'boolean';
+        const hasTableClass = b.TableClass !== undefined;
+        const sseRaw = b.SSESpecification as { Enabled?: boolean; SSEType?: 'AES256' | 'KMS'; KMSMasterKeyId?: string } | undefined;
+        const hasSSE = sseRaw !== undefined;
+
+        if (hasBillingChange || hasStreamChange || hasDeletionProtection || hasTableClass || hasSSE) {
+          // Validate billing consistency before proposing (mirrors update-table.ts).
+          if (b.BillingMode === 'PROVISIONED') {
+            const pt = b.ProvisionedThroughput as { ReadCapacityUnits?: number; WriteCapacityUnits?: number } | undefined;
+            if (!pt || !pt.ReadCapacityUnits || !pt.WriteCapacityUnits) {
+              const existingSchema = store.getSchema(TableName);
+              const existingPT = existingSchema?.provisionedThroughput;
+              if (!existingPT) {
+                return { status: 400, body: { __type: 'ValidationException', message: 'ProvisionedThroughput is required when BillingMode is PROVISIONED' } };
+              }
+            }
+          }
+
+          await this.raftNode.proposeUpdateTable({
+            type: 'update-table',
+            tableName: TableName,
+            billingMode: b.BillingMode,
+            provisionedThroughput: b.ProvisionedThroughput,
+            streamEnabled: hasStreamChange ? ss!.StreamEnabled : undefined,
+            streamViewType: hasStreamChange && ss!.StreamEnabled ? ss!.StreamViewType as any : undefined,
+            deletionProtectionEnabled: hasDeletionProtection ? b.DeletionProtectionEnabled : undefined,
+            tableClass: hasTableClass ? b.TableClass : undefined,
+            sseSpecification: hasSSE ? { enabled: sseRaw!.Enabled, sseType: sseRaw!.SSEType, kmsMasterKeyId: sseRaw!.KMSMasterKeyId } : undefined,
+          });
+        }
+
+        // Read back the now-applied schema for the response (apply is synchronous
+        // on the leader's state machine — by the time proposeUpdateTable returns,
+        // the commit has already applied locally).
+        const updatedSchema = store.getSchema(TableName);
+        return {
+          status: 200,
+          body: {
+            TableDescription: {
+              TableName: updatedSchema.tableName,
+              TableStatus: 'UPDATING',
+              KeySchema: [
+                { AttributeName: updatedSchema.hashKey.name, KeyType: 'HASH' },
+                ...(updatedSchema.sortKey ? [{ AttributeName: updatedSchema.sortKey.name, KeyType: 'RANGE' }] : []),
+              ],
+              GlobalSecondaryIndexes: (updatedSchema.gsis ?? []).map(g => ({
+                IndexName: g.indexName,
+                KeySchema: [
+                  { AttributeName: g.hashKey.name, KeyType: 'HASH' },
+                  ...(g.sortKey ? [{ AttributeName: g.sortKey.name, KeyType: 'RANGE' }] : []),
+                ],
+                Projection: g.projection,
+                IndexStatus: 'ACTIVE',
+              })),
+            },
+          },
+        };
+      }
+
+      case 'TagResource': {
+        // Validate table exists on leader before proposing (fail-fast).
+        const store = this.raftNode.getStore();
+        const resourceArn: string = b.ResourceArn ?? '';
+        // Extract table name from the ARN (last segment after '/'). Falls back
+        // to treating the value as a raw table name for test environments where
+        // full ARNs may not be used.
+        const tableName = resourceArn.includes('/')
+          ? resourceArn.split('/').pop() ?? resourceArn
+          : resourceArn;
+        const tagsRaw = b.Tags as Array<{ Key: string; Value: string }> | undefined;
+        if (!Array.isArray(tagsRaw) || tagsRaw.length === 0) {
+          return { status: 400, body: { __type: 'ValidationException', message: 'Tags must be a non-empty list' } };
+        }
+        // Verify table exists (throws ResourceNotFoundException if not).
+        try { store.getSchema(tableName); } catch (e: any) {
+          if (e?.name === 'ResourceNotFoundException') {
+            return { status: 400, body: { __type: 'ResourceNotFoundException', message: e.message } };
+          }
+          throw e;
+        }
+        await this.raftNode.proposeTagResource(
+          tableName,
+          tagsRaw.map(t => ({ key: t.Key, value: t.Value })),
+        );
+        return { status: 200, body: {} };
+      }
+
+      case 'UntagResource': {
+        const store = this.raftNode.getStore();
+        const resourceArn: string = b.ResourceArn ?? '';
+        const tableName = resourceArn.includes('/')
+          ? resourceArn.split('/').pop() ?? resourceArn
+          : resourceArn;
+        const tagKeys = b.TagKeys as string[] | undefined;
+        if (!Array.isArray(tagKeys) || tagKeys.length === 0) {
+          return { status: 400, body: { __type: 'ValidationException', message: 'TagKeys must be a non-empty list' } };
+        }
+        try { store.getSchema(tableName); } catch (e: any) {
+          if (e?.name === 'ResourceNotFoundException') {
+            return { status: 400, body: { __type: 'ResourceNotFoundException', message: e.message } };
+          }
+          throw e;
+        }
+        await this.raftNode.proposeUntagResource(tableName, tagKeys);
+        return { status: 200, body: {} };
       }
 
       case 'UpdateTimeToLive': {

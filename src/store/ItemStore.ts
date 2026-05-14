@@ -1032,6 +1032,27 @@ export class ItemStore {
   }
 
   /**
+   * Set or update the SSE description on a table schema. Accepts the raw
+   * SSESpecification and projects it to SSEDescription (ENABLED/DISABLED
+   * + KMS fields). Echo-only — no actual encryption is applied.
+   */
+  setSSEDescription(tableName: string, spec: import('../types').SSESpecification): void {
+    const td = this.getTable(tableName);
+    if (spec.enabled === false) {
+      td.schema = { ...td.schema, sseDescription: { status: 'DISABLED' } };
+    } else {
+      td.schema = {
+        ...td.schema,
+        sseDescription: {
+          status: 'ENABLED',
+          sseType: spec.sseType ?? 'AES256',
+          kmsMasterKeyArn: spec.kmsMasterKeyId,
+        },
+      };
+    }
+  }
+
+  /**
    * Enable streams on an existing table after CreateTable. Idempotent —
    * a no-op if streams are already enabled with the same view type.
    * Accepts any AWS-shape StreamViewType string and normalizes.
