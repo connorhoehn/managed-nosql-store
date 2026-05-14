@@ -1,12 +1,20 @@
-import http from 'http';
 import { PrometheusHttpExporter } from 'distributed-core';
 import { StoreMetrics } from './StoreMetrics';
 
 /**
- * HTTP server that exposes Prometheus metrics on /metrics
+ * HTTP server that exposes Prometheus metrics on /metrics.
+ *
+ * Wraps distributed-core's `PrometheusHttpExporter`. All metrics flow
+ * through the `StoreMetrics` → `MetricsRegistry` → exporter pipeline;
+ * there is no secondary in-memory store.
+ *
+ * Usage:
+ *   const srv = new MetricsServer(storeMetrics, 9090);
+ *   await srv.start();
+ *   // scrape at http://host:9090/metrics
+ *   await srv.stop();
  */
 export class MetricsServer {
-  private server: http.Server | null = null;
   private exporter: PrometheusHttpExporter;
   private storeMetrics: StoreMetrics;
 
@@ -20,16 +28,16 @@ export class MetricsServer {
 
   async start(): Promise<void> {
     await this.exporter.start();
-    console.log(`[Metrics] Prometheus exporter listening on http://localhost:${this.exporter['port']}/metrics`);
+    console.log(`[Metrics] Prometheus exporter listening on http://localhost:${this.exporter.port}/metrics`);
   }
 
   async stop(): Promise<void> {
-    if (this.server) {
-      await new Promise<void>((resolve) => {
-        this.server!.close(() => resolve());
-      });
-      this.server = null;
-    }
+    await this.exporter.stop();
+  }
+
+  /** The actual bound port. Populated after `start()` resolves. */
+  get port(): number {
+    return this.exporter.port;
   }
 
   getMetrics(): StoreMetrics {

@@ -157,10 +157,10 @@ describe('Cold storage — env-driven operator surface', () => {
 
     const promSnap = server.metrics.snapshot();
     const samples = (promSnap.metrics ?? []) as Array<{ name: string; value: number | unknown }>;
-    // Names use the dot-form convention (e.g. `ddb.cold_storage.evictions.total`);
+    // Names use the dot-form convention (e.g. `mns.cold_storage_evictions_total`);
     // the Prometheus exporter mangles dots → underscores at the wire boundary.
-    const evictions = samples.find(s => s.name === 'ddb.cold_storage.evictions.total');
-    const faults = samples.find(s => s.name === 'ddb.cold_storage.faults.total');
+    const evictions = samples.find(s => s.name === 'mns.cold_storage_evictions_total');
+    const faults = samples.find(s => s.name === 'mns.cold_storage_faults_total');
     expect(evictions).toBeDefined();
     expect(faults).toBeDefined();
     // Eviction counter must have moved (burst writes tripped the budget).
