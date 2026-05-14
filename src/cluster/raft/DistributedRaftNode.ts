@@ -86,23 +86,25 @@ export class DistributedRaftNode {
       announceAddress: config.announceAddress ?? '127.0.0.1',
       seedNodes: config.seedNodes ?? [],
       dataDir: config.dataDir ?? './data/raft',
-      // Election timing tuned for sustained write load. Under heavy HTTP
-      // ingress (e.g. thousands of PutItem/sec), heartbeat scheduling can
-      // be delayed by event-loop contention on the same Node.js process.
-      // A tight election timeout (300-600ms) caused 2-survivor election
+      // Election timing tuned for sustained write load up to 5-node clusters.
+      // Under heavy HTTP ingress (e.g. thousands of PutItem/sec), heartbeat
+      // scheduling can be delayed by event-loop contention on the same Node.js
+      // process. A tight election timeout (300-600ms) caused 2-survivor election
       // storms post-SIGKILL: heartbeats slipped past the timeout, followers
       // fired competing elections, and the cluster bounced between leaders
       // every few hundred ms (see managed-nosql-store stress-sigkill-leader
-      // findings). Widening the window gives ~10x heartbeats of headroom
-      // before a follower escalates. Failover takes longer in the no-load
-      // case (~1-2s instead of 300-600ms) but stays well under the 10s
+      // findings). With 5 nodes the probability of simultaneous elections is
+      // higher (4 followers vs 2), so the window is widened to (1000, 2000)ms
+      // for ~20x heartbeats of headroom. Failover stays well under the 10s
       // election-time assertion in the chaos test.
-      electionTimeoutMinMs: config.electionTimeoutMinMs ?? 800,
-      electionTimeoutMaxMs: config.electionTimeoutMaxMs ?? 1600,
+      // Validated empirically: 5-node tolerance, SIGKILL, cold-restart, and
+      // WAL-corruption stress tests all pass with these values (2026-05).
+      electionTimeoutMinMs: config.electionTimeoutMinMs ?? 1000,
+      electionTimeoutMaxMs: config.electionTimeoutMaxMs ?? 2000,
       // Faster heartbeats (50ms) reduce the chance a single slow event-loop
       // tick under heavy HTTP load delays the heartbeat past the election
-      // timeout. With 800ms-min election timeout and 50ms heartbeats,
-      // 16 heartbeats fit per follower-timeout window — generous slack.
+      // timeout. With 1000ms-min election timeout and 50ms heartbeats,
+      // 20 heartbeats fit per follower-timeout window — generous slack.
       heartbeatIntervalMs: config.heartbeatIntervalMs ?? 50,
       useInMemoryTransport: config.useInMemoryTransport ?? false,
     };

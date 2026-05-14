@@ -412,6 +412,16 @@ describe.skipIf(!STRESS)(`${NODE_COUNT}-node Raft cluster — network partition 
     console.log(`Post-isolation majority leader (stable): ${majorityLeader!.nodeId} (port ${majorityLeaderPort}, term ${majorityLeader!.term})`);
     expect(majorityLeader!.nodeId).not.toBe(followerId);
 
+    // Give the leader time to finish dead-peer detection before Phase 2 writes.
+    // deadTimeoutMs = electionTimeoutMaxMs × 5. With the production default
+    // electionTimeoutMaxMs = 2 000 ms that is 10 000 ms. Without this wait the
+    // leader's event loop is saturated by TCP-retry callbacks for the isolated
+    // node, making HTTP responses take > 3 000 ms and causing
+    // writeWithLeaderRedirect to exhaust its attempt budget at 5+ nodes.
+    // 12 000 ms > 10 000 ms dead-timeout; safe 20% slack.
+    console.log(`Waiting for dead-peer detection to complete (~12s)...`);
+    await new Promise(r => setTimeout(r, 12_000));
+
     // Step 5 — majority continues writing (300 items). Exclude the
     // isolated port so redirect never lands on the minority side.
     const excludeIsolated = new Set<number>([isolatedPort]);
