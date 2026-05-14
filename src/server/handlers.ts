@@ -122,6 +122,14 @@ function mapError(err: unknown): { status: number; body: object } {
 export interface DispatchContext {
   capacityManager?: CapacityManager;
   crossPartitionCoordinator?: CrossPartitionTransactionCoordinator;
+  /**
+   * Optional Global Tables registry. Set by the server wire-up code when
+   * the node is a member of a global-tables deployment. Handlers for the 6
+   * Global Tables admin APIs short-circuit if this is undefined and return
+   * a typed `ResourceNotFoundException` so SDK consumers can detect that
+   * Global Tables aren't configured on this node.
+   */
+  globalTablesRegistry?: import('../global-tables/GlobalTablesRegistry').GlobalTablesRegistry;
 }
 
 type Handler = (store: ItemStore, body: Record<string, unknown>, capacityManager?: CapacityManager, ctx?: DispatchContext) => Promise<object>;
@@ -1289,6 +1297,55 @@ async function handleDescribeImport(_store: ItemStore, _body: Record<string, unk
   };
 }
 
+// ─── Global Tables admin handlers ─────────────────────────────────────────
+// Each handler delegates to GlobalTablesRegistry via ctx.globalTablesRegistry.
+// When the registry isn't wired (e.g., single-region deployment), they
+// short-circuit with a typed error so SDK consumers can detect the feature
+// isn't enabled.
+
+function requireGlobalTablesRegistry(ctx: DispatchContext | undefined): import('../global-tables/GlobalTablesRegistry').GlobalTablesRegistry {
+  if (!ctx?.globalTablesRegistry) {
+    throw new ResourceNotFoundException('Global Tables are not enabled on this node');
+  }
+  return ctx.globalTablesRegistry;
+}
+
+async function handleCreateGlobalTable(_store: ItemStore, body: Record<string, unknown>, _cap?: CapacityManager, ctx?: DispatchContext): Promise<object> {
+  const reg = requireGlobalTablesRegistry(ctx);
+  const { createGlobalTable } = await import('../operations/global-tables');
+  return createGlobalTable(reg, body);
+}
+
+async function handleUpdateGlobalTable(_store: ItemStore, body: Record<string, unknown>, _cap?: CapacityManager, ctx?: DispatchContext): Promise<object> {
+  const reg = requireGlobalTablesRegistry(ctx);
+  const { updateGlobalTable } = await import('../operations/global-tables');
+  return updateGlobalTable(reg, body);
+}
+
+async function handleDescribeGlobalTable(_store: ItemStore, body: Record<string, unknown>, _cap?: CapacityManager, ctx?: DispatchContext): Promise<object> {
+  const reg = requireGlobalTablesRegistry(ctx);
+  const { describeGlobalTable } = await import('../operations/global-tables');
+  return describeGlobalTable(reg, body);
+}
+
+async function handleListGlobalTables(_store: ItemStore, body: Record<string, unknown>, _cap?: CapacityManager, ctx?: DispatchContext): Promise<object> {
+  const reg = requireGlobalTablesRegistry(ctx);
+  const { listGlobalTables } = await import('../operations/global-tables');
+  return listGlobalTables(reg, body);
+}
+
+async function handleDescribeGlobalTableSettings(_store: ItemStore, body: Record<string, unknown>, _cap?: CapacityManager, ctx?: DispatchContext): Promise<object> {
+  const reg = requireGlobalTablesRegistry(ctx);
+  const { describeGlobalTableSettings } = await import('../operations/global-tables');
+  return describeGlobalTableSettings(reg, body);
+}
+
+async function handleUpdateGlobalTableSettings(_store: ItemStore, body: Record<string, unknown>, _cap?: CapacityManager, ctx?: DispatchContext): Promise<object> {
+  const reg = requireGlobalTablesRegistry(ctx);
+  const { updateGlobalTableSettings } = await import('../operations/global-tables');
+  return updateGlobalTableSettings(reg, body);
+}
+
 const HANDLERS: Record<string, Handler> = {
   CreateTable: handleCreateTable,
   PutItem: handlePutItem,
@@ -1329,6 +1386,12 @@ const HANDLERS: Record<string, Handler> = {
   ListExports: handleListExports,
   ListImports: handleListImports,
   DescribeImport: handleDescribeImport,
+  CreateGlobalTable: handleCreateGlobalTable,
+  UpdateGlobalTable: handleUpdateGlobalTable,
+  DescribeGlobalTable: handleDescribeGlobalTable,
+  ListGlobalTables: handleListGlobalTables,
+  DescribeGlobalTableSettings: handleDescribeGlobalTableSettings,
+  UpdateGlobalTableSettings: handleUpdateGlobalTableSettings,
 };
 
 export async function dispatch(store: ItemStore, target: string, body: Record<string, unknown>, capacityManagerOrCtx?: CapacityManager | DispatchContext): Promise<{ status: number; body: object }> {
