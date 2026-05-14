@@ -3,6 +3,7 @@ import { MemoryKVStore } from 'distributed-core';
 import { AttributeValue, Item, Key, TableSchema, GSISchema, BillingMode, ProvisionedThroughput } from '../types';
 import { ResourceNotFoundException, ResourceInUseException, ValidationException } from '../errors';
 import { StreamManager } from '../streams/StreamManager';
+import { TTL_USER_IDENTITY } from '../streams/projections';
 
 function keyString(schema: TableSchema, key: Key): string {
   const hv = key[schema.hashKey.name];
@@ -722,7 +723,16 @@ export class ItemStore {
     return total;
   }
 
-  delete(tableName: string, key: Key): Item | undefined {
+  /**
+   * Delete an item. The optional `opts.deletedBy` flag attaches a
+   * `userIdentity` marker to the emitted REMOVE stream record when set to
+   * `'ttl'` (AWS convention: TTL-evicted records carry
+   * `{type:'Service', principalId:'dynamodb.amazonaws.com'}` so consumers
+   * can distinguish them from user-initiated DeleteItem calls). Default
+   * `'user'` emits the record with no `userIdentity`, matching real
+   * DynamoDB's DeleteItem stream semantics.
+   */
+  delete(tableName: string, key: Key, opts?: { deletedBy?: 'user' | 'ttl' }): Item | undefined {
     const td = this.getTable(tableName);
     const k = keyString(td.schema, key);
     const old = td.items.get(k);
@@ -750,7 +760,9 @@ export class ItemStore {
     td.coldEviction?.onDelete(k);
 
     if (td.schema.streamEnabled && old) {
-      this.streams.addRecord(tableName, td.schema, 'REMOVE', undefined, { ...old });
+      const userIdentity =
+        opts?.deletedBy === 'ttl' ? TTL_USER_IDENTITY : undefined;
+      this.streams.addRecord(tableName, td.schema, 'REMOVE', undefined, { ...old }, { userIdentity });
     }
     for (const obs of this.writeObservers) obs.onDelete?.(tableName, k, old);
     return old;

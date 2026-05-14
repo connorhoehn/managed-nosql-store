@@ -113,7 +113,19 @@ export class StreamManager {
     }));
   }
 
-  addRecord(tableName: string, schema: TableSchema, eventName: EventName, newItem?: Item, oldItem?: Item): void {
+  addRecord(
+    tableName: string,
+    schema: TableSchema,
+    eventName: EventName,
+    newItem?: Item,
+    oldItem?: Item,
+    /**
+     * Optional metadata. `userIdentity` is set ONLY on TTL-evicted REMOVE
+     * records (AWS convention: `{type:'Service', principalId:'dynamodb.amazonaws.com'}`);
+     * user-driven DeleteItem must NOT pass it.
+     */
+    opts?: { userIdentity?: import('./projections').StreamUserIdentity },
+  ): void {
     const feed = this.feedsByTable.get(tableName);
     if (!feed) return; // table has no stream — drop silently
     // Mint sequence number from the feed's latest cursor so the wire-level
@@ -129,6 +141,7 @@ export class StreamManager {
       oldImage: oldItem,
       sequenceNumber: String(seq).padStart(21, '0'),
       approximateCreationDateTime: Math.floor(Date.now() / 1000),
+      userIdentity: opts?.userIdentity,
     });
   }
 

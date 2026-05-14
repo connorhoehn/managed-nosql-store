@@ -194,8 +194,10 @@ export class TTLSweeper {
       }
 
       // Delete via the store — this also cleans up GSI entries and emits the
-      // REMOVE stream event. The WriteObserver will clear the TTL index entry.
-      this.store.delete(tableName, key);
+      // REMOVE stream event with a TTL `userIdentity` marker so consumers can
+      // distinguish background TTL evictions from user-initiated DeleteItem.
+      // The WriteObserver will clear the TTL index entry.
+      this.store.delete(tableName, key, { deletedBy: 'ttl' });
 
       if (this.config.onItemExpired) {
         this.config.onItemExpired(tableName, item);

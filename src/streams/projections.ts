@@ -3,6 +3,24 @@ import { Item, Key, TableSchema } from '../types';
 export type StreamViewType = 'KEYS_ONLY' | 'NEW_IMAGE' | 'OLD_IMAGE' | 'NEW_AND_OLD_IMAGES';
 export type EventName = 'INSERT' | 'MODIFY' | 'REMOVE';
 
+/**
+ * Wire-level user identity marker on a stream record. DynamoDB sets this on
+ * REMOVE records emitted by the TTL background process — consumers use it to
+ * distinguish TTL evictions from user-initiated DeleteItem calls (different
+ * downstream handling, often: archival vs. cleanup). See AWS docs:
+ * https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/howitworks-ttl.html#howitworks-ttl-streams
+ */
+export interface StreamUserIdentity {
+  type: 'Service';
+  principalId: 'dynamodb.amazonaws.com';
+}
+
+/** Singleton used by TTLSweeper. Exported so callers can pass-by-reference. */
+export const TTL_USER_IDENTITY: StreamUserIdentity = Object.freeze({
+  type: 'Service',
+  principalId: 'dynamodb.amazonaws.com',
+}) as StreamUserIdentity;
+
 export interface ChangeFeedEntry {
   tableName: string;
   eventName: EventName;
@@ -10,6 +28,14 @@ export interface ChangeFeedEntry {
   oldImage?: Item;
   sequenceNumber: string;
   approximateCreationDateTime: number; // Unix epoch seconds
+  /**
+   * Optional. Present only on records emitted by the TTL background process.
+   * AWS DynamoDB sets `{type: 'Service', principalId: 'dynamodb.amazonaws.com'}`
+   * on TTL-driven REMOVE records; user-driven DeleteItem records have no
+   * `userIdentity` field. Carrying it through the change feed and projecting
+   * it onto `StreamRecord` lets DDB-Streams consumers detect TTL evictions.
+   */
+  userIdentity?: StreamUserIdentity;
 }
 
 export interface StreamRecord {
@@ -27,6 +53,8 @@ export interface StreamRecord {
     StreamViewType: StreamViewType;
   };
   eventName: EventName;
+  /** Present only on TTL-evicted records (see ChangeFeedEntry.userIdentity). */
+  userIdentity?: StreamUserIdentity;
 }
 
 export function projectStreamRecord(
@@ -61,7 +89,7 @@ export function projectStreamRecord(
       break;
   }
 
-  return {
+  const record: StreamRecord = {
     eventID: entry.sequenceNumber,
     eventVersion: '1.1',
     eventSource: 'aws:dynamodb',
@@ -69,6 +97,8 @@ export function projectStreamRecord(
     dynamodb,
     eventName: entry.eventName,
   };
+  if (entry.userIdentity) record.userIdentity = entry.userIdentity;
+  return record;
 }
 
 function extractKeys(item: Item, schema: TableSchema): Key {

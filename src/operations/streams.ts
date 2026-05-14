@@ -60,14 +60,21 @@ export function getRecords(store: ItemStore, body: Record<string, unknown>): obj
     Limit ?? 1000,
   );
 
-  const wireRecords = records.map(r => ({
-    eventID: r.eventID,
-    eventVersion: r.eventVersion,
-    eventSource: r.eventSource,
-    awsRegion: r.awsRegion,
-    eventName: r.eventName,
-    dynamodb: r.dynamodb,
-  }));
+  const wireRecords = records.map(r => {
+    const out: Record<string, unknown> = {
+      eventID: r.eventID,
+      eventVersion: r.eventVersion,
+      eventSource: r.eventSource,
+      awsRegion: r.awsRegion,
+      eventName: r.eventName,
+      dynamodb: r.dynamodb,
+    };
+    // `userIdentity` is only present on TTL-evicted REMOVE records (see
+    // src/streams/projections.ts:StreamUserIdentity). Omitted otherwise so
+    // user-initiated DeleteItem records exactly match DynamoDB's wire shape.
+    if (r.userIdentity) out['userIdentity'] = r.userIdentity;
+    return out;
+  });
 
   const resp: Record<string, unknown> = { Records: wireRecords };
   if (nextShardIterator) resp['NextShardIterator'] = nextShardIterator;
