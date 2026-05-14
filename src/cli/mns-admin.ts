@@ -9,6 +9,7 @@
  *   backups list [--table=<name>]    — list backups (optional table filter)
  *   backups describe <backup-arn>    — describe a specific backup
  *   backups restore <backup-arn> --target=<new-table-name>  — restore backup
+ *   backups prune                    — trigger retention sweep on the leader
  *
  * Global flags:
  *   --endpoint=<url>   API endpoint (default: $DDB_ENDPOINT or http://localhost:8000)
@@ -364,6 +365,25 @@ async function cmdBackupsRestore(
   process.stdout.write(`Restore initiated: ${tableName} (status: ${status})\n`);
 }
 
+async function cmdBackupsPrune(
+  endpoint: string,
+  jsonMode: boolean,
+): Promise<void> {
+  const res = await postJson(endpoint, '/backup/prune', {});
+  if (res.status !== 200) {
+    die(`backups prune failed (HTTP ${res.status}): ${extractErrorMessage(res.body)}`);
+  }
+
+  if (jsonMode) {
+    process.stdout.write(JSON.stringify(res.body, null, 2) + '\n');
+    return;
+  }
+
+  const body = res.body as Record<string, unknown>;
+  const pruned = typeof body['pruned'] === 'number' ? body['pruned'] : 0;
+  process.stdout.write(`Pruned ${pruned} backup(s).\n`);
+}
+
 // ─── Usage ────────────────────────────────────────────────────────────────────
 
 function usage(): never {
@@ -377,6 +397,7 @@ function usage(): never {
     '  backups list [--table=<name>]              list backups\n' +
     '  backups describe <backup-arn>              describe a backup\n' +
     '  backups restore <backup-arn> --target=<t>  restore a backup to new table\n' +
+    '  backups prune                              trigger retention sweep on leader\n' +
     '\n' +
     'Flags:\n' +
     '  --endpoint=<url>  API base URL (default: $DDB_ENDPOINT or http://localhost:8000)\n' +
@@ -447,6 +468,11 @@ async function main(): Promise<void> {
       }
       if (!target) die('backups restore requires --target=<new-table-name>');
       await cmdBackupsRestore(endpoint, backupArn, target, json);
+      return;
+    }
+
+    if (sub === 'prune') {
+      await cmdBackupsPrune(endpoint, json);
       return;
     }
 

@@ -75,18 +75,47 @@ export interface RestoreToPointInTimeInput {
   useLatestRestorableTime?: boolean;
 }
 
+export interface RetentionConfig {
+  /**
+   * Delete backups older than this many days (per-table, newest-first order).
+   * undefined = no time-based pruning.
+   */
+  retentionDays?: number;
+  /**
+   * Keep at most this many backups per table (sorted newest-first; everything
+   * at position >= retentionCount is pruned). undefined = no count-based pruning.
+   */
+  retentionCount?: number;
+}
+
 export class BackupsRegistry {
   /** backupArn → record. */
   private backups = new Map<string, BackupRecord>();
   /** tableName → continuous-backups settings. */
   private continuousState = new Map<string, ContinuousBackupsState>();
+  /**
+   * ARNs of backups currently being read by an in-flight RestoreTableFromBackup.
+   * The pruner skips these so a concurrent restore doesn't lose its snapshot.
+   */
+  readonly restoresInProgress = new Set<string>();
 
   constructor(
     private store: ItemStore,
     private snapshotManager: SnapshotManager,
     /** Used to scope ARN region — defaults to "local" for self-hosted. */
     private region: string = 'local',
+    /** Optional retention policy. Reads BACKUP_RETENTION_DAYS / BACKUP_RETENTION_COUNT from env when not supplied. */
+    private retention: RetentionConfig = BackupsRegistry.retentionFromEnv(),
   ) {}
+
+  /** Read retention config from environment variables. */
+  static retentionFromEnv(): RetentionConfig {
+    const daysRaw = process.env['BACKUP_RETENTION_DAYS'];
+    const countRaw = process.env['BACKUP_RETENTION_COUNT'];
+    const retentionDays = daysRaw !== undefined ? Math.max(0, Number.parseInt(daysRaw, 10) || 0) : undefined;
+    const retentionCount = countRaw !== undefined ? Math.max(0, Number.parseInt(countRaw, 10) || 0) : undefined;
+    return { retentionDays, retentionCount };
+  }
 
   // ─── Backup admin (on-demand) ─────────────────────────────────────────
 
@@ -187,7 +216,15 @@ export class BackupsRegistry {
       // else: table doesn't exist, good.
     }
 
-    const data = this.snapshotManager.restoreSnapshot(r.snapshotId) as SnapshotData;
+    // Guard the snapshot read against concurrent pruner deletes.
+    this.markRestoreStart(input.backupArn);
+    const data = (() => {
+      try {
+        return this.snapshotManager.restoreSnapshot(r.snapshotId) as SnapshotData;
+      } finally {
+        this.markRestoreEnd(input.backupArn);
+      }
+    })();
     const sourceTable = data.tables.find(t => t.tableName === r.tableName);
     if (!sourceTable) {
       throw new ResourceNotFoundException(
@@ -251,6 +288,73 @@ export class BackupsRegistry {
       state.earliestRestorableDateTime = undefined;
       state.latestRestorableDateTime = undefined;
     }
+  }
+
+  // ─── Restore-in-progress guard ────────────────────────────────────────────
+
+  /** Called before restoring from a backup to protect it from the pruner. */
+  markRestoreStart(backupArn: string): void {
+    this.restoresInProgress.add(backupArn);
+  }
+
+  /** Called after a restore completes (success or error). */
+  markRestoreEnd(backupArn: string): void {
+    this.restoresInProgress.delete(backupArn);
+  }
+
+  // ─── Retention policy ────────────────────────────────────────────────────
+
+  /**
+   * Compute the set of backup ARNs that should be deleted according to the
+   * configured retention policy. Does NOT mutate state — the caller is
+   * responsible for proposing delete-backup Raft commands.
+   *
+   * Rules (union semantics — a backup is pruned if either condition fires):
+   *   1. Time-based: creationDateTime + retentionDays*86_400_000 < nowMs
+   *   2. Count-based: position in the per-table newest-first list >= retentionCount
+   *
+   * Backups in `restoresInProgress` are skipped for this tick.
+   */
+  computeRetentionDeletions(nowMs: number): string[] {
+    const { retentionDays, retentionCount } = this.retention;
+    // When neither policy is set, never prune (legacy behavior).
+    if (retentionDays === undefined && retentionCount === undefined) return [];
+
+    const toDelete = new Set<string>();
+
+    // Group by table, sorted newest-first.
+    const byTable = new Map<string, BackupRecord[]>();
+    for (const record of this.backups.values()) {
+      const list = byTable.get(record.tableName) ?? [];
+      list.push(record);
+      byTable.set(record.tableName, list);
+    }
+
+    for (const records of byTable.values()) {
+      records.sort((a, b) => b.creationDateTime - a.creationDateTime);
+
+      for (let pos = 0; pos < records.length; pos++) {
+        const record = records[pos];
+        // Skip backups that are currently being restored.
+        if (this.restoresInProgress.has(record.backupArn)) continue;
+
+        let eligible = false;
+
+        if (retentionDays !== undefined) {
+          // Time-based: prune if the backup is older than retentionDays.
+          eligible = eligible || (record.creationDateTime + retentionDays * 86_400_000 < nowMs);
+        }
+
+        if (retentionCount !== undefined) {
+          // Count-based: prune if this backup falls outside the newest N.
+          eligible = eligible || (pos >= retentionCount);
+        }
+
+        if (eligible) toDelete.add(record.backupArn);
+      }
+    }
+
+    return Array.from(toDelete);
   }
 
   // ─── Continuous backups + PITR ────────────────────────────────────────
