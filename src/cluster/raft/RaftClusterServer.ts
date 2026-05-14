@@ -68,6 +68,9 @@ import { MembershipAdapter } from './MembershipAdapter';
 /** How often the adaptive-capacity sweeper runs. Matches HttpServer. */
 const ADAPTIVE_CAPACITY_SWEEP_INTERVAL_MS = 30_000;
 
+/** Daily backup-retention sweep — once per 24 hours. */
+const BACKUP_RETENTION_SWEEP_INTERVAL_MS = 24 * 60 * 60 * 1000;
+
 /** Operations that mutate state and must go through Raft consensus. */
 const WRITE_OPERATIONS = new Set([
   'CreateTable',
@@ -179,6 +182,18 @@ export interface RaftClusterServerConfig {
    * Operators wire this via env or the config object passed to RaftClusterServer.
    */
   httpPeerEndpoints?: Record<string, string>;
+  /**
+   * Clock injection for the backup-retention sweeper. Defaults to Date.now().
+   * Tests inject a controlled clock so they can advance simulated time without
+   * sleeping. Mirrors the CapacityManager `nowFn` pattern.
+   */
+  retentionNowFn?: () => number;
+  /**
+   * Override the backup-retention sweep interval (ms). Defaults to
+   * BACKUP_RETENTION_SWEEP_INTERVAL_MS (24 h). Tests pass a short interval
+   * (e.g. 100 ms) so the sweeper fires during the test without waiting a day.
+   */
+  retentionSweepIntervalMs?: number;
 }
 
 /**
@@ -238,6 +253,15 @@ export class RaftClusterServer {
    * Populated from RaftClusterServerConfig.httpPeerEndpoints at construction.
    */
   private readonly httpPeerEndpoints: Record<string, string>;
+  /** Daily backup retention sweeper. Stopped in stop(). */
+  private backupRetentionTimer: NodeJS.Timeout | undefined;
+  /**
+   * Clock injection for the backup-retention sweeper. Defaults to Date.now()
+   * in production; tests can pass a custom function to advance simulated time.
+   */
+  private readonly retentionNowFn: () => number;
+  /** Sweep interval in ms. Overridable in tests. */
+  private readonly _retentionSweepIntervalMs: number;
 
   constructor(config: RaftClusterServerConfig) {
     this.httpPort = config.httpPort ?? 8000;
@@ -265,6 +289,8 @@ export class RaftClusterServer {
     this.capacityManager = new CapacityManager({ partitionBuckets });
 
     this.httpPeerEndpoints = config.httpPeerEndpoints ?? {};
+    this.retentionNowFn = config.retentionNowFn ?? (() => Date.now());
+    this._retentionSweepIntervalMs = config.retentionSweepIntervalMs ?? BACKUP_RETENTION_SWEEP_INTERVAL_MS;
 
     const envLimits = loadBodyLimitsFromEnv();
     const limits = { ...envLimits, ...(config.bodyLimits ?? {}) };
@@ -423,6 +449,18 @@ export class RaftClusterServer {
     });
     this.ttlSweeper.start();
 
+    // Backup-retention sweeper: daily, leader-only. Fires computeRetentionDeletions
+    // and proposes a delete-backup Raft command for each prunable ARN. Each
+    // follower applies the existing delete-backup path so every node's registry
+    // stays consistent. The sweeper fires at the configured interval (24 h in
+    // production, shorter in tests via retentionSweepIntervalMs).
+    this.backupRetentionTimer = setInterval(() => {
+      this.tickRetentionSweep().catch(err => {
+        process.stderr.write(`[BackupRetention] sweep error: ${err instanceof Error ? err.message : String(err)}\n`);
+      });
+    }, this._retentionSweepIntervalMs);
+    this.backupRetentionTimer.unref?.();
+
     // Construct + start the AdmissionHttpServer. We construct here (not in
     // the ctor) so each `start()` after a `stop()` gets a fresh listener.
     this.admission = new AdmissionHttpServer(this.admissionConfig);
@@ -458,6 +496,10 @@ export class RaftClusterServer {
     if (this.ttlSweeper) {
       this.ttlSweeper.stop();
       this.ttlSweeper = undefined;
+    }
+    if (this.backupRetentionTimer) {
+      clearInterval(this.backupRetentionTimer);
+      this.backupRetentionTimer = undefined;
     }
     if (this.admission) {
       await this.admission.stop();
@@ -555,6 +597,12 @@ export class RaftClusterServer {
     // Bypasses the admission body-size cap — snapshots can be large.
     if (req.method === 'POST' && req.url === '/backup/snapshot-replicate') {
       return this.handleSnapshotReplicate(req, res);
+    }
+
+    // Manual retention prune trigger: leader-only. Returns the count of ARNs
+    // scheduled for deletion. Used by `mns-admin backups prune`.
+    if (req.method === 'POST' && req.url === '/backup/prune') {
+      return this.handleBackupPrune(res);
     }
 
     // Snapshot fetch: peer-pull fallback for restore on a node that missed
@@ -1340,6 +1388,52 @@ export class RaftClusterServer {
       backupsRegistry: this.backupsRegistry,
       serverEndpoint: this.serverEndpoint,
     };
+  }
+
+  // ─── Backup retention ─────────────────────────────────────────────────────
+
+  /**
+   * Run one retention sweep tick. Called by the daily timer and by the
+   * `POST /backup/prune` handler. Leader-only: followers return immediately
+   * so the same Raft commands aren't proposed twice (once per node).
+   *
+   * Fires `proposeBackupDeleted` for each prunable ARN in sequence to avoid
+   * swamping the Raft pipeline. Returns the pruned ARN count.
+   */
+  async tickRetentionSweep(): Promise<number> {
+    if (!this.backupsRegistry) return 0;
+    // Only the leader drives pruning; followers rely on the apply path.
+    if (!this.raftNode.isLeader()) return 0;
+
+    const arns = this.backupsRegistry.computeRetentionDeletions(this.retentionNowFn());
+    for (const arn of arns) {
+      try {
+        await this.raftNode.proposeBackupDeleted(arn);
+      } catch (err) {
+        process.stderr.write(`[BackupRetention] failed to delete ${arn}: ${err instanceof Error ? err.message : String(err)}\n`);
+      }
+    }
+    return arns.length;
+  }
+
+  /** Handle POST /backup/prune — manual trigger for the retention sweeper. */
+  private async handleBackupPrune(res: AdmissionResponse): Promise<void> {
+    if (!this.raftNode.isLeader()) {
+      res.json(503, {
+        error: 'NotLeaderException',
+        message: `Backup prune must be sent to the leader. Current leader: ${this.raftNode.getLeaderId() ?? 'unknown'}`,
+        leader: this.raftNode.getLeaderId(),
+      });
+      return;
+    }
+    try {
+      const count = await this.tickRetentionSweep();
+      res.json(200, { pruned: count });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      process.stderr.write(`[BackupPrune] error: ${msg}\n`);
+      res.json(500, { error: 'InternalServerError', message: msg });
+    }
   }
 
   // ─── Snapshot replication helpers ─────────────────────────────────────────
