@@ -94,6 +94,13 @@ export interface HttpServerOptions {
   capacityManager?: CapacityManager;
   /** Cross-partition transaction coordinator. */
   crossPartitionCoordinator?: CrossPartitionTransactionCoordinator;
+  /**
+   * Global Tables registry. When set, the 6 Global Tables admin APIs and
+   * the `/replication/inbound` endpoint are enabled. Without it, those
+   * APIs short-circuit with a typed `ResourceNotFoundException` so SDK
+   * consumers can detect that Global Tables aren't configured.
+   */
+  globalTablesRegistry?: import('../global-tables/GlobalTablesRegistry').GlobalTablesRegistry;
 }
 
 // Map X-Amz-Target action names to OperationName enum values
@@ -176,6 +183,7 @@ export class HttpServer {
     this.dispatchCtx = {
       capacityManager: this.capacityManager,
       crossPartitionCoordinator: options.crossPartitionCoordinator,
+      globalTablesRegistry: options.globalTablesRegistry,
     };
 
     const envCfg = loadThrottleConfigFromEnv();
@@ -457,6 +465,35 @@ export class HttpServer {
         return this.serveMetrics(res);
       }
       res.text(404, 'Not Found');
+      return;
+    }
+
+    // ─── Cross-region replication ingress ─────────────────────────────────
+    // Peer regions POST replication events here. Body is the JSON-encoded
+    // `ReplicationEvent` from `src/cluster/GlobalTables.ts`. We accept,
+    // route to the GlobalTablesRegistry (which routes to the right
+    // table's GlobalTableReplicator.applyRemoteMutation), and ack 200.
+    if (req.method === 'POST' && req.url === '/replication/inbound') {
+      if (!this.dispatchCtx.globalTablesRegistry) {
+        res.json(404, { error: 'global-tables-not-enabled' });
+        return;
+      }
+      let event: import('../cluster/GlobalTables').ReplicationEvent;
+      try {
+        event = JSON.parse(req.body ?? '');
+      } catch {
+        res.json(400, { error: 'malformed-replication-event' });
+        return;
+      }
+      try {
+        await this.dispatchCtx.globalTablesRegistry.applyInbound(event);
+        res.json(200, { ok: true });
+      } catch (err) {
+        res.json(500, {
+          error: 'replication-apply-failed',
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
       return;
     }
 
