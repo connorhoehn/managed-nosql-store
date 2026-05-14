@@ -100,9 +100,19 @@ export class ShardIteratorManager {
   }
 
   private sequenceToPosition(sequenceNumber: string): number {
-    // Sequence numbers are 21-digit zero-padded strings
-    // Position is the numeric value
-    return parseInt(sequenceNumber, 10);
+    // Wire SequenceNumber is 1-indexed (stream-wide monotonic counter
+    // assigned by StreamManager.addRecord). Internal feed cursors are
+    // 0-indexed. Subtract 1 to map.
+    //
+    // Multi-shard caveat: when a stream has >1 shard, wire seqs are
+    // assigned globally but feed cursors are per-shard. The 1:1
+    // wire-seq→cursor mapping is only accurate in single-shard mode.
+    // AT/AFTER_SEQUENCE_NUMBER iterators with multi-shard streams may
+    // return imprecise positions; consumers that need exact resume
+    // should use TRIM_HORIZON or AFTER on a previously-returned record's
+    // SequenceNumber within the same shard (where positions still line
+    // up because per-shard records are still in publish order).
+    return Math.max(0, parseInt(sequenceNumber, 10) - 1);
   }
 
   // Cleanup expired iterators (optional maintenance)

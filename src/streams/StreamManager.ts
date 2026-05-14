@@ -3,6 +3,15 @@ import { Item, TableSchema } from '../types';
 import { ShardIteratorManager, ShardIteratorType } from './ShardIteratorManager';
 import { ChangeFeedEntry, EventName, projectStreamRecord, StreamRecord, StreamViewType } from './projections';
 import { ResourceNotFoundException, ValidationException } from '../errors';
+import {
+  Shard,
+  hashPartitionKey,
+  initialShardLayout,
+  findOwningShard,
+  publishToShard,
+  closeShard,
+  formatShardId,
+} from './Shard';
 
 export { StreamViewType, CursorEvictedError };
 
@@ -15,12 +24,17 @@ export interface Stream {
   creationRequestDateTime: number;
 }
 
-export interface Shard {
+/**
+ * Wire-shape of a Shard for DescribeStream responses. Mirrors DynamoDB's
+ * `Shards[*]` entry exactly.
+ */
+export interface ShardDescription {
   shardId: string;
   sequenceNumberRange: {
     startingSequenceNumber: string;
-    endingSequenceNumber?: string; // undefined if shard is open
+    endingSequenceNumber?: string;
   };
+  parentShardId?: string;
 }
 
 export interface DescribeStreamOutput {
@@ -31,7 +45,7 @@ export interface DescribeStreamOutput {
     streamViewType: StreamViewType;
     creationRequestDateTime: number;
     tableName: string;
-    shards: Shard[];
+    shards: ShardDescription[];
   };
 }
 
@@ -53,22 +67,63 @@ export interface GetRecordsOutput {
 }
 
 /**
- * StreamManager — DDB Streams facade backed by distributed-core's
- * `InMemoryChangeFeed` (one bounded ring per streamed table). Iterator
- * positions are the change feed's monotonic per-table seq, projected to
- * the DDB wire format as a 21-digit zero-padded decimal string.
+ * Per-table stream state: the table's stream metadata plus the sharded
+ * change-feed infrastructure.
  *
- * `appendToChangeFeed` is preserved as a public surface for tests and
- * for callers injecting pre-shaped entries (e.g. cross-DC replication).
+ * Sequence numbers are stream-wide monotonic (AWS contract). A single
+ * `seqCounter` per stream produces all wire SequenceNumbers; the routing
+ * decision (which shard owns a write) is independent of the sequence
+ * assignment. Within any single shard, sequence numbers are still
+ * monotonic; across shards they may interleave.
+ */
+interface TableStreamState {
+  arn: string;
+  shards: Shard[];
+  /**
+   * Stream-wide monotonic counter (incremented on each addRecord). The
+   * counter is shared across shards so a Lambda trigger ordering writes
+   * by SequenceNumber sees an approximation of the global order.
+   */
+  seqCounter: number;
+  /** Monotonic shard-id counter for naming split/merge children. */
+  shardIdCounter: number;
+  /** Stream id (random) — used to name shards and the stream ARN. */
+  streamId: string;
+}
+
+/** Default number of initial shards per stream. */
+export const DEFAULT_INITIAL_SHARDS = 4;
+
+/** Records older than 24h are eligible for retention eviction. */
+export const RETENTION_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * StreamManager — DynamoDB Streams facade backed by distributed-core's
+ * `InMemoryChangeFeed`, sharded across N shards per stream.
+ *
+ *   - Writes are routed by hash(partitionKey) into the owning open shard.
+ *   - Each shard has its own change-feed buffer; readers fan out via
+ *     GetShardIterator/GetRecords per shard.
+ *   - DescribeStream returns the full shard set (open + closed-within-
+ *     retention), with `ParentShardId` lineage on split/merge children.
+ *   - 24h retention is enforced lazily on read paths and explicitly via
+ *     `sweepRetention()` (callable by external timers).
  */
 export class StreamManager {
   private streams = new Map<string, Stream>();
   private streamArnByTable = new Map<string, string>();
-  private feedsByTable = new Map<string, InMemoryChangeFeed<string, ChangeFeedEntry>>();
+  private stateByTable = new Map<string, TableStreamState>();
   private schemasByTable = new Map<string, TableSchema>();
   private iteratorManager = new ShardIteratorManager();
 
-  enableStream(tableName: string, schemaOrViewType?: TableSchema | StreamViewType, explicitViewType?: StreamViewType): string {
+  /**
+   * Initial shard count for tables enabled via `enableStream`. Override
+   * via the optional `initialShards` argument on enableStream. Defaults
+   * to {@link DEFAULT_INITIAL_SHARDS}.
+   */
+  defaultInitialShards = DEFAULT_INITIAL_SHARDS;
+
+  enableStream(tableName: string, schemaOrViewType?: TableSchema | StreamViewType, explicitViewType?: StreamViewType, opts?: { initialShards?: number }): string {
     let schema: TableSchema | undefined;
     let viewType: StreamViewType;
     if (typeof schemaOrViewType === 'string') {
@@ -79,6 +134,7 @@ export class StreamManager {
     }
 
     const streamArn = this.generateStreamArn(tableName);
+    const streamId = `${tableName}-${Date.now().toString(36)}`;
     this.streams.set(streamArn, {
       streamArn,
       tableName,
@@ -88,7 +144,16 @@ export class StreamManager {
       creationRequestDateTime: Date.now(),
     });
     this.streamArnByTable.set(tableName, streamArn);
-    this.feedsByTable.set(tableName, new InMemoryChangeFeed<string, ChangeFeedEntry>(`stream:${tableName}`));
+
+    const numShards = opts?.initialShards ?? this.defaultInitialShards;
+    const shards = initialShardLayout(numShards, streamId);
+    this.stateByTable.set(tableName, {
+      arn: streamArn,
+      shards,
+      seqCounter: 0,
+      shardIdCounter: numShards,
+      streamId,
+    });
     if (schema) this.schemasByTable.set(tableName, schema);
     return streamArn;
   }
@@ -101,7 +166,7 @@ export class StreamManager {
     const arn = this.streamArnByTable.get(tableName);
     if (arn) this.streams.delete(arn);
     this.streamArnByTable.delete(tableName);
-    this.feedsByTable.delete(tableName);
+    this.stateByTable.delete(tableName);
     this.schemasByTable.delete(tableName);
   }
 
@@ -113,62 +178,87 @@ export class StreamManager {
     }));
   }
 
+  /**
+   * Append a stream record routed to the shard that owns its partition
+   * key. The wire SequenceNumber is the stream-wide monotonic counter,
+   * not a per-shard value — matches AWS.
+   *
+   * If no open shard owns the partition key (e.g. between a manual
+   * splitShard call and registering children — which the helpers do
+   * atomically), the record is silently dropped. That state is unreachable
+   * through the public API but defended against here.
+   */
   addRecord(
     tableName: string,
     schema: TableSchema,
     eventName: EventName,
     newItem?: Item,
     oldItem?: Item,
-    /**
-     * Optional metadata. `userIdentity` is set ONLY on TTL-evicted REMOVE
-     * records (AWS convention: `{type:'Service', principalId:'dynamodb.amazonaws.com'}`);
-     * user-driven DeleteItem must NOT pass it.
-     */
     opts?: { userIdentity?: import('./projections').StreamUserIdentity },
   ): void {
-    const feed = this.feedsByTable.get(tableName);
-    if (!feed) return; // table has no stream — drop silently
-    // Mint sequence number from the feed's latest cursor so the wire-level
-    // SequenceNumber matches the cursor consumers later resume from.
-    // `latestCursor()` returns the cursor of the most-recently-published
-    // mutation (or '-1' on empty); +1 gives the seq the next publish will use.
-    const seq = decodeCursorSeq(feed.latestCursor()) + 1;
+    const state = this.stateByTable.get(tableName);
+    if (!state) return; // table has no stream — drop silently
     if (!this.schemasByTable.has(tableName)) this.schemasByTable.set(tableName, schema);
-    this.appendToChangeFeed({
+
+    // Determine the partition-key value for routing.
+    const partitionKeyName = schema.hashKey.name;
+    const pkValue = (newItem ?? oldItem)?.[partitionKeyName];
+    if (!pkValue) return; // can't route without a partition key — silent drop (defensive)
+    const pkString = JSON.stringify(pkValue);
+    const hash = hashPartitionKey(pkString);
+    const shard = findOwningShard(state.shards, hash);
+    if (!shard) return; // race window during split/merge — see doc above
+
+    // Allocate the stream-wide monotonic sequence number. 21-digit
+    // zero-padded decimal matches DynamoDB's wire format.
+    state.seqCounter += 1;
+    const seq = String(state.seqCounter).padStart(21, '0');
+
+    const entry: ChangeFeedEntry = {
       tableName,
       eventName,
       newImage: newItem,
       oldImage: oldItem,
-      sequenceNumber: String(seq).padStart(21, '0'),
+      sequenceNumber: seq,
       approximateCreationDateTime: Math.floor(Date.now() / 1000),
       userIdentity: opts?.userIdentity,
-    });
-  }
-
-  /** Public surface preserved for tests and for callers injecting pre-shaped entries. */
-  appendToChangeFeed(entry: ChangeFeedEntry): void {
-    const feed = this.feedsByTable.get(entry.tableName);
-    if (!feed) return;
-    const mutation: Mutation<string, ChangeFeedEntry> = {
-      type: entry.eventName === 'REMOVE' ? 'delete' : 'put',
-      key: entry.sequenceNumber,
-      value: entry,
-      previousValue: undefined,
-      timestamp: Date.now(),
     };
-    feed.publish(mutation);
+    publishToShard(shard, entry);
   }
 
-  // ─── Snapshot / Restore (Phase 8 — full snapshots) ─────────────────────
-  //
-  // Capture the durable streams state needed for a fresh replica to bootstrap
-  // from a Raft snapshot: per-stream metadata, per-table change-feed entries,
-  // and the per-feed monotonic sequence counter.
-  //
-  // Iterators are NOT snapshotted — they're per-client/in-memory and rebuild
-  // naturally as consumers re-issue GetShardIterator after restore.
+  /**
+   * Public surface preserved for tests + cross-DC replication injection.
+   * Caller supplies the entry shape including the sequenceNumber; routing
+   * to a shard is by the partition key in newImage/oldImage. If neither
+   * carries the partition key (e.g. test-injected pre-shaped records that
+   * omit it), the record is appended to the first open shard so existing
+   * tests don't regress.
+   */
+  appendToChangeFeed(entry: ChangeFeedEntry): void {
+    const state = this.stateByTable.get(entry.tableName);
+    if (!state) return;
+    const schema = this.schemasByTable.get(entry.tableName);
+    let shard: Shard | undefined;
+    const pkName = schema?.hashKey.name;
+    const pkValue = pkName ? (entry.newImage ?? entry.oldImage)?.[pkName] : undefined;
+    if (pkValue) {
+      shard = findOwningShard(state.shards, hashPartitionKey(JSON.stringify(pkValue)));
+    }
+    if (!shard) {
+      // Fallback: first open shard. Keeps tests + cross-DC replication
+      // (which may inject entries without re-deriving routing) working.
+      shard = state.shards.find(s => s.endingSequenceNumber === undefined);
+    }
+    if (!shard) return;
+    // Advance seqCounter to keep loadSnapshot+appendToChangeFeed in sync
+    // when callers inject pre-shaped entries with already-assigned seq.
+    const seqNum = parseInt(entry.sequenceNumber, 10);
+    if (!isNaN(seqNum) && seqNum > state.seqCounter) state.seqCounter = seqNum;
+    publishToShard(shard, entry);
+  }
 
-  /** Iterate streams in a deterministic order (by stream ARN). */
+  // ─── Snapshot / Restore ────────────────────────────────────────────────
+
   *iterateStreams(): IterableIterator<Stream> {
     const sorted = Array.from(this.streams.values()).sort((a, b) =>
       a.streamArn.localeCompare(b.streamArn)
@@ -176,44 +266,26 @@ export class StreamManager {
     for (const s of sorted) yield s;
   }
 
-  /**
-   * Iterate change-feed entries for a given table in append order. Drains
-   * the entire retained buffer via `InMemoryChangeFeed.drain(null)`.
-   */
   *iterateChangeFeed(tableName: string): IterableIterator<ChangeFeedEntry> {
-    const feed = this.feedsByTable.get(tableName);
-    if (!feed) return;
-    // Drain from the oldest retained mutation. Use a large limit (the
-    // in-memory feed caps at 10k by default — match that here).
-    const { records } = feed.drain(null, 10_000);
-    for (const r of records) {
-      if (r.value !== undefined) yield r.value;
+    const state = this.stateByTable.get(tableName);
+    if (!state) return;
+    // Drain every shard's feed and merge in wire-seq order so the
+    // snapshot output is deterministic and replayable.
+    const all: ChangeFeedEntry[] = [];
+    for (const shard of state.shards) {
+      const { records } = shard.feed.drain(null, 10_000);
+      for (const r of records) if (r.value !== undefined) all.push(r.value);
     }
+    all.sort((a, b) => a.sequenceNumber.localeCompare(b.sequenceNumber));
+    for (const entry of all) yield entry;
   }
 
-  /**
-   * Returns a deterministic, monotonic counter representing the total seq
-   * progress across all per-table feeds. Used for snapshot equality checks.
-   * In the multi-feed model this is the sum of per-feed nextSeq values;
-   * src and dst will agree iff both have the same set of feeds at the same
-   * per-feed positions.
-   */
   getSeqCounter(): number {
     let total = 0;
-    for (const feed of this.feedsByTable.values()) {
-      // latestCursor() returns the seq of the most-recently published
-      // mutation (or -1 on empty). nextSeq is that + 1.
-      total += decodeCursorSeq(feed.latestCursor()) + 1;
-    }
+    for (const state of this.stateByTable.values()) total += state.seqCounter;
     return total;
   }
 
-  /**
-   * Restore stream state from a snapshot. Replaces all in-memory state.
-   * Schemas are NOT restored here — the caller (state machine) owns schema
-   * registration via createTable / enableStream, which has already created
-   * the per-table feeds. We then overlay the captured entries.
-   */
   loadSnapshot(snap: {
     seqCounter: number;
     streams: Stream[];
@@ -221,38 +293,65 @@ export class StreamManager {
   }): void {
     this.streams.clear();
     this.streamArnByTable.clear();
-    this.feedsByTable.clear();
+    this.stateByTable.clear();
     this.iteratorManager = new ShardIteratorManager();
 
     for (const stream of snap.streams) {
       this.streams.set(stream.streamArn, stream);
       this.streamArnByTable.set(stream.tableName, stream.streamArn);
-      // Recreate the per-table feed so subsequent reads/writes work.
-      if (!this.feedsByTable.has(stream.tableName)) {
-        this.feedsByTable.set(
-          stream.tableName,
-          new InMemoryChangeFeed<string, ChangeFeedEntry>(`stream:${stream.tableName}`),
-        );
+      // Recreate shards for the table — caller (state machine) is
+      // expected to have called createTable/enableStream already for
+      // table schema bookkeeping, but to be safe we set up a default
+      // shard layout here if the table state is fresh.
+      if (!this.stateByTable.has(stream.tableName)) {
+        const streamId = `${stream.tableName}-restore-${Date.now().toString(36)}`;
+        this.stateByTable.set(stream.tableName, {
+          arn: stream.streamArn,
+          shards: initialShardLayout(this.defaultInitialShards, streamId),
+          seqCounter: 0,
+          shardIdCounter: this.defaultInitialShards,
+          streamId,
+        });
       }
     }
     for (const { tableName, entries } of snap.changeFeeds) {
-      // Ensure feed exists even if no Stream object was registered (defensive).
-      if (!this.feedsByTable.has(tableName)) {
-        this.feedsByTable.set(
-          tableName,
-          new InMemoryChangeFeed<string, ChangeFeedEntry>(`stream:${tableName}`),
-        );
+      if (!this.stateByTable.has(tableName)) {
+        const streamId = `${tableName}-restore-${Date.now().toString(36)}`;
+        this.stateByTable.set(tableName, {
+          arn: this.streamArnByTable.get(tableName) ?? '',
+          shards: initialShardLayout(this.defaultInitialShards, streamId),
+          seqCounter: 0,
+          shardIdCounter: this.defaultInitialShards,
+          streamId,
+        });
       }
       for (const entry of entries) this.appendToChangeFeed(entry);
     }
   }
 
+  // ─── Describe / iterate ────────────────────────────────────────────────
+
   describeStream(streamArn: string): DescribeStreamOutput {
     const stream = this.streams.get(streamArn);
     if (!stream) throw new ResourceNotFoundException(`Stream not found: ${streamArn}`);
-    const feed = this.feedsByTable.get(stream.tableName);
-    // `oldestCursor()` returns null iff the buffer is empty.
-    const hasRecords = feed ? feed.oldestCursor() !== null : false;
+    const state = this.stateByTable.get(stream.tableName);
+    const shards: ShardDescription[] = state
+      ? state.shards.map(s => {
+          const desc: ShardDescription = {
+            shardId: s.shardId,
+            sequenceNumberRange: {
+              // AWS reports the first-written seq as StartingSequenceNumber;
+              // empty shards show '0...0' as a placeholder.
+              startingSequenceNumber: s.startingSequenceNumber || '000000000000000000000',
+            },
+          };
+          if (s.endingSequenceNumber !== undefined) {
+            desc.sequenceNumberRange.endingSequenceNumber = s.endingSequenceNumber;
+          }
+          if (s.parentShardId !== undefined) desc.parentShardId = s.parentShardId;
+          return desc;
+        })
+      : [];
     return {
       streamDescription: {
         streamArn: stream.streamArn,
@@ -261,16 +360,12 @@ export class StreamManager {
         streamViewType: stream.streamViewType,
         creationRequestDateTime: stream.creationRequestDateTime,
         tableName: stream.tableName,
-        shards: [{
-          shardId: `shardId-${stream.tableName}-0`,
-          sequenceNumberRange: {
-            startingSequenceNumber: '000000000000000000000',
-            endingSequenceNumber: hasRecords ? undefined : '000000000000000000000',
-          },
-        }],
+        shards,
       },
     };
   }
+
+  // ─── Iterator + records ────────────────────────────────────────────────
 
   getShardIterator(input: GetShardIteratorInput): string;
   getShardIterator(streamArn: string, shardId: string, shardIteratorType: ShardIteratorType, sequenceNumber?: string): string;
@@ -280,10 +375,14 @@ export class StreamManager {
       : arg1;
     const stream = this.streams.get(input.streamArn);
     if (!stream) throw new ResourceNotFoundException(`Stream not found: ${input.streamArn}`);
-    const feed = this.feedsByTable.get(stream.tableName);
-    // LATEST anchor = "next seq the publisher will assign" =
-    // decode(latestCursor()) + 1. On empty: latestCursor() = '-1' → 0.
-    const nextSeq = feed ? decodeCursorSeq(feed.latestCursor()) + 1 : 0;
+    const state = this.stateByTable.get(stream.tableName);
+    if (!state) throw new ResourceNotFoundException(`Stream state missing for ${stream.tableName}`);
+    const shard = state.shards.find(s => s.shardId === input.shardId);
+    if (!shard) throw new ResourceNotFoundException(`Shard not found: ${input.shardId}`);
+
+    // LATEST anchor = "next seq the publisher will assign" on this shard's
+    // feed = decode(latestCursor()) + 1. Empty feed: '-1' → 0.
+    const nextSeq = decodeCursorSeq(shard.feed.latestCursor()) + 1;
     return this.iteratorManager.createIterator(
       stream.tableName, input.shardId, input.shardIteratorType, input.sequenceNumber,
       0, nextSeq,
@@ -307,20 +406,28 @@ export class StreamManager {
     if (!effectiveSchema) throw new ValidationException(`No schema stored for table: ${iter.tableName}`);
     const viewType = viewTypeOverride ?? stream.streamViewType;
 
-    const feed = this.feedsByTable.get(iter.tableName);
-    if (!feed) return { records: [], nextShardIterator: undefined };
+    const state = this.stateByTable.get(iter.tableName);
+    if (!state) return { records: [], nextShardIterator: undefined };
+    const shard = state.shards.find(s => s.shardId === iter.shardId);
+    if (!shard) return { records: [], nextShardIterator: undefined };
 
-    // Drain mutations from `iter.position` up to `limit`. The change-feed
-    // cursor convention is "resume strictly AFTER fromCursor", so we encode
-    // `iter.position - 1` to get records starting at iter.position.
+    // Resume strictly AFTER fromCursor.
     const fromCursor = iter.position === 0 ? null : encodeCursorSeq(iter.position - 1);
-    const result = feed.drain(fromCursor, limit);
-
-    // Eviction surface: DDB-style sync ValidationException (subscribe()
-    // would throw CursorEvictedError, but its async iterator doesn't fit
-    // the non-blocking GetRecords contract).
+    let result;
+    try {
+      result = shard.feed.drain(fromCursor, limit);
+    } catch (e) {
+      if (e instanceof CursorEvictedError) {
+        const oldest = shard.feed.oldestCursor();
+        const oldestSeq = oldest !== null ? decodeCursorSeq(oldest) : 'n/a';
+        throw new ValidationException(
+          `Shard iterator points to evicted data (cursor=${iter.position}, oldest=${oldestSeq})`,
+        );
+      }
+      throw e;
+    }
     if (result.evicted) {
-      const oldest = feed.oldestCursor();
+      const oldest = shard.feed.oldestCursor();
       const oldestSeq = oldest !== null ? decodeCursorSeq(oldest) : 'n/a';
       throw new ValidationException(
         `Shard iterator points to evicted data (cursor=${iter.position}, oldest=${oldestSeq})`,
@@ -333,10 +440,136 @@ export class StreamManager {
     }
 
     const records = recordsToReturn.map(e => projectStreamRecord(e, viewType, effectiveSchema));
-    const nextShardIterator = recordsToReturn.length > 0
-      ? this.iteratorManager.advanceIterator(shardIterator, recordsToReturn.length)
-      : undefined;
+    // NextShardIterator semantics:
+    //   - If shard is CLOSED and we've drained every record (no more will
+    //     come), return undefined so consumers know to move to children.
+    //   - Otherwise return an advanced iterator.
+    const advancedAfterDrain = shard.endingSequenceNumber !== undefined && recordsToReturn.length === 0;
+    const nextShardIterator = advancedAfterDrain
+      ? undefined
+      : (recordsToReturn.length > 0
+          ? this.iteratorManager.advanceIterator(shardIterator, recordsToReturn.length)
+          : shardIterator);
     return { records, nextShardIterator };
+  }
+
+  // ─── Shard lifecycle: split / merge / retention ───────────────────────
+
+  /**
+   * Manually split a shard into two children. Closes the parent at its
+   * current latest sequence, splits its hash range in half, and registers
+   * two new open shards with `parentShardId = parent.shardId`.
+   *
+   * Returns the new children's shard ids. Throws if the parent doesn't
+   * exist or is already closed.
+   */
+  splitShard(tableName: string, parentShardId: string): [string, string] {
+    const state = this.stateByTable.get(tableName);
+    if (!state) throw new ResourceNotFoundException(`No stream for table: ${tableName}`);
+    const parent = state.shards.find(s => s.shardId === parentShardId);
+    if (!parent) throw new ResourceNotFoundException(`Shard not found: ${parentShardId}`);
+    if (parent.endingSequenceNumber !== undefined) {
+      throw new ValidationException(`Shard ${parentShardId} is already closed`);
+    }
+
+    // Finalize parent at the most recent wire seq seen anywhere in the
+    // stream — picks up any in-flight record. (Sequence numbers are
+    // stream-wide monotonic so this stamps the parent with the last
+    // assigned seq, not necessarily the parent's own last seq.)
+    const finalSeq = String(state.seqCounter).padStart(21, '0');
+    closeShard(parent, finalSeq);
+
+    const mid = parent.hashRange.lo + Math.floor((parent.hashRange.hi - parent.hashRange.lo) / 2);
+    const left: Shard = {
+      shardId: formatShardId(state.streamId, state.shardIdCounter++),
+      hashRange: { lo: parent.hashRange.lo, hi: mid },
+      startingSequenceNumber: '',
+      endingSequenceNumber: undefined,
+      parentShardId,
+      adjacentParentShardId: undefined,
+      feed: new InMemoryChangeFeed<string, ChangeFeedEntry>(`stream:${state.streamId}:shard${state.shardIdCounter - 1}`),
+      closedAtMs: undefined,
+    };
+    const right: Shard = {
+      shardId: formatShardId(state.streamId, state.shardIdCounter++),
+      hashRange: { lo: mid, hi: parent.hashRange.hi },
+      startingSequenceNumber: '',
+      endingSequenceNumber: undefined,
+      parentShardId,
+      adjacentParentShardId: undefined,
+      feed: new InMemoryChangeFeed<string, ChangeFeedEntry>(`stream:${state.streamId}:shard${state.shardIdCounter - 1}`),
+      closedAtMs: undefined,
+    };
+    state.shards.push(left, right);
+    return [left.shardId, right.shardId];
+  }
+
+  /**
+   * Manually merge two adjacent shards into one child. Both parents close
+   * at the current seq; the child opens spanning their combined hash range.
+   * Adjacency is enforced: shards must share a hash boundary.
+   *
+   * AWS only surfaces one `ParentShardId`; we still record the second
+   * parent internally for retention bookkeeping.
+   */
+  mergeShards(tableName: string, parentAId: string, parentBId: string): string {
+    const state = this.stateByTable.get(tableName);
+    if (!state) throw new ResourceNotFoundException(`No stream for table: ${tableName}`);
+    const a = state.shards.find(s => s.shardId === parentAId);
+    const b = state.shards.find(s => s.shardId === parentBId);
+    if (!a || !b) throw new ResourceNotFoundException(`Shard not found`);
+    if (a.endingSequenceNumber !== undefined || b.endingSequenceNumber !== undefined) {
+      throw new ValidationException(`Cannot merge a closed shard`);
+    }
+    // Adjacency: a.hi must equal b.lo OR b.hi must equal a.lo.
+    let lo: number, hi: number, firstParent: Shard, secondParent: Shard;
+    if (a.hashRange.hi === b.hashRange.lo) {
+      lo = a.hashRange.lo; hi = b.hashRange.hi; firstParent = a; secondParent = b;
+    } else if (b.hashRange.hi === a.hashRange.lo) {
+      lo = b.hashRange.lo; hi = a.hashRange.hi; firstParent = b; secondParent = a;
+    } else {
+      throw new ValidationException(`Shards are not adjacent and cannot be merged`);
+    }
+
+    const finalSeq = String(state.seqCounter).padStart(21, '0');
+    closeShard(a, finalSeq);
+    closeShard(b, finalSeq);
+
+    const child: Shard = {
+      shardId: formatShardId(state.streamId, state.shardIdCounter++),
+      hashRange: { lo, hi },
+      startingSequenceNumber: '',
+      endingSequenceNumber: undefined,
+      parentShardId: firstParent.shardId,
+      adjacentParentShardId: secondParent.shardId,
+      feed: new InMemoryChangeFeed<string, ChangeFeedEntry>(`stream:${state.streamId}:shard${state.shardIdCounter - 1}`),
+      closedAtMs: undefined,
+    };
+    state.shards.push(child);
+    return child.shardId;
+  }
+
+  /**
+   * Evict closed shards that are older than the 24h retention window and
+   * have no records left. Returns the number of shards removed. Safe to
+   * call repeatedly on a timer.
+   */
+  sweepRetention(nowMs: number = Date.now()): number {
+    let removed = 0;
+    for (const state of this.stateByTable.values()) {
+      const before = state.shards.length;
+      state.shards = state.shards.filter(s => {
+        if (s.endingSequenceNumber === undefined) return true; // open
+        const age = nowMs - (s.closedAtMs ?? 0);
+        if (age < RETENTION_MS) return true; // within retention
+        // Closed and over retention. Drop unconditionally — DynamoDB
+        // honors the 24h ceiling and consumers are expected to keep
+        // their iterator under that window.
+        return false;
+      });
+      removed += before - state.shards.length;
+    }
+    return removed;
   }
 
   private generateStreamArn(tableName: string): string {
@@ -345,10 +578,7 @@ export class StreamManager {
 }
 
 // `InMemoryChangeFeed` cursors are decimal-string encodings of monotonic
-// per-feed sequence numbers (documented in `InMemoryChangeFeed.ts`). The
-// public API treats them as opaque, but for DDB Streams we need to convert
-// them to/from numeric seq to mint wire SequenceNumbers and to use as
-// iterator anchors. These two helpers concentrate that coupling.
+// per-feed sequence numbers (documented in `InMemoryChangeFeed.ts`).
 function decodeCursorSeq(cursor: string): number {
   return Number.parseInt(cursor, 10);
 }

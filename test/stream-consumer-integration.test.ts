@@ -14,12 +14,15 @@ describe('Stream Consumer Integration (crash recovery)', () => {
     // Enable stream
     const streamArn = manager.enableStream('events', 'NEW_IMAGE');
 
-    // Populate stream with 20 events (sequence numbers 0-19 matching array positions)
-    for (let i = 0; i < 20; i++) {
+    // Populate stream with 20 events. Wire sequence numbers are 1-indexed
+    // (matches the AWS convention + StreamManager.addRecord's stream-wide
+    // monotonic counter that starts at 1). The internal feed cursor for
+    // the i-th publish is still i-1 — sequenceToPosition handles the offset.
+    for (let i = 1; i <= 20; i++) {
       manager.appendToChangeFeed({
         tableName: 'events',
         eventName: 'INSERT',
-        newImage: { eventId: { S: `event-${i}` }, data: { S: `data-${i}` } },
+        newImage: { eventId: { S: `event-${i - 1}` }, data: { S: `data-${i - 1}` } },
         sequenceNumber: String(i).padStart(21, '0'),
         approximateCreationDateTime: 1746489600 + i,
       });
@@ -51,7 +54,7 @@ describe('Stream Consumer Integration (crash recovery)', () => {
       'event-0', 'event-1', 'event-2', 'event-3', 'event-4',
       'event-5', 'event-6', 'event-7', 'event-8', 'event-9',
     ]);
-    expect(checkpoint).toBe('000000000000000000009');
+    expect(checkpoint).toBe('000000000000000000010');
 
     // CRASH! Consumer stops here (doesn't process batch2)
 
@@ -82,7 +85,7 @@ describe('Stream Consumer Integration (crash recovery)', () => {
     ]);
 
     // Verify checkpoint is at last record
-    expect(checkpoint).toBe('000000000000000000019');
+    expect(checkpoint).toBe('000000000000000000020');
   });
 
   it('deduplicates on replay', async () => {

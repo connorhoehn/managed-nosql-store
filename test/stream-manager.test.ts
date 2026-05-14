@@ -32,7 +32,8 @@ describe('StreamManager', () => {
       expect(desc.streamDescription.tableName).toBe('test-table');
       expect(desc.streamDescription.streamStatus).toBe('ENABLED');
       expect(desc.streamDescription.streamViewType).toBe('NEW_IMAGE');
-      expect(desc.streamDescription.shards).toHaveLength(1);
+      // Multi-shard default: 4 shards per table-stream.
+      expect(desc.streamDescription.shards).toHaveLength(4);
       expect(desc.streamDescription.shards[0].shardId).toContain('shardId-test-table');
     });
 
@@ -97,7 +98,10 @@ describe('StreamManager', () => {
 
       const result = manager.getRecords({ shardIterator: iteratorId }, schema);
       expect(result.records).toHaveLength(0);
-      expect(result.nextShardIterator).toBeUndefined();
+      // AWS-correct: an OPEN shard with no records returns an iterator
+      // (so consumers can poll). Only CLOSED-and-drained shards return
+      // undefined ("end of shard, move to children").
+      expect(result.nextShardIterator).toBeDefined();
     });
 
     it('returns records from change feed', () => {
@@ -240,9 +244,14 @@ describe('StreamManager', () => {
         shardIteratorType: 'TRIM_HORIZON',
       });
 
+      // AWS-correct: drain by iterating until records.length === 0 (open
+      // shard returns the iterator even with no records so consumers can
+      // poll for new data). The old "iteratorId becomes undefined when
+      // empty" pattern produces an infinite poll loop on open shards.
       const allRecords = [];
       while (iteratorId) {
         const result = manager.getRecords({ shardIterator: iteratorId, limit: 10 }, schema);
+        if (result.records.length === 0) break;
         allRecords.push(...result.records);
         iteratorId = result.nextShardIterator;
       }

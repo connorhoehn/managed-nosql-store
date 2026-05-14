@@ -17,6 +17,10 @@ let store: ItemStore;
 
 beforeEach(() => {
   store = new ItemStore();
+  // Single-shard mode: these stress tests pre-date the multi-shard
+  // refactor (Fix 3) and assume all events land on a single shard for
+  // ordering. Multi-shard semantics get their own test file.
+  store.streams.defaultInitialShards = 1;
 });
 
 function getStreamArn(tableName: string): string {
@@ -25,10 +29,13 @@ function getStreamArn(tableName: string): string {
   return arn;
 }
 
+function firstShardId(tableName: string): string {
+  return store.streams.describeStream(getStreamArn(tableName)).streamDescription.shards[0].shardId;
+}
+
 function getAllRecords(tableName: string) {
   const arn = getStreamArn(tableName);
-  const shardId = `shardId-${tableName}-0`;
-  const iter = store.streams.getShardIterator(arn, shardId, 'TRIM_HORIZON');
+  const iter = store.streams.getShardIterator(arn, firstShardId(tableName), 'TRIM_HORIZON');
   const { records } = store.streams.getRecords(iter, 'NEW_AND_OLD_IMAGES');
   return records;
 }
@@ -521,7 +528,7 @@ describe('Stream view type projections under load', () => {
 
   it('KEYS_ONLY view returns only keys', () => {
     const arn = getStreamArn('view-test');
-    const iter = store.streams.getShardIterator(arn, 'shardId-view-test-0', 'TRIM_HORIZON');
+    const iter = store.streams.getShardIterator(arn, firstShardId('view-test'), 'TRIM_HORIZON');
     const { records } = store.streams.getRecords(iter, 'KEYS_ONLY');
 
     expect(records).toHaveLength(100);
@@ -534,7 +541,7 @@ describe('Stream view type projections under load', () => {
 
   it('NEW_IMAGE view returns new image only', () => {
     const arn = getStreamArn('view-test');
-    const iter = store.streams.getShardIterator(arn, 'shardId-view-test-0', 'TRIM_HORIZON');
+    const iter = store.streams.getShardIterator(arn, firstShardId('view-test'), 'TRIM_HORIZON');
     const { records } = store.streams.getRecords(iter, 'NEW_IMAGE');
 
     for (const r of records) {
@@ -547,7 +554,7 @@ describe('Stream view type projections under load', () => {
 
   it('OLD_IMAGE view returns old image only', () => {
     const arn = getStreamArn('view-test');
-    const iter = store.streams.getShardIterator(arn, 'shardId-view-test-0', 'TRIM_HORIZON');
+    const iter = store.streams.getShardIterator(arn, firstShardId('view-test'), 'TRIM_HORIZON');
     const { records } = store.streams.getRecords(iter, 'OLD_IMAGE');
 
     for (const r of records) {
@@ -577,7 +584,7 @@ describe('Stream pagination with getRecords limit', () => {
 
   it('paginating through 500 records in batches of 50', () => {
     const arn = getStreamArn('stream-page');
-    let iter: string | undefined = store.streams.getShardIterator(arn, 'shardId-stream-page-0', 'TRIM_HORIZON');
+    let iter: string | undefined = store.streams.getShardIterator(arn, firstShardId('stream-page'), 'TRIM_HORIZON');
     let totalRecords = 0;
     let pages = 0;
 
@@ -594,7 +601,7 @@ describe('Stream pagination with getRecords limit', () => {
 
   it('sequence numbers across pages are monotonically increasing', () => {
     const arn = getStreamArn('stream-page');
-    let iter: string | undefined = store.streams.getShardIterator(arn, 'shardId-stream-page-0', 'TRIM_HORIZON');
+    let iter: string | undefined = store.streams.getShardIterator(arn, firstShardId('stream-page'), 'TRIM_HORIZON');
     let lastSeq = BigInt(-1);
     let pages = 0;
 

@@ -31,6 +31,10 @@ let sweeper: TTLSweeper;
 
 beforeEach(async () => {
   store = new ItemStore();
+  // Single-shard mode for this parity test — items must all land on the
+  // same shard so a single TRIM_HORIZON drain enumerates every record.
+  // Multi-shard semantics are covered in test/streams-multishard.test.ts.
+  store.streams.defaultInitialShards = 1;
   await createTable(store, {
     tableName: 'sessions',
     hashKey: { name: 'sessionId', type: 'S' },

@@ -58,7 +58,9 @@ describe('ShardIteratorManager', () => {
 
       const iter = manager.getIterator(iteratorId);
       expect(iter).toBeDefined();
-      expect(iter!.position).toBe(42);
+      // Wire seqs are 1-indexed; internal cursor is 0-indexed.
+      // AT seq 42 → cursor 41 (the 42nd record).
+      expect(iter!.position).toBe(41);
     });
 
     it('throws when sequenceNumber missing', () => {
@@ -81,7 +83,8 @@ describe('ShardIteratorManager', () => {
 
       const iter = manager.getIterator(iteratorId);
       expect(iter).toBeDefined();
-      expect(iter!.position).toBe(43); // After 42
+      // AFTER seq 42 → cursor 42 (the 43rd record).
+      expect(iter!.position).toBe(42);
     });
 
     it('throws when sequenceNumber missing', () => {
@@ -233,12 +236,13 @@ describe('ShardIteratorManager', () => {
       );
 
       const resumed = manager.getIterator(iter);
-      expect(resumed!.position).toBe(501); // After 500
+      // Wire seq 500 → cursor 499. AFTER → cursor 500.
+      expect(resumed!.position).toBe(500);
 
-      // Continue reading from 501
+      // Continue reading from cursor 500 (the 501st record).
       const next = manager.advanceIterator(iter, 50);
       const after50 = manager.getIterator(next!);
-      expect(after50!.position).toBe(551);
+      expect(after50!.position).toBe(550);
     });
   });
 });

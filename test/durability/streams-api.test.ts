@@ -42,14 +42,34 @@ function makeStore(): { store: ItemStore; streamArn: string } {
   return { store, streamArn };
 }
 
+function makeSingleShardStore(): { store: ItemStore; streamArn: string } {
+  const store = new ItemStore();
+  // Single-shard mode for these durability tests — they pre-date multi-shard
+  // and hardcode a single shardId; new multi-shard tests live in
+  // test/streams-multishard.test.ts.
+  store.streams.defaultInitialShards = 1;
+  store.createTable({
+    tableName: TABLE,
+    hashKey: { name: 'id', type: 'S' },
+    sortKey: { name: 'timestamp', type: 'N' },
+    streamEnabled: true,
+    streamViewType: 'NEW_AND_OLD_IMAGES',
+  });
+  const streamArn = store.streams.getStreamArn(TABLE);
+  if (!streamArn) throw new Error('stream not enabled');
+  return { store, streamArn };
+}
+
 describe('DynamoDB Streams API (C2)', () => {
   let store: ItemStore;
   let streamArn: string;
   let shardId: string;
 
   beforeEach(() => {
-    ({ store, streamArn } = makeStore());
-    shardId = `shardId-${TABLE}-0`;
+    ({ store, streamArn } = makeSingleShardStore());
+    // Resolve the actual shardId rather than hardcoding it — the multi-
+    // shard refactor (Fix 3) uses a per-stream id in the shard name.
+    shardId = store.streams.describeStream(streamArn).streamDescription.shards[0].shardId;
   });
 
   afterEach(() => {

@@ -340,20 +340,23 @@ describe('MultiNodeCluster - Replication Correctness', () => {
         const desc = node.store.streams.describeStream(streamArn);
         expect(desc.streamDescription.shards.length).toBeGreaterThan(0);
 
-        const shardId = desc.streamDescription.shards[0].shardId;
-        const iteratorId = node.store.streams.getShardIterator({
-          streamArn,
-          shardId,
-          shardIteratorType: 'TRIM_HORIZON',
-        });
-
-        const { records } = node.store.streams.getRecords(
-          iteratorId,
-          'NEW_AND_OLD_IMAGES',
-          100,
-        );
-        expect(records.length).toBeGreaterThan(0);
-        expect(records[0].eventName).toBe('INSERT');
+        // Fan out across all shards (multi-shard streams since Fix 3).
+        const allRecords: Array<{ eventName: string }> = [];
+        for (const shard of desc.streamDescription.shards) {
+          const iteratorId = node.store.streams.getShardIterator({
+            streamArn,
+            shardId: shard.shardId,
+            shardIteratorType: 'TRIM_HORIZON',
+          });
+          const { records } = node.store.streams.getRecords(
+            iteratorId,
+            'NEW_AND_OLD_IMAGES',
+            100,
+          );
+          allRecords.push(...records);
+        }
+        expect(allRecords.length).toBeGreaterThan(0);
+        expect(allRecords[0].eventName).toBe('INSERT');
       }
     });
 
@@ -373,21 +376,25 @@ describe('MultiNodeCluster - Replication Correctness', () => {
         const streams = node.store.streams.listStreams();
         const streamArn = streams[0].streamArn;
         const desc = node.store.streams.describeStream(streamArn);
-        const shardId = desc.streamDescription.shards[0].shardId;
-        const iteratorId = node.store.streams.getShardIterator({
-          streamArn,
-          shardId,
-          shardIteratorType: 'TRIM_HORIZON',
-        });
-
-        const { records } = node.store.streams.getRecords(
-          iteratorId,
-          'NEW_AND_OLD_IMAGES',
-          100,
-        );
-        expect(records.length).toBe(2);
-        expect(records[0].eventName).toBe('INSERT');
-        expect(records[1].eventName).toBe('MODIFY');
+        // Same partition key → same shard. Find the one with the records.
+        const allRecords: Array<{ eventName: string; dynamodb: { SequenceNumber: string } }> = [];
+        for (const shard of desc.streamDescription.shards) {
+          const iteratorId = node.store.streams.getShardIterator({
+            streamArn,
+            shardId: shard.shardId,
+            shardIteratorType: 'TRIM_HORIZON',
+          });
+          const { records } = node.store.streams.getRecords(
+            iteratorId,
+            'NEW_AND_OLD_IMAGES',
+            100,
+          );
+          allRecords.push(...records);
+        }
+        allRecords.sort((a, b) => a.dynamodb.SequenceNumber.localeCompare(b.dynamodb.SequenceNumber));
+        expect(allRecords.length).toBe(2);
+        expect(allRecords[0].eventName).toBe('INSERT');
+        expect(allRecords[1].eventName).toBe('MODIFY');
       }
     });
 
@@ -405,18 +412,21 @@ describe('MultiNodeCluster - Replication Correctness', () => {
         const streams = node.store.streams.listStreams();
         const streamArn = streams[0].streamArn;
         const desc = node.store.streams.describeStream(streamArn);
-        const shardId = desc.streamDescription.shards[0].shardId;
-        const iteratorId = node.store.streams.getShardIterator({
-          streamArn,
-          shardId,
-          shardIteratorType: 'TRIM_HORIZON',
-        });
-        const { records } = node.store.streams.getRecords(
-          iteratorId,
-          'NEW_AND_OLD_IMAGES',
-          1000,
-        );
-        recordCounts.push(records.length);
+        let total = 0;
+        for (const shard of desc.streamDescription.shards) {
+          const iteratorId = node.store.streams.getShardIterator({
+            streamArn,
+            shardId: shard.shardId,
+            shardIteratorType: 'TRIM_HORIZON',
+          });
+          const { records } = node.store.streams.getRecords(
+            iteratorId,
+            'NEW_AND_OLD_IMAGES',
+            1000,
+          );
+          total += records.length;
+        }
+        recordCounts.push(total);
       }
 
       // All nodes should have same number of stream records

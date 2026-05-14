@@ -59,6 +59,9 @@ let sweeper: TTLSweeper | null;
 
 beforeEach(async () => {
   store = new ItemStore();
+  // Single-shard stream so the existing chaos drainer (one iterator) sees
+  // every record. Multi-shard semantics covered in streams-multishard.
+  store.streams.defaultInitialShards = 1;
   sweeper = null;
   await createTable(store, {
     tableName: TABLE,
@@ -128,7 +131,8 @@ describe('Combined chaos: GSI + TTL + Streams + Backpressure under heavy concurr
       // Stream consumer iterator — start at TRIM_HORIZON so we get every record.
       const streamArn = store.streams.getStreamArn(TABLE);
       expect(streamArn).toBeDefined();
-      const shardId = `shardId-${TABLE}-0`;
+      // Single-shard mode: resolve the actual shard id at runtime.
+      const shardId = store.streams.describeStream(streamArn!).streamDescription.shards[0].shardId;
       let consumerIter = store.streams.getShardIterator(
         streamArn!,
         shardId,

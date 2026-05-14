@@ -1009,19 +1009,25 @@ describe('Streams — response shapes', () => {
   it('GetRecords returns Records array with proper shape', async () => {
     expect(streamArn).toBeDefined();
     const desc = await rawRequest('DescribeStream', { StreamArn: streamArn });
-    const shardId = desc.body.StreamDescription.Shards[0].ShardId;
-    const iterRes = await rawRequest('GetShardIterator', {
-      StreamArn: streamArn,
-      ShardId: shardId,
-      ShardIteratorType: 'TRIM_HORIZON',
-    });
-    const res = await rawRequest('GetRecords', { ShardIterator: iterRes.body.ShardIterator });
-    expect(res.status).toBe(200);
-    expect(res.body).toHaveProperty('Records');
-    expect(Array.isArray(res.body.Records)).toBe(true);
-    // Should have at least 1 record from our PutItem
-    expect(res.body.Records.length).toBeGreaterThanOrEqual(1);
-    const record = res.body.Records[0];
+    // Multi-shard streams (Fix 3): the PutItem record could land on any
+    // shard based on its partition-key hash. Fan out across all shards
+    // and pick whichever returned records.
+    const shards: Array<{ ShardId: string }> = desc.body.StreamDescription.Shards;
+    let allRecords: Array<{ eventID: string; eventName: string; dynamodb: object }> = [];
+    for (const shard of shards) {
+      const iterRes = await rawRequest('GetShardIterator', {
+        StreamArn: streamArn,
+        ShardId: shard.ShardId,
+        ShardIteratorType: 'TRIM_HORIZON',
+      });
+      const res = await rawRequest('GetRecords', { ShardIterator: iterRes.body.ShardIterator });
+      expect(res.status).toBe(200);
+      expect(res.body).toHaveProperty('Records');
+      expect(Array.isArray(res.body.Records)).toBe(true);
+      allRecords = allRecords.concat(res.body.Records);
+    }
+    expect(allRecords.length).toBeGreaterThanOrEqual(1);
+    const record = allRecords[0];
     expect(record).toHaveProperty('eventID');
     expect(record).toHaveProperty('eventName');
     expect(record).toHaveProperty('dynamodb');
