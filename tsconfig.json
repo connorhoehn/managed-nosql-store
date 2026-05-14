@@ -1,8 +1,8 @@
 {
   "compilerOptions": {
     "target": "ES2020",
-    "module": "commonjs",
-    "moduleResolution": "node",
+    "module": "node16",
+    "moduleResolution": "node16",
     "lib": ["ES2020"],
     "outDir": "dist",
     "rootDir": "src",
@@ -12,12 +12,7 @@
     "declaration": true,
     "declarationMap": true,
     "sourceMap": true,
-    "skipLibCheck": true,
-    "paths": {
-      "distributed-core/cluster": ["./node_modules/distributed-core/dist/cluster/index.d.ts"],
-      "distributed-core/crdt": ["./node_modules/distributed-core/dist/crdt/index.d.ts"],
-      "distributed-core/persistence": ["./node_modules/distributed-core/dist/persistence/index.d.ts"]
-    }
+    "skipLibCheck": true
   },
   "include": ["src"],
   "exclude": ["node_modules", "dist"]

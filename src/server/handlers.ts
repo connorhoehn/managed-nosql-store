@@ -1351,7 +1351,7 @@ async function handleUpdateTable(store: ItemStore, body: Record<string, unknown>
       throw new ValidationException('Global Tables not enabled on this server');
     }
     const registry = ctx.globalTablesRegistry;
-    const { createGlobalTable: createGT } = await import('../operations/global-tables');
+    const { createGlobalTable: createGT } = await import('../operations/global-tables.js');
     for (const u of b.ReplicaUpdates as Array<Record<string, unknown>>) {
       if (u.Create && typeof u.Create === 'object') {
         const create = u.Create as { RegionName?: unknown };
@@ -1617,37 +1617,37 @@ function requireGlobalTablesRegistry(ctx: DispatchContext | undefined): import('
 
 async function handleCreateGlobalTable(_store: ItemStore, body: Record<string, unknown>, _cap?: CapacityManager, ctx?: DispatchContext): Promise<object> {
   const reg = requireGlobalTablesRegistry(ctx);
-  const { createGlobalTable } = await import('../operations/global-tables');
+  const { createGlobalTable } = await import('../operations/global-tables.js');
   return createGlobalTable(reg, body);
 }
 
 async function handleUpdateGlobalTable(_store: ItemStore, body: Record<string, unknown>, _cap?: CapacityManager, ctx?: DispatchContext): Promise<object> {
   const reg = requireGlobalTablesRegistry(ctx);
-  const { updateGlobalTable } = await import('../operations/global-tables');
+  const { updateGlobalTable } = await import('../operations/global-tables.js');
   return updateGlobalTable(reg, body);
 }
 
 async function handleDescribeGlobalTable(_store: ItemStore, body: Record<string, unknown>, _cap?: CapacityManager, ctx?: DispatchContext): Promise<object> {
   const reg = requireGlobalTablesRegistry(ctx);
-  const { describeGlobalTable } = await import('../operations/global-tables');
+  const { describeGlobalTable } = await import('../operations/global-tables.js');
   return describeGlobalTable(reg, body);
 }
 
 async function handleListGlobalTables(_store: ItemStore, body: Record<string, unknown>, _cap?: CapacityManager, ctx?: DispatchContext): Promise<object> {
   const reg = requireGlobalTablesRegistry(ctx);
-  const { listGlobalTables } = await import('../operations/global-tables');
+  const { listGlobalTables } = await import('../operations/global-tables.js');
   return listGlobalTables(reg, body);
 }
 
 async function handleDescribeGlobalTableSettings(store: ItemStore, body: Record<string, unknown>, _cap?: CapacityManager, ctx?: DispatchContext): Promise<object> {
   const reg = requireGlobalTablesRegistry(ctx);
-  const { describeGlobalTableSettings } = await import('../operations/global-tables');
+  const { describeGlobalTableSettings } = await import('../operations/global-tables.js');
   return describeGlobalTableSettings(reg, body, store);
 }
 
 async function handleUpdateGlobalTableSettings(store: ItemStore, body: Record<string, unknown>, _cap?: CapacityManager, ctx?: DispatchContext): Promise<object> {
   const reg = requireGlobalTablesRegistry(ctx);
-  const { updateGlobalTableSettings } = await import('../operations/global-tables');
+  const { updateGlobalTableSettings } = await import('../operations/global-tables.js');
   return updateGlobalTableSettings(reg, body, store);
 }
 
@@ -1662,49 +1662,49 @@ function requireBackupsRegistry(ctx: DispatchContext | undefined): import('../ba
 
 async function handleCreateBackup(_store: ItemStore, body: Record<string, unknown>, _cap?: CapacityManager, ctx?: DispatchContext): Promise<object> {
   const reg = requireBackupsRegistry(ctx);
-  const { createBackup } = await import('../operations/backups');
+  const { createBackup } = await import('../operations/backups.js');
   return createBackup(reg, body);
 }
 
 async function handleDeleteBackup(_store: ItemStore, body: Record<string, unknown>, _cap?: CapacityManager, ctx?: DispatchContext): Promise<object> {
   const reg = requireBackupsRegistry(ctx);
-  const { deleteBackup } = await import('../operations/backups');
+  const { deleteBackup } = await import('../operations/backups.js');
   return deleteBackup(reg, body);
 }
 
 async function handleDescribeBackup(_store: ItemStore, body: Record<string, unknown>, _cap?: CapacityManager, ctx?: DispatchContext): Promise<object> {
   const reg = requireBackupsRegistry(ctx);
-  const { describeBackup } = await import('../operations/backups');
+  const { describeBackup } = await import('../operations/backups.js');
   return describeBackup(reg, body);
 }
 
 async function handleListBackups(_store: ItemStore, body: Record<string, unknown>, _cap?: CapacityManager, ctx?: DispatchContext): Promise<object> {
   const reg = requireBackupsRegistry(ctx);
-  const { listBackups } = await import('../operations/backups');
+  const { listBackups } = await import('../operations/backups.js');
   return listBackups(reg, body);
 }
 
 async function handleRestoreTableFromBackup(_store: ItemStore, body: Record<string, unknown>, _cap?: CapacityManager, ctx?: DispatchContext): Promise<object> {
   const reg = requireBackupsRegistry(ctx);
-  const { restoreTableFromBackup } = await import('../operations/backups');
+  const { restoreTableFromBackup } = await import('../operations/backups.js');
   return restoreTableFromBackup(reg, body);
 }
 
 async function handleDescribeContinuousBackups(_store: ItemStore, body: Record<string, unknown>, _cap?: CapacityManager, ctx?: DispatchContext): Promise<object> {
   const reg = requireBackupsRegistry(ctx);
-  const { describeContinuousBackups } = await import('../operations/backups');
+  const { describeContinuousBackups } = await import('../operations/backups.js');
   return describeContinuousBackups(reg, body);
 }
 
 async function handleUpdateContinuousBackups(_store: ItemStore, body: Record<string, unknown>, _cap?: CapacityManager, ctx?: DispatchContext): Promise<object> {
   const reg = requireBackupsRegistry(ctx);
-  const { updateContinuousBackups } = await import('../operations/backups');
+  const { updateContinuousBackups } = await import('../operations/backups.js');
   return updateContinuousBackups(reg, body);
 }
 
 async function handleRestoreTableToPointInTime(_store: ItemStore, body: Record<string, unknown>, _cap?: CapacityManager, ctx?: DispatchContext): Promise<object> {
   const reg = requireBackupsRegistry(ctx);
-  const { restoreTableToPointInTime } = await import('../operations/backups');
+  const { restoreTableToPointInTime } = await import('../operations/backups.js');
   return restoreTableToPointInTime(reg, body);
 }
 

@@ -94,9 +94,9 @@ async function main() {
 
   if (nodeId) {
     // ─── Clustered mode: Raft consensus ───────────────────────────────────
-    const { RaftClusterServer } = await import('./cluster/raft/RaftClusterServer');
-    const { SnapshotManager } = await import('./backup/SnapshotManager');
-    const { BackupsRegistry } = await import('./backup/BackupsRegistry');
+    const { RaftClusterServer } = await import('./cluster/raft/RaftClusterServer.js');
+    const { SnapshotManager } = await import('./backup/SnapshotManager.js');
+    const { BackupsRegistry } = await import('./backup/BackupsRegistry.js');
 
     const peersRaw = process.env['CLUSTER_NODES'] ?? '';
     const peers = peersRaw.split(',').map(s => s.trim()).filter(Boolean);
@@ -143,8 +143,8 @@ async function main() {
     process.on('SIGINT', gracefulShutdown);
   } else {
     // ─── Standalone mode: single-node, no replication ─────────────────────
-    const { SnapshotManager } = await import('./backup/SnapshotManager');
-    const { BackupsRegistry } = await import('./backup/BackupsRegistry');
+    const { SnapshotManager } = await import('./backup/SnapshotManager.js');
+    const { BackupsRegistry } = await import('./backup/BackupsRegistry.js');
 
     const server = new HttpServer(undefined, { port, host });
 
