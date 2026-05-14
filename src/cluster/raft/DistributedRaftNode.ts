@@ -31,8 +31,10 @@ import type {
 } from 'distributed-core';
 import { DynamoStateMachine, DynamoCommand, DynamoCommandResult } from './DynamoStateMachine';
 import { ItemStore } from '../../store/ItemStore';
-import type { Item, Key } from '../../types';
+import type { Item, Key, AttributeValue } from '../../types';
 import type { CreateTableInput } from '../../operations/create-table';
+import type { UpdateItemOutput } from '../../operations/update-item';
+import type { TransactWriteRequest } from '../../operations/transact';
 
 export interface DistributedRaftNodeConfig {
   /** Unique node identifier (e.g., 'node-0'). */
@@ -293,6 +295,68 @@ export class DistributedRaftNode {
     return (result as DynamoCommandResult | null)?.type === 'delete'
       ? (result as any).previousItem
       : undefined;
+  }
+
+  /**
+   * Update an item via Raft consensus (linearizable write).
+   *
+   * Proposes an `update-item` command through the Raft log. Every node's
+   * apply phase runs the same update expression against its local
+   * (Raft-converged) state. The leader's apply result (including Attributes
+   * for ReturnValues) is returned to the caller.
+   */
+  async updateItem(input: {
+    tableName: string;
+    key: Key;
+    updateExpression: string;
+    conditionExpression?: string;
+    expressionAttributeNames?: Record<string, string>;
+    expressionAttributeValues?: Record<string, AttributeValue>;
+    returnValues?: 'NONE' | 'ALL_OLD' | 'ALL_NEW' | 'UPDATED_OLD' | 'UPDATED_NEW';
+    returnValuesOnConditionCheckFailure?: 'NONE' | 'ALL_OLD';
+  }): Promise<UpdateItemOutput> {
+    this.requireStarted();
+    const command: DynamoCommand = {
+      type: 'update-item',
+      tableName: input.tableName,
+      key: input.key,
+      updateExpression: input.updateExpression,
+      conditionExpression: input.conditionExpression,
+      expressionAttributeNames: input.expressionAttributeNames,
+      expressionAttributeValues: input.expressionAttributeValues,
+      returnValues: input.returnValues,
+      returnValuesOnConditionCheckFailure: input.returnValuesOnConditionCheckFailure,
+    };
+    const result = await this.propose(command);
+    const r = result as DynamoCommandResult | null;
+    if (r?.type === 'update-item') {
+      if (r.error) throw r.error;
+      return r.output;
+    }
+    return {};
+  }
+
+  /**
+   * Execute a TransactWriteItems batch atomically via Raft consensus.
+   *
+   * A single Raft entry carries all items. Every node's apply phase runs
+   * condition checks (Phase 1) then writes (Phase 2) atomically. If any
+   * condition fails, TransactionCanceledException propagates back through
+   * the propose Promise and no writes are applied on any node.
+   */
+  async transactWrite(input: {
+    items: TransactWriteRequest[];
+    clientRequestToken?: string;
+  }): Promise<void> {
+    this.requireStarted();
+    const command: DynamoCommand = {
+      type: 'transact-write',
+      items: input.items,
+      clientRequestToken: input.clientRequestToken,
+    };
+    const result = await this.propose(command);
+    const r = result as DynamoCommandResult | null;
+    if (r?.type === 'transact-write' && r.error) throw r.error;
   }
 
   /**
