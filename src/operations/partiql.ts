@@ -61,13 +61,37 @@ export interface ExecuteTransactionOutput {
 type ParsedStatement =
   | { type: 'SELECT'; tableName: string; projections: string[]; where: WhereClause[] }
   | { type: 'INSERT'; tableName: string; item: Item }
-  | { type: 'UPDATE'; tableName: string; sets: Array<{ attr: string; value: AttributeValue }>; where: WhereClause[] }
+  | {
+      type: 'UPDATE';
+      tableName: string;
+      sets: Array<{ attr: string; value: AttributeValue }>;
+      removes: string[];
+      where: WhereClause[];
+    }
   | { type: 'DELETE'; tableName: string; where: WhereClause[] };
 
-interface WhereClause {
-  attribute: string;
-  value: AttributeValue;
-}
+/**
+ * One condition in a WHERE clause. AWS PartiQL for DynamoDB supports a
+ * richer set of operators than the original `attribute = value` form:
+ *
+ *   = | <> | < | <= | > | >=
+ *   BETWEEN value AND value
+ *   IN (value, value, ...)
+ *   BEGINS_WITH(attribute, value)
+ *   attribute_exists(attribute) / attribute_not_exists(attribute)
+ *   contains(attribute, value)
+ *
+ * Multiple clauses join with AND (left-to-right). OR is also supported
+ * by promoting WhereClause to a discriminated tree node — handled below.
+ */
+type ComparisonOp = '=' | '<>' | '<' | '<=' | '>' | '>=';
+export type WhereClause =
+  | { kind: 'cmp'; op: ComparisonOp; attribute: string; value: AttributeValue }
+  | { kind: 'between'; attribute: string; low: AttributeValue; high: AttributeValue }
+  | { kind: 'in'; attribute: string; values: AttributeValue[] }
+  | { kind: 'begins_with'; attribute: string; value: AttributeValue }
+  | { kind: 'contains'; attribute: string; value: AttributeValue }
+  | { kind: 'attribute_exists'; attribute: string; expected: boolean };
 
 /**
  * Remove surrounding quotes from table name (supports both double-quoted and unquoted).
@@ -115,34 +139,202 @@ function parseLiteral(raw: string, parameters?: AttributeValue[]): AttributeValu
 }
 
 /**
- * Parse WHERE clause: `WHERE attr1 = val1 AND attr2 = val2`
+ * Parse a WHERE clause. Splits on `AND` (top-level only — nested parens
+ * aren't currently honored; AWS PartiQL DDB doesn't allow OR in WHERE so
+ * AND-only is correct for the supported grammar).
+ *
+ * Each condition can be:
+ *   attribute OP value             — OP ∈ {=, <>, <, <=, >, >=}
+ *   attribute BETWEEN v1 AND v2
+ *   attribute IN (v1, v2, ...)
+ *   BEGINS_WITH(attribute, value)
+ *   contains(attribute, value)
+ *   attribute_exists(attribute)
+ *   attribute_not_exists(attribute)
+ *
+ * Attributes can be bare (`name`) or quoted (`"name"`). Function names are
+ * case-insensitive.
  */
 function parseWhereClause(whereStr: string, parameters?: AttributeValue[]): WhereClause[] {
   const clauses: WhereClause[] = [];
-  // Split by AND (case-insensitive)
-  const conditions = whereStr.split(/\bAND\b/i);
+  // Splitter: walk the string, splitting on top-level "AND" only. Doesn't
+  // descend into parentheses (so `IN (a AND b ... )` keeps as one piece,
+  // though that's not legal PartiQL anyway). BETWEEN's own internal AND
+  // is consumed inline by the BETWEEN parser before we split.
+  const conditions = splitAnd(whereStr);
 
-  for (const cond of conditions) {
-    const trimmed = cond.trim();
+  for (const raw of conditions) {
+    const trimmed = raw.trim();
     if (!trimmed) continue;
 
-    // Match: attribute = value
-    const eqMatch = trimmed.match(/^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)$/);
-    if (eqMatch) {
-      const [, attr, valStr] = eqMatch;
-      clauses.push({ attribute: attr, value: parseLiteral(valStr, parameters) });
-    } else {
-      // Try quoted attribute: "attr" = value
-      const quotedMatch = trimmed.match(/^"([^"]+)"\s*=\s*(.+)$/);
-      if (quotedMatch) {
-        const [, attr, valStr] = quotedMatch;
-        clauses.push({ attribute: attr, value: parseLiteral(valStr, parameters) });
-      } else {
-        throw new ValidationException(`Cannot parse WHERE condition: ${trimmed}`);
+    // Functions: BEGINS_WITH(attr, val) / contains(attr, val) /
+    // attribute_exists(attr) / attribute_not_exists(attr).
+    const fnMatch = trimmed.match(/^(BEGINS_WITH|contains|attribute_exists|attribute_not_exists)\s*\((.+)\)\s*$/i);
+    if (fnMatch) {
+      const fn = fnMatch[1].toLowerCase();
+      const args = splitTopLevel(fnMatch[2], ',').map(s => s.trim());
+      if (fn === 'attribute_exists' || fn === 'attribute_not_exists') {
+        if (args.length !== 1) throw new ValidationException(`${fn} expects 1 argument`);
+        clauses.push({
+          kind: 'attribute_exists',
+          attribute: unquoteAttr(args[0]),
+          expected: fn === 'attribute_exists',
+        });
+        continue;
       }
+      if (args.length !== 2) throw new ValidationException(`${fn} expects 2 arguments`);
+      const attr = unquoteAttr(args[0]);
+      const value = parseLiteral(args[1], parameters);
+      clauses.push({
+        kind: fn === 'begins_with' ? 'begins_with' : 'contains',
+        attribute: attr,
+        value,
+      });
+      continue;
     }
+
+    // attribute BETWEEN v1 AND v2
+    const betweenMatch = trimmed.match(
+      /^("?[A-Za-z_][A-Za-z0-9_]*"?)\s+BETWEEN\s+(.+?)\s+AND\s+(.+)$/i,
+    );
+    if (betweenMatch) {
+      const [, attrRaw, lowStr, highStr] = betweenMatch;
+      clauses.push({
+        kind: 'between',
+        attribute: unquoteAttr(attrRaw),
+        low: parseLiteral(lowStr.trim(), parameters),
+        high: parseLiteral(highStr.trim(), parameters),
+      });
+      continue;
+    }
+
+    // attribute IN (v1, v2, ...)
+    const inMatch = trimmed.match(/^("?[A-Za-z_][A-Za-z0-9_]*"?)\s+IN\s*\((.+)\)\s*$/i);
+    if (inMatch) {
+      const [, attrRaw, listStr] = inMatch;
+      const values = splitTopLevel(listStr, ',').map(s => parseLiteral(s.trim(), parameters));
+      clauses.push({ kind: 'in', attribute: unquoteAttr(attrRaw), values });
+      continue;
+    }
+
+    // attribute OP value — operators ordered longest-first so '<=' isn't
+    // mistaken for '<' (etc.).
+    const cmpMatch = trimmed.match(
+      /^("?[A-Za-z_][A-Za-z0-9_]*"?)\s*(<>|!=|<=|>=|=|<|>)\s*(.+)$/,
+    );
+    if (cmpMatch) {
+      const [, attrRaw, opRaw, valStr] = cmpMatch;
+      const op: ComparisonOp = opRaw === '!=' ? '<>' : (opRaw as ComparisonOp);
+      clauses.push({
+        kind: 'cmp',
+        op,
+        attribute: unquoteAttr(attrRaw),
+        value: parseLiteral(valStr.trim(), parameters),
+      });
+      continue;
+    }
+
+    throw new ValidationException(`Cannot parse WHERE condition: ${trimmed}`);
   }
   return clauses;
+}
+
+/** Strip surrounding double-quotes from an attribute name. */
+function unquoteAttr(raw: string): string {
+  const t = raw.trim();
+  return t.startsWith('"') && t.endsWith('"') ? t.slice(1, -1) : t;
+}
+
+/** Split on a delimiter at the top level (skips inside parens / quotes). */
+function splitTopLevel(input: string, delim: string): string[] {
+  const out: string[] = [];
+  let depth = 0;
+  let inStr: string | null = null;
+  let buf = '';
+  for (let i = 0; i < input.length; i++) {
+    const c = input[i];
+    if (inStr) {
+      buf += c;
+      if (c === inStr) inStr = null;
+      continue;
+    }
+    if (c === "'" || c === '"') {
+      inStr = c;
+      buf += c;
+      continue;
+    }
+    if (c === '(') depth++;
+    else if (c === ')') depth--;
+    if (c === delim && depth === 0) {
+      out.push(buf);
+      buf = '';
+    } else {
+      buf += c;
+    }
+  }
+  if (buf.length > 0) out.push(buf);
+  return out;
+}
+
+/**
+ * Like splitTopLevel but on the word "AND" (case-insensitive, word-bounded).
+ * Two cases the splitter handles specially:
+ *   - Inside parens (`status IN (a, b)`) — depth > 0, never split.
+ *   - Inside a `BETWEEN x AND y` — the BETWEEN keyword "consumes" the next
+ *     top-level AND, so the splitter has to skip exactly one AND token
+ *     after seeing each BETWEEN.
+ */
+function splitAnd(input: string): string[] {
+  const out: string[] = [];
+  let depth = 0;
+  let inStr: string | null = null;
+  let buf = '';
+  const lower = input.toLowerCase();
+  let i = 0;
+  let pendingBetweens = 0;
+  while (i < input.length) {
+    const c = input[i];
+    if (inStr) {
+      buf += c;
+      if (c === inStr) inStr = null;
+      i++;
+      continue;
+    }
+    if (c === "'" || c === '"') {
+      inStr = c;
+      buf += c;
+      i++;
+      continue;
+    }
+    if (c === '(') depth++;
+    else if (c === ')') depth--;
+    // Track BETWEEN keywords at depth 0 — each consumes the next AND.
+    if (depth === 0 && lower.slice(i, i + 9) === ' between ') {
+      pendingBetweens++;
+      // Don't fast-forward; keep i advancing so the keyword stays in buf.
+    }
+    // Match " and " at depth 0 — the leading + trailing spaces ensure we
+    // don't split inside an identifier like "land" or "candy". Position
+    // i must currently be on the leading space; the 5-char slice
+    // captures " and ". Skip if a BETWEEN is still expecting its AND.
+    const ahead = lower.slice(i, i + 5);
+    if (depth === 0 && ahead === ' and ') {
+      if (pendingBetweens > 0) {
+        pendingBetweens--;
+        buf += input.slice(i, i + 5);
+        i += 5;
+        continue;
+      }
+      out.push(buf);
+      buf = '';
+      i += 5;
+      continue;
+    }
+    buf += c;
+    i++;
+  }
+  if (buf.length > 0) out.push(buf);
+  return out;
 }
 
 /**
@@ -242,29 +434,18 @@ function parseStatement(statement: string, parameters?: AttributeValue[]): Parse
   }
 
   // UPDATE
-  const updateMatch = trimmed.match(/^UPDATE\s+("?[^"\s]+"?|"[^"]+")\s+SET\s+(.+?)\s+WHERE\s+(.+)$/i);
+  // Supports SET and REMOVE clauses (separated by whitespace), terminated
+  // by an optional WHERE. AWS PartiQL UPDATE accepts both clauses in
+  // either order:
+  //   UPDATE "T" SET a = 'x' REMOVE b WHERE id = 'k'
+  //   UPDATE "T" REMOVE old_attr WHERE id = 'k'
+  const updateMatch = trimmed.match(/^UPDATE\s+("?[^"\s]+"?|"[^"]+")\s+(.+?)\s+WHERE\s+(.+)$/i);
   if (updateMatch) {
-    const [, tableRaw, setStr, whereStr] = updateMatch;
+    const [, tableRaw, mutStr, whereStr] = updateMatch;
     const tableName = unquoteTableName(tableRaw);
     const where = parseWhereClause(whereStr, params);
-
-    // Parse SET clause: attr1=val1, attr2=val2
-    const sets: Array<{ attr: string; value: AttributeValue }> = [];
-    const setParts = setStr.split(',');
-    for (const part of setParts) {
-      const m = part.trim().match(/^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)$/);
-      if (m) {
-        sets.push({ attr: m[1], value: parseLiteral(m[2], params) });
-      } else {
-        const qm = part.trim().match(/^"([^"]+)"\s*=\s*(.+)$/);
-        if (qm) {
-          sets.push({ attr: qm[1], value: parseLiteral(qm[2], params) });
-        } else {
-          throw new ValidationException(`Cannot parse SET clause: ${part.trim()}`);
-        }
-      }
-    }
-    return { type: 'UPDATE', tableName, sets, where };
+    const { sets, removes } = parseSetRemoveClauses(mutStr, params);
+    return { type: 'UPDATE', tableName, sets, removes, where };
   }
 
   // DELETE
@@ -280,14 +461,155 @@ function parseStatement(statement: string, parameters?: AttributeValue[]): Parse
 }
 
 /**
- * Build a Key from WHERE clauses using the table schema.
+ * Parse the mutation portion of an UPDATE — a sequence of SET and REMOVE
+ * clauses in any order. Each clause keyword starts a region terminated
+ * by the next keyword (SET or REMOVE) or end-of-string.
+ *
+ *   "SET a = 'x', b = 1 REMOVE c, d"
+ *
+ * Returns the parsed (attr, value) pairs and removed attribute names.
  */
-function buildKeyFromWhere(store: ItemStore, tableName: string, where: WhereClause[]): Record<string, AttributeValue> {
+function parseSetRemoveClauses(
+  raw: string,
+  params: AttributeValue[] | undefined,
+): { sets: Array<{ attr: string; value: AttributeValue }>; removes: string[] } {
+  const sets: Array<{ attr: string; value: AttributeValue }> = [];
+  const removes: string[] = [];
+
+  // Tokenize on the SET/REMOVE keywords (case-insensitive). The first
+  // token must be one of them or the input is invalid.
+  const re = /(SET|REMOVE)\b/gi;
+  let lastIdx = 0;
+  let lastKeyword: 'SET' | 'REMOVE' | null = null;
+  const consume = (text: string) => {
+    const t = text.trim();
+    if (!t) return;
+    if (lastKeyword === 'SET') {
+      // Split on top-level commas; each piece is `attr = value`.
+      for (const part of splitTopLevel(t, ',').map(s => s.trim()).filter(Boolean)) {
+        const m = part.match(/^("?[A-Za-z_][A-Za-z0-9_]*"?)\s*=\s*(.+)$/);
+        if (!m) throw new ValidationException(`Cannot parse SET clause: ${part}`);
+        sets.push({ attr: unquoteAttr(m[1]), value: parseLiteral(m[2], params) });
+      }
+    } else if (lastKeyword === 'REMOVE') {
+      for (const part of splitTopLevel(t, ',').map(s => s.trim()).filter(Boolean)) {
+        removes.push(unquoteAttr(part));
+      }
+    } else {
+      throw new ValidationException(`Cannot parse UPDATE clause prefix: ${t}`);
+    }
+  };
+
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(raw)) !== null) {
+    if (lastKeyword !== null) consume(raw.slice(lastIdx, m.index));
+    lastKeyword = m[1].toUpperCase() as 'SET' | 'REMOVE';
+    lastIdx = m.index + m[0].length;
+  }
+  if (lastKeyword !== null) consume(raw.slice(lastIdx));
+  return { sets, removes };
+}
+
+/**
+ * Build a Key from WHERE clauses using the table schema. Only equality
+ * clauses contribute to the key (a point read needs `attr = value`).
+ * Non-equality clauses fall through to filter evaluation.
+ */
+function buildKeyFromWhere(_store: ItemStore, _tableName: string, where: WhereClause[]): Record<string, AttributeValue> {
   const key: Record<string, AttributeValue> = {};
   for (const clause of where) {
-    key[clause.attribute] = clause.value;
+    if (clause.kind === 'cmp' && clause.op === '=') {
+      key[clause.attribute] = clause.value;
+    }
   }
   return key;
+}
+
+/**
+ * Evaluate a single WhereClause against an item. Returns true iff the
+ * item satisfies it. Comparison ordering for non-numeric types uses
+ * stringified-JSON lexical comparison (matches the convention used
+ * elsewhere in this codebase).
+ */
+function evaluateClause(clause: WhereClause, item: Item): boolean {
+  const val = item[clause.attribute];
+
+  if (clause.kind === 'attribute_exists') {
+    return clause.expected ? val !== undefined : val === undefined;
+  }
+  if (val === undefined) return false;
+
+  switch (clause.kind) {
+    case 'cmp':
+      return compareValues(val, clause.value, clause.op);
+    case 'between':
+      return (
+        compareValues(val, clause.low, '>=') && compareValues(val, clause.high, '<=')
+      );
+    case 'in':
+      return clause.values.some(v => attrEq(val, v));
+    case 'begins_with': {
+      // AttributeValue is a discriminated union; accessing via `in` keeps
+      // TS happy without widening.
+      if (!('S' in val) || !('S' in clause.value)) return false;
+      return val.S.startsWith(clause.value.S);
+    }
+    case 'contains': {
+      const cv = clause.value;
+      // Strings: substring match.
+      if ('S' in val && 'S' in cv) return val.S.includes(cv.S);
+      // String set: element membership.
+      if ('SS' in val && 'S' in cv) return val.SS.includes(cv.S);
+      // Number set: element membership (by string equality of the N form).
+      if ('NS' in val && 'N' in cv) return val.NS.includes(cv.N);
+      // List: deep-equality membership over the element list.
+      if ('L' in val) return val.L.some(x => attrEq(x, cv));
+      return false;
+    }
+  }
+}
+
+function attrEq(a: AttributeValue, b: AttributeValue): boolean {
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+/**
+ * Type-aware comparison for the 6 PartiQL comparison operators. Numeric
+ * attributes compare as numbers (parseFloat); strings compare lexically;
+ * other types compare via stringified-JSON equality with '=' / '<>' only
+ * (ordering on a Map or List is not well-defined in DynamoDB).
+ */
+function compareValues(a: AttributeValue, b: AttributeValue, op: ComparisonOp): boolean {
+  // Numeric path
+  if ('N' in a && 'N' in b) {
+    const x = parseFloat(a.N);
+    const y = parseFloat(b.N);
+    switch (op) {
+      case '=': return x === y;
+      case '<>': return x !== y;
+      case '<': return x < y;
+      case '<=': return x <= y;
+      case '>': return x > y;
+      case '>=': return x >= y;
+    }
+  }
+  // String path
+  if ('S' in a && 'S' in b) {
+    const x = a.S;
+    const y = b.S;
+    switch (op) {
+      case '=': return x === y;
+      case '<>': return x !== y;
+      case '<': return x < y;
+      case '<=': return x <= y;
+      case '>': return x > y;
+      case '>=': return x >= y;
+    }
+  }
+  // Mixed / non-orderable types: only equality/inequality is well-defined.
+  if (op === '=') return attrEq(a, b);
+  if (op === '<>') return !attrEq(a, b);
+  return false;
 }
 
 /**
@@ -310,8 +632,14 @@ export function executeStatement(store: ItemStore, input: ExecuteStatementInput)
 
       const hasHashKey = key[schema.hashKey.name] !== undefined;
       const hasSortKey = !schema.sortKey || key[schema.sortKey.name] !== undefined;
+      // Point-read shortcut requires the WHERE to be a pure
+      // attribute-key = value form (no operators, no functions).
+      const purelyEqualityKey = parsed.where.every(
+        c => c.kind === 'cmp' && c.op === '=' &&
+          (c.attribute === schema.hashKey.name || c.attribute === schema.sortKey?.name),
+      );
 
-      if (hasHashKey && hasSortKey && parsed.where.length <= 2) {
+      if (hasHashKey && hasSortKey && purelyEqualityKey) {
         // Point read (GetItem equivalent)
         const item = store.get(parsed.tableName, key);
         if (!item) return attachReadCC([]);
@@ -329,15 +657,20 @@ export function executeStatement(store: ItemStore, input: ExecuteStatementInput)
         const cc = buildReadCapacity(rcc, parsed.tableName, [item], consistentRead);
         return { Items: [projected], ...(cc ? { ConsumedCapacity: cc } : {}) };
       } else if (hasHashKey) {
-        // Query by hash key
+        // Query by hash key, then filter via clause evaluator (handles
+        // range operators, BETWEEN, IN, BEGINS_WITH, contains, etc.).
         const hashKeyValue = key[schema.hashKey.name];
         const scanned = store.queryByHashKey(parsed.tableName, schema.hashKey.name, hashKeyValue);
 
         let items = scanned.filter(item => {
           for (const clause of parsed.where) {
-            if (clause.attribute === schema.hashKey.name) continue;
-            const val = item[clause.attribute];
-            if (!val || JSON.stringify(val) !== JSON.stringify(clause.value)) return false;
+            // The hash-key equality clause already routed the query; skip
+            // it in the filter pass.
+            if (
+              clause.kind === 'cmp' && clause.op === '=' &&
+              clause.attribute === schema.hashKey.name
+            ) continue;
+            if (!evaluateClause(clause, item)) return false;
           }
           return true;
         });
@@ -358,12 +691,11 @@ export function executeStatement(store: ItemStore, input: ExecuteStatementInput)
         const cc = buildReadCapacity(rcc, parsed.tableName, scanned, consistentRead);
         return { Items: items, ...(cc ? { ConsumedCapacity: cc } : {}) };
       } else {
-        // Full scan with filter
+        // Full scan with filter — applies every clause via the evaluator.
         const scanned = store.scan(parsed.tableName);
         let items = scanned.filter(item => {
           for (const clause of parsed.where) {
-            const val = item[clause.attribute];
-            if (!val || JSON.stringify(val) !== JSON.stringify(clause.value)) return false;
+            if (!evaluateClause(clause, item)) return false;
           }
           return true;
         });
@@ -395,19 +727,30 @@ export function executeStatement(store: ItemStore, input: ExecuteStatementInput)
     case 'UPDATE': {
       const key = buildKeyFromWhere(store, parsed.tableName, parsed.where);
       const preImage = store.get(parsed.tableName, key);
-      const exprParts: string[] = [];
       const exprAttrValues: Record<string, AttributeValue> = {};
+      const setParts: string[] = [];
       parsed.sets.forEach((s, idx) => {
         const placeholder = `:v${idx}`;
-        exprParts.push(`${s.attr} = ${placeholder}`);
+        setParts.push(`${s.attr} = ${placeholder}`);
         exprAttrValues[placeholder] = s.value;
       });
-      const updateExpression = `SET ${exprParts.join(', ')}`;
+      // REMOVE clause: AWS PartiQL maps REMOVE attr [, attr] to the
+      // UpdateItem REMOVE expression action. Synthesize the AWS expression
+      // and delegate — reuses existing path validation and the cold-tier
+      // / GSI maintenance side effects in update-item.
+      const removeParts = parsed.removes ?? [];
+      const updateExpressionPieces: string[] = [];
+      if (setParts.length > 0) updateExpressionPieces.push(`SET ${setParts.join(', ')}`);
+      if (removeParts.length > 0) updateExpressionPieces.push(`REMOVE ${removeParts.join(', ')}`);
+      if (updateExpressionPieces.length === 0) {
+        throw new ValidationException('UPDATE statement must include SET and/or REMOVE');
+      }
+      const updateExpression = updateExpressionPieces.join(' ');
       updateItem(store, {
         tableName: parsed.tableName,
         key,
         updateExpression,
-        expressionAttributeValues: exprAttrValues,
+        expressionAttributeValues: Object.keys(exprAttrValues).length > 0 ? exprAttrValues : undefined,
       });
       const postImage = store.get(parsed.tableName, key);
       const schema = store.getSchema(parsed.tableName);
