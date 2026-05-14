@@ -37,11 +37,16 @@
 
 import { RaftStateMachineBase } from 'distributed-core';
 import type { RaftLogEntry, RaftClusterConfig } from 'distributed-core';
-import type { Item, Key, TableSchema, GSISchema } from '../../types';
+import type { Item, Key, TableSchema, GSISchema, AttributeValue } from '../../types';
 import type { ChangeFeedEntry } from '../../streams/projections';
 import type { Stream } from '../../streams/StreamManager';
 import { ItemStore } from '../../store/ItemStore';
 import type { CreateTableInput } from '../../operations/create-table';
+import { updateItem } from '../../operations/update-item';
+import type { UpdateItemOutput } from '../../operations/update-item';
+import { transactWriteItems } from '../../operations/transact';
+import type { TransactWriteRequest } from '../../operations/transact';
+import { TransactionCanceledException, ConditionalCheckFailedException } from '../../errors';
 
 
 /** Current snapshot format version emitted by this state machine. */
@@ -143,6 +148,29 @@ export type DynamoCommand =
       /** SSE settings update. `undefined` means no change. */
       sseSpecification?: import('../../types').SSESpecification;
     }
+  // ─── UpdateItem (Raft-coordinated so every replica applies the same update) ─
+  // The apply phase on every node runs the deterministic update expression
+  // against local state and writes the result. No clock reads, no random.
+  | {
+      type: 'update-item';
+      tableName: string;
+      key: Key;
+      updateExpression: string;
+      conditionExpression?: string;
+      expressionAttributeNames?: Record<string, string>;
+      expressionAttributeValues?: Record<string, AttributeValue>;
+      returnValues?: 'NONE' | 'ALL_OLD' | 'ALL_NEW' | 'UPDATED_OLD' | 'UPDATED_NEW';
+      returnValuesOnConditionCheckFailure?: 'NONE' | 'ALL_OLD';
+    }
+  // ─── TransactWriteItems (Raft-coordinated atomic transaction) ─────────────
+  // Phase 1 (conditions) and Phase 2 (writes) both happen in applyCommand so
+  // every replica's apply either commits all writes or rejects the whole
+  // transaction with TransactionCanceledException. Determinism preserved.
+  | {
+      type: 'transact-write';
+      items: TransactWriteRequest[];
+      clientRequestToken?: string;
+    }
   // ─── Tag mutations (Raft-coordinated so every replica converges) ─────────
   // Each tag key-value pair is applied atomically on every node. The leader
   // validates table existence before proposing; apply is idempotent on replay.
@@ -173,6 +201,8 @@ export type DynamoCommandResult =
   | { type: 'delete-backup' }
   | { type: 'set-pitr' }
   | { type: 'update-table' }
+  | { type: 'update-item'; output: UpdateItemOutput; error?: Error }
+  | { type: 'transact-write'; error?: Error }
   | { type: 'tag-resource' }
   | { type: 'untag-resource' };
 
@@ -524,6 +554,78 @@ export class DynamoStateMachine extends RaftStateMachineBase<DynamoCommand, Dyna
           if (err?.name !== 'ResourceNotFoundException') throw err;
         }
         return { type: 'update-table' };
+      }
+
+      case 'update-item': {
+        // Deterministic apply: every node runs the same update expression against
+        // its local (Raft-converged) state. Expression evaluation involves no
+        // clock reads or random — convergence is guaranteed.
+        //
+        // IMPORTANT: applyCommand must NOT throw — the Raft engine's applyCommitted
+        // loop has no catch around the apply call; an uncaught exception becomes an
+        // unhandled rejection that corrupts the apply loop. Instead we capture any
+        // ConditionalCheckFailedException in the result and re-throw it in
+        // DistributedRaftNode.updateItem() after the propose() resolves.
+        //
+        // Note: the fast-fail check in proposeWrite already rejects impossible
+        // conditions before proposing, so this path is only reached on valid
+        // proposals (condition pre-check passed) or when the fast-fail was
+        // bypassed (e.g., ReturnValuesOnConditionCheckFailure=ALL_OLD). In both
+        // cases the condition should pass. We still guard here for safety.
+        try {
+          const output = updateItem(this.store, {
+            tableName: command.tableName,
+            key: command.key,
+            updateExpression: command.updateExpression,
+            conditionExpression: command.conditionExpression,
+            returnValues: command.returnValues,
+            returnValuesOnConditionCheckFailure: command.returnValuesOnConditionCheckFailure,
+            expressionAttributeNames: command.expressionAttributeNames,
+            expressionAttributeValues: command.expressionAttributeValues as Record<string, Item[string]> | undefined,
+          });
+          return { type: 'update-item', output };
+        } catch (err: any) {
+          // IMPORTANT: applyCommand must never throw. Capture ALL errors so the
+          // Raft apply loop stays healthy. The leader re-throws after propose()
+          // resolves; followers discard the error (no pending proposal).
+          return { type: 'update-item', output: {}, error: err instanceof ConditionalCheckFailedException ? err : err };
+        }
+      }
+
+      case 'transact-write': {
+        // Atomic apply: Phase 1 evaluates all conditions; Phase 2 applies all
+        // writes. If any condition fails, TransactionCanceledException is thrown
+        // and propagated back through the propose Promise — no partial writes.
+        // Every replica applies identically (or throws at the same point).
+        //
+        // IMPORTANT: applyCommand must NOT throw — same reason as update-item.
+        // Capture TransactionCanceledException in the result and re-throw in
+        // DistributedRaftNode.transactWrite() after propose() resolves.
+        try {
+          // IMPORTANT: Do NOT pass clientRequestToken to transactWriteItems here.
+          // The process-wide idempotency cache would prevent followers (sharing the
+          // same JS process in test and production same-process scenarios) from
+          // applying the same transaction, since the leader's apply would seed the
+          // cache and followers would skip the writes entirely. The Raft log itself
+          // provides idempotency — each entry is applied exactly once per replica.
+          // Idempotency for duplicate HTTP requests is handled in proposeWrite
+          // before proposing to Raft (we return early if the token is cached and
+          // was already committed to the log).
+          transactWriteItems(this.store, {
+            transactItems: command.items,
+          });
+          return { type: 'transact-write' };
+        } catch (err: any) {
+          // IMPORTANT: applyCommand must never throw. Capture ALL errors as a
+          // result so the Raft apply loop stays healthy. The leader re-throws the
+          // error after propose() resolves; followers discard it (no pending proposal).
+          if (err instanceof TransactionCanceledException || err instanceof ConditionalCheckFailedException) {
+            return { type: 'transact-write', error: err };
+          }
+          // For non-DDB errors (ValidationException, etc.), wrap in a generic
+          // cancellation so the leader can surface a 500 and followers don't crash.
+          return { type: 'transact-write', error: err };
+        }
       }
 
       case 'tag-resource': {

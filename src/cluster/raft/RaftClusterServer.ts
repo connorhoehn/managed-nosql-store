@@ -52,15 +52,17 @@ import {
   type BodyLimitsEnvConfig,
 } from '../../server/glue';
 import { extractTraceContext, runWithTrace, currentTraceId } from '../../server/trace';
-import { assertJsonDepthAndKeys } from '../../server/validation';
-import { ValidationException, ConditionalCheckFailedException } from '../../errors';
+import { assertJsonDepthAndKeys, validateTableName, validateItemShape, validateExpressionLength, validateExpressionAttributeNames, validateExpressionAttributeValues } from '../../server/validation';
+import { ValidationException, ConditionalCheckFailedException, TransactionCanceledException } from '../../errors';
 import { evaluateCondition } from '../../expressions/condition';
 import { CapacityManager, calculateItemSizeBytes } from '../../capacity/CapacityManager';
-import { buildWriteCapacityWithGSIs } from '../../operations/capacity';
+import { buildWriteCapacityWithGSIs, buildWriteCapacity, scaleConsumedCapacity, TRANSACTION_MULTIPLIER } from '../../operations/capacity';
+import type { ConsumedCapacity } from '../../operations/capacity';
 import { extractPartitionKeyString } from '../../server/handlers';
 import { TTLSweeper } from '../../ttl/TTLSweeper';
 import { deriveClusterIteratorSecret } from '../../streams/SignedShardIterator';
 import type { Item, Key } from '../../types';
+import type { TransactWriteRequest } from '../../operations/transact';
 import { RaftMembershipManager } from 'distributed-core/cluster';
 import { MembershipAdapter } from './MembershipAdapter';
 import { safeCompare } from './safeCompare';
@@ -1209,12 +1211,420 @@ export class RaftClusterServer {
         return { status: 200, body: previousItem || cc || icmDel ? responseBody : {} };
       }
 
-      case 'UpdateItem':
-      case 'BatchWriteItem':
-      case 'TransactWriteItems': {
+      case 'UpdateItem': {
+        // DATA LOSS FIX: previously called dispatch() which wrote directly to the
+        // leader's local store without a Raft proposal — writes were permanently
+        // lost on leader failover. Now routed through Raft so every replica applies
+        // the same update expression deterministically.
         const store = this.raftNode.getStore();
-        const target = `DynamoDB_20120810.${opName}`;
-        return await dispatch(store, target, body, this.buildDispatchCtx());
+        validateTableName(b.TableName);
+        validateItemShape(b.Key, 'Key');
+        validateExpressionLength(b.UpdateExpression, 'UpdateExpression');
+        validateExpressionLength(b.ConditionExpression, 'ConditionExpression');
+        validateExpressionAttributeNames(b.ExpressionAttributeNames);
+        validateExpressionAttributeValues(b.ExpressionAttributeValues);
+
+        const tableName: string = b.TableName;
+        const key = b.Key as Key;
+
+        // Fast-fail: evaluate ConditionExpression read-only against leader's state
+        // before proposing (avoid a round-trip through Raft for a condition that
+        // would fail anyway). When ReturnValuesOnConditionCheckFailure=ALL_OLD the
+        // pre-image must come from the apply path, but the condition will still fail
+        // on every replica, so fast-fail is safe in that case too.
+        if (b.ConditionExpression) {
+          const existing = store.get(tableName, key);
+          const base = existing ? { ...existing } : { ...key };
+          const ctx = {
+            expressionAttributeNames: b.ExpressionAttributeNames as Record<string, string> | undefined,
+            expressionAttributeValues: b.ExpressionAttributeValues as Record<string, import('../../types').AttributeValue> | undefined,
+          };
+          if (!evaluateCondition(b.ConditionExpression as string, base, ctx)) {
+            const preImage = b.ReturnValuesOnConditionCheckFailure === 'ALL_OLD'
+              ? (existing ?? undefined) : undefined;
+            const respBody: Record<string, unknown> = { __type: 'ConditionalCheckFailedException', message: 'The conditional request failed' };
+            if (preImage) respBody['Item'] = preImage;
+            return { status: 400, body: respBody };
+          }
+        }
+
+        // Capture pre-image for capacity accounting before the update.
+        const preImage = store.get(tableName, key);
+        try {
+          const pk = extractPartitionKeyString(store, tableName, key);
+          this.capacityManager.consumeWrite(tableName, pk, calculateItemSizeBytes(preImage));
+        } catch { /* schema may not be wired yet */ }
+
+        let out;
+        try {
+          out = await this.raftNode.updateItem({
+            tableName,
+            key,
+            updateExpression: b.UpdateExpression,
+            conditionExpression: b.ConditionExpression,
+            returnValues: b.ReturnValues,
+            returnValuesOnConditionCheckFailure: b.ReturnValuesOnConditionCheckFailure,
+            expressionAttributeNames: b.ExpressionAttributeNames,
+            expressionAttributeValues: b.ExpressionAttributeValues,
+          });
+        } catch (err: any) {
+          // ConditionalCheckFailedException: condition was pre-checked but the item
+          // changed between the leader's fast-fail read and the apply (race condition).
+          if (err instanceof ConditionalCheckFailedException) {
+            const failPreImage = b.ReturnValuesOnConditionCheckFailure === 'ALL_OLD'
+              ? (store.get(tableName, key) ?? undefined) : undefined;
+            const respBody: Record<string, unknown> = { __type: 'ConditionalCheckFailedException', message: 'The conditional request failed' };
+            if (failPreImage) respBody['Item'] = failPreImage;
+            return { status: 400, body: respBody };
+          }
+          // Other errors (ValidationException, etc.) propagate to handleWrite → 500.
+          throw err;
+        }
+
+        // Post-apply: compute capacity against max(pre, post) image.
+        const updatedItem = store.get(tableName, key);
+        const responseBody: Record<string, unknown> = {};
+        if (out.attributes) responseBody['Attributes'] = out.attributes;
+
+        const schema = store.getSchema(tableName);
+        const preBytes = calculateItemSizeBytes(preImage);
+        const postBytes = calculateItemSizeBytes(updatedItem);
+        const capacityImage = postBytes >= preBytes ? (updatedItem ?? key) : (preImage ?? key);
+        const cc = buildWriteCapacityWithGSIs(b.ReturnConsumedCapacity, tableName, capacityImage as Item, schema);
+        if (cc) responseBody['ConsumedCapacity'] = cc;
+        const icm = buildItemCollectionMetrics(store, tableName, key, b.ReturnItemCollectionMetrics as string | undefined);
+        if (icm) responseBody['ItemCollectionMetrics'] = icm;
+        return { status: 200, body: responseBody };
+      }
+
+      case 'BatchWriteItem': {
+        // DATA LOSS FIX: previously called dispatch() which wrote directly to the
+        // leader's local store without a Raft proposal. Now each Put/Delete is
+        // routed individually through Raft (BatchWriteItem is NOT atomic in AWS —
+        // partial failures return UnprocessedItems). Reuses existing raftNode.put()
+        // and raftNode.delete() which are already on the Raft path.
+        if (b.RequestItems === undefined || b.RequestItems === null ||
+            typeof b.RequestItems !== 'object' || Array.isArray(b.RequestItems)) {
+          return { status: 400, body: { __type: 'ValidationException', message: 'RequestItems must be a non-empty object' } };
+        }
+        const store = this.raftNode.getStore();
+        const rawRequestItems: Record<string, any[]> = {};
+        for (const [tableName, reqs] of Object.entries(b.RequestItems as Record<string, unknown>)) {
+          validateTableName(tableName);
+          if (!Array.isArray(reqs)) {
+            return { status: 400, body: { __type: 'ValidationException', message: `RequestItems["${tableName}"] must be an array of WriteRequests` } };
+          }
+          rawRequestItems[tableName] = reqs;
+          for (const r of reqs) {
+            if (r?.PutRequest) {
+              validateItemShape(r.PutRequest.Item, 'Item');
+            } else if (r?.DeleteRequest) {
+              validateItemShape(r.DeleteRequest.Key, 'Key');
+            } else {
+              return { status: 400, body: { __type: 'ValidationException', message: 'Invalid WriteRequest: must contain PutRequest or DeleteRequest' } };
+            }
+          }
+        }
+
+        // Validate table existence BEFORE proposing. If the table doesn't exist
+        // the Raft apply would throw ResourceNotFoundException on every node and
+        // crash the apply loop. DDB returns ResourceNotFoundException for the
+        // entire BatchWriteItem call when any table is missing.
+        for (const tableName of Object.keys(rawRequestItems)) {
+          try {
+            store.getSchema(tableName);
+          } catch (err: any) {
+            if (err?.name === 'ResourceNotFoundException') {
+              return { status: 400, body: { __type: 'ResourceNotFoundException', message: err.message } };
+            }
+            throw err;
+          }
+        }
+
+        const unprocessedItems: Record<string, Array<{ PutRequest?: { Item: Item }; DeleteRequest?: { Key: Key } }>> = {};
+
+        for (const [tableName, reqs] of Object.entries(rawRequestItems)) {
+          for (const r of reqs) {
+            try {
+              if (r?.PutRequest) {
+                const item = r.PutRequest.Item as Item;
+                try {
+                  const pk = extractPartitionKeyString(store, tableName, item);
+                  this.capacityManager.consumeWrite(tableName, pk, calculateItemSizeBytes(item));
+                } catch { /* schema may not be wired yet */ }
+                await this.raftNode.put(tableName, item);
+              } else if (r?.DeleteRequest) {
+                const key = r.DeleteRequest.Key as Key;
+                try {
+                  const pk = extractPartitionKeyString(store, tableName, key);
+                  const existingItem = store.get(tableName, key);
+                  this.capacityManager.consumeWrite(tableName, pk, calculateItemSizeBytes(existingItem));
+                } catch { /* schema may not be wired yet */ }
+                await this.raftNode.delete(tableName, key);
+              }
+            } catch {
+              // Raft propose failed — route this request to UnprocessedItems.
+              if (!unprocessedItems[tableName]) unprocessedItems[tableName] = [];
+              if (r?.PutRequest) {
+                unprocessedItems[tableName].push({ PutRequest: { Item: r.PutRequest.Item } });
+              } else if (r?.DeleteRequest) {
+                unprocessedItems[tableName].push({ DeleteRequest: { Key: r.DeleteRequest.Key } });
+              }
+            }
+          }
+        }
+
+        const responseBody: Record<string, unknown> = { UnprocessedItems: unprocessedItems };
+
+        // Build per-table ConsumedCapacity for processed items.
+        if (b.ReturnConsumedCapacity && b.ReturnConsumedCapacity !== 'NONE') {
+          const consumedCapacityList: ConsumedCapacity[] = [];
+          for (const [tableName, reqs] of Object.entries(rawRequestItems)) {
+            const unprocessedCount = unprocessedItems[tableName]?.length ?? 0;
+            const processedCount = reqs.length - unprocessedCount;
+            if (processedCount <= 0) continue;
+            const schema = (() => { try { return store.getSchema(tableName); } catch { return undefined; } })();
+            let total: ConsumedCapacity | undefined;
+            const merge = (cc: ConsumedCapacity | undefined): void => {
+              if (!cc) return;
+              if (!total) { total = cc; return; }
+              total.CapacityUnits = (total.CapacityUnits ?? 0) + (cc.CapacityUnits ?? 0);
+              total.WriteCapacityUnits = (total.WriteCapacityUnits ?? 0) + (cc.WriteCapacityUnits ?? 0);
+              if (total.Table && cc.Table) {
+                total.Table.CapacityUnits += cc.Table.CapacityUnits;
+                total.Table.WriteCapacityUnits = (total.Table.WriteCapacityUnits ?? 0) + (cc.Table.WriteCapacityUnits ?? 0);
+              } else if (cc.Table) {
+                total.Table = { ...cc.Table };
+              }
+              if (cc.GlobalSecondaryIndexes) {
+                total.GlobalSecondaryIndexes = total.GlobalSecondaryIndexes ?? {};
+                for (const [name, gsi] of Object.entries(cc.GlobalSecondaryIndexes)) {
+                  const prev = total.GlobalSecondaryIndexes[name];
+                  total.GlobalSecondaryIndexes[name] = prev
+                    ? { CapacityUnits: prev.CapacityUnits + gsi.CapacityUnits, WriteCapacityUnits: (prev.WriteCapacityUnits ?? 0) + (gsi.WriteCapacityUnits ?? 0) }
+                    : { ...gsi };
+                }
+              }
+            };
+            for (let i = 0; i < processedCount; i++) {
+              const r = reqs[i];
+              if (r?.PutRequest) {
+                const item = r.PutRequest.Item as Item;
+                merge(schema
+                  ? buildWriteCapacityWithGSIs(b.ReturnConsumedCapacity, tableName, item, schema)
+                  : buildWriteCapacity(b.ReturnConsumedCapacity, tableName, item));
+              } else if (r?.DeleteRequest) {
+                const flat: ConsumedCapacity = { TableName: tableName, CapacityUnits: 1, WriteCapacityUnits: 1 };
+                if (b.ReturnConsumedCapacity === 'INDEXES') flat.Table = { CapacityUnits: 1, WriteCapacityUnits: 1 };
+                merge(flat);
+              }
+            }
+            if (total) consumedCapacityList.push(total);
+          }
+          if (consumedCapacityList.length > 0) responseBody['ConsumedCapacity'] = consumedCapacityList;
+        }
+
+        // ItemCollectionMetrics for batch writes.
+        if (b.ReturnItemCollectionMetrics === 'SIZE') {
+          const icmMap: Record<string, object[]> = {};
+          for (const [tableName, reqs] of Object.entries(rawRequestItems)) {
+            const unprocessedCount = unprocessedItems[tableName]?.length ?? 0;
+            const processedCount = reqs.length - unprocessedCount;
+            const metrics: object[] = [];
+            for (let i = 0; i < processedCount; i++) {
+              const r = reqs[i];
+              const keyOrItem = r?.PutRequest ? r.PutRequest.Item : r?.DeleteRequest?.Key;
+              if (keyOrItem) {
+                const icm = buildItemCollectionMetrics(store, tableName, keyOrItem, 'SIZE');
+                if (icm) metrics.push(icm);
+              }
+            }
+            if (metrics.length > 0) icmMap[tableName] = metrics;
+          }
+          if (Object.keys(icmMap).length > 0) responseBody['ItemCollectionMetrics'] = icmMap;
+        }
+
+        return { status: 200, body: responseBody };
+      }
+
+      case 'TransactWriteItems': {
+        // DATA LOSS FIX: previously called dispatch() which wrote directly to the
+        // leader's local store without a Raft proposal. Now routed through Raft as a
+        // single atomic entry: every replica's apply runs conditions (Phase 1) then
+        // writes (Phase 2). Either all replicas commit or all throw
+        // TransactionCanceledException — atomicity preserved across the cluster.
+        if (b.TransactItems !== undefined && !Array.isArray(b.TransactItems)) {
+          return { status: 400, body: { __type: 'ValidationException', message: 'TransactItems must be an array' } };
+        }
+        const store = this.raftNode.getStore();
+        const rawTransactItems: any[] = b.TransactItems ?? [];
+
+        // Validate and map from wire format to internal format.
+        const transactItems: TransactWriteRequest[] = [];
+        for (const t of rawTransactItems) {
+          if (t.ConditionCheck) {
+            validateTableName(t.ConditionCheck.TableName);
+            validateItemShape(t.ConditionCheck.Key, 'Key');
+            validateExpressionLength(t.ConditionCheck.ConditionExpression, 'ConditionExpression');
+            validateExpressionAttributeNames(t.ConditionCheck.ExpressionAttributeNames);
+            validateExpressionAttributeValues(t.ConditionCheck.ExpressionAttributeValues);
+            transactItems.push({ ConditionCheck: { tableName: t.ConditionCheck.TableName, key: t.ConditionCheck.Key, conditionExpression: t.ConditionCheck.ConditionExpression, expressionAttributeNames: t.ConditionCheck.ExpressionAttributeNames, expressionAttributeValues: t.ConditionCheck.ExpressionAttributeValues } });
+          } else if (t.Put) {
+            validateTableName(t.Put.TableName);
+            validateItemShape(t.Put.Item, 'Item');
+            validateExpressionLength(t.Put.ConditionExpression, 'ConditionExpression');
+            validateExpressionAttributeNames(t.Put.ExpressionAttributeNames);
+            validateExpressionAttributeValues(t.Put.ExpressionAttributeValues);
+            transactItems.push({ Put: { tableName: t.Put.TableName, item: t.Put.Item, conditionExpression: t.Put.ConditionExpression, expressionAttributeNames: t.Put.ExpressionAttributeNames, expressionAttributeValues: t.Put.ExpressionAttributeValues } });
+          } else if (t.Update) {
+            validateTableName(t.Update.TableName);
+            validateItemShape(t.Update.Key, 'Key');
+            validateExpressionLength(t.Update.UpdateExpression, 'UpdateExpression');
+            validateExpressionLength(t.Update.ConditionExpression, 'ConditionExpression');
+            validateExpressionAttributeNames(t.Update.ExpressionAttributeNames);
+            validateExpressionAttributeValues(t.Update.ExpressionAttributeValues);
+            transactItems.push({ Update: { tableName: t.Update.TableName, key: t.Update.Key, updateExpression: t.Update.UpdateExpression, conditionExpression: t.Update.ConditionExpression, expressionAttributeNames: t.Update.ExpressionAttributeNames, expressionAttributeValues: t.Update.ExpressionAttributeValues } });
+          } else if (t.Delete) {
+            validateTableName(t.Delete.TableName);
+            validateItemShape(t.Delete.Key, 'Key');
+            validateExpressionLength(t.Delete.ConditionExpression, 'ConditionExpression');
+            validateExpressionAttributeNames(t.Delete.ExpressionAttributeNames);
+            validateExpressionAttributeValues(t.Delete.ExpressionAttributeValues);
+            transactItems.push({ Delete: { tableName: t.Delete.TableName, key: t.Delete.Key, conditionExpression: t.Delete.ConditionExpression, expressionAttributeNames: t.Delete.ExpressionAttributeNames, expressionAttributeValues: t.Delete.ExpressionAttributeValues } });
+          } else {
+            return { status: 400, body: { __type: 'ValidationException', message: 'Invalid TransactWriteItem' } };
+          }
+        }
+
+        // Capture pre-images for Update entries before the transaction for
+        // capacity accounting (DDB charges max(pre, post) for Update WCU).
+        const updatePreImages = new Map<number, Item | undefined>();
+        for (let i = 0; i < rawTransactItems.length; i++) {
+          const t = rawTransactItems[i];
+          if (t.Update) {
+            updatePreImages.set(i, store.get(t.Update.TableName, t.Update.Key as Key));
+          }
+        }
+
+        // Consume write capacity before the proposal.
+        for (let i = 0; i < rawTransactItems.length; i++) {
+          const t = rawTransactItems[i];
+          try {
+            if (t.Put) {
+              const item = t.Put.Item as Item;
+              const pk = extractPartitionKeyString(store, t.Put.TableName, item);
+              this.capacityManager.consumeWrite(t.Put.TableName, pk, calculateItemSizeBytes(item));
+            } else if (t.Update) {
+              const key = t.Update.Key as Key;
+              const pk = extractPartitionKeyString(store, t.Update.TableName, key);
+              this.capacityManager.consumeWrite(t.Update.TableName, pk, calculateItemSizeBytes(updatePreImages.get(i)));
+            } else if (t.Delete) {
+              const key = t.Delete.Key as Key;
+              const pk = extractPartitionKeyString(store, t.Delete.TableName, key);
+              const existingItem = store.get(t.Delete.TableName, key);
+              this.capacityManager.consumeWrite(t.Delete.TableName, pk, calculateItemSizeBytes(existingItem));
+            }
+          } catch { /* schema may not be wired yet */ }
+        }
+
+        // Propose through Raft — throws TransactionCanceledException if any condition fails.
+        try {
+          await this.raftNode.transactWrite({ items: transactItems, clientRequestToken: b.ClientRequestToken });
+        } catch (err: any) {
+          if (err instanceof TransactionCanceledException) {
+            const reasons = err.cancellationReasons.map((r: { Code: string; Message: string; Item?: Record<string, unknown> }) =>
+              r.Code === 'None' ? { Code: r.Code, ...(r.Item !== undefined ? { Item: r.Item } : {}) } : r,
+            );
+            return { status: 400, body: { __type: 'TransactionCanceledException', message: err.message, CancellationReasons: reasons } };
+          }
+          if (err instanceof ConditionalCheckFailedException) {
+            return { status: 400, body: { __type: 'TransactionCanceledException', message: 'Transaction cancelled, please refer cancellationReasons for specific reasons', CancellationReasons: [{ Code: 'ConditionalCheckFailed', Message: err.message }] } };
+          }
+          throw err;
+        }
+
+        // Build response.
+        const responseBody: Record<string, unknown> = {};
+        if (b.ReturnConsumedCapacity && b.ReturnConsumedCapacity !== 'NONE') {
+          const perTableCC = new Map<string, ConsumedCapacity>();
+          const addToTable = (cc: ConsumedCapacity): void => {
+            const existing = perTableCC.get(cc.TableName);
+            if (!existing) { perTableCC.set(cc.TableName, cc); return; }
+            existing.CapacityUnits = (existing.CapacityUnits ?? 0) + (cc.CapacityUnits ?? 0);
+            existing.WriteCapacityUnits = (existing.WriteCapacityUnits ?? 0) + (cc.WriteCapacityUnits ?? 0);
+            if (existing.Table && cc.Table) {
+              existing.Table.CapacityUnits += cc.Table.CapacityUnits;
+              existing.Table.WriteCapacityUnits = (existing.Table.WriteCapacityUnits ?? 0) + (cc.Table.WriteCapacityUnits ?? 0);
+            } else if (cc.Table) {
+              existing.Table = { ...cc.Table };
+            }
+            if (cc.GlobalSecondaryIndexes) {
+              existing.GlobalSecondaryIndexes = existing.GlobalSecondaryIndexes ?? {};
+              for (const [name, gsi] of Object.entries(cc.GlobalSecondaryIndexes)) {
+                const prev = existing.GlobalSecondaryIndexes[name];
+                existing.GlobalSecondaryIndexes[name] = prev
+                  ? { CapacityUnits: prev.CapacityUnits + gsi.CapacityUnits, WriteCapacityUnits: (prev.WriteCapacityUnits ?? 0) + (gsi.WriteCapacityUnits ?? 0) }
+                  : { ...gsi };
+              }
+            }
+          };
+          for (let i = 0; i < rawTransactItems.length; i++) {
+            const t = rawTransactItems[i];
+            if (t.Put) {
+              const schema = store.getSchema(t.Put.TableName);
+              const cc = buildWriteCapacityWithGSIs(b.ReturnConsumedCapacity, t.Put.TableName, t.Put.Item as Item, schema);
+              if (cc) addToTable(cc);
+            } else if (t.Update) {
+              const schema = store.getSchema(t.Update.TableName);
+              const preImg = updatePreImages.get(i);
+              const postImg = store.get(t.Update.TableName, t.Update.Key as Key);
+              const preBytes = calculateItemSizeBytes(preImg);
+              const postBytes = calculateItemSizeBytes(postImg);
+              const capacityImage = postBytes >= preBytes
+                ? (postImg ?? preImg ?? (t.Update.Key as Item))
+                : (preImg ?? (t.Update.Key as Item));
+              const cc = buildWriteCapacityWithGSIs(b.ReturnConsumedCapacity, t.Update.TableName, capacityImage, schema);
+              if (cc) addToTable(cc);
+            } else if (t.Delete) {
+              const flat: ConsumedCapacity = { TableName: t.Delete.TableName, CapacityUnits: 1, WriteCapacityUnits: 1 };
+              if (b.ReturnConsumedCapacity === 'INDEXES') flat.Table = { CapacityUnits: 1, WriteCapacityUnits: 1 };
+              addToTable(flat);
+            } else if (t.ConditionCheck) {
+              const flat: ConsumedCapacity = { TableName: t.ConditionCheck.TableName, CapacityUnits: 1, WriteCapacityUnits: 1 };
+              if (b.ReturnConsumedCapacity === 'INDEXES') flat.Table = { CapacityUnits: 1, WriteCapacityUnits: 1 };
+              addToTable(flat);
+            }
+          }
+          const consumedCapacityList: ConsumedCapacity[] = [];
+          for (const cc of perTableCC.values()) {
+            const scaled = scaleConsumedCapacity(cc, TRANSACTION_MULTIPLIER);
+            if (scaled) consumedCapacityList.push(scaled);
+          }
+          responseBody['ConsumedCapacity'] = consumedCapacityList;
+        }
+
+        // ItemCollectionMetrics for transact writes.
+        if (b.ReturnItemCollectionMetrics === 'SIZE') {
+          const icmMap: Record<string, object[]> = {};
+          for (const t of rawTransactItems) {
+            if (t.Put) {
+              const icm = buildItemCollectionMetrics(store, t.Put.TableName, t.Put.Item, 'SIZE');
+              if (icm) {
+                if (!icmMap[t.Put.TableName]) icmMap[t.Put.TableName] = [];
+                icmMap[t.Put.TableName].push(icm);
+              }
+            } else if (t.Delete) {
+              const icm = buildItemCollectionMetrics(store, t.Delete.TableName, t.Delete.Key, 'SIZE');
+              if (icm) {
+                if (!icmMap[t.Delete.TableName]) icmMap[t.Delete.TableName] = [];
+                icmMap[t.Delete.TableName].push(icm);
+              }
+            }
+          }
+          if (Object.keys(icmMap).length > 0) responseBody['ItemCollectionMetrics'] = icmMap;
+        }
+
+        return { status: 200, body: responseBody };
       }
 
       case 'UpdateTable': {

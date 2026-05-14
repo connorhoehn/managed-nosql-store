@@ -1166,3 +1166,381 @@ describe('Wire-shape regression: cluster proposeWrite response shapes', () => {
     // (proposeWrite ~line 1091 does not compute it — divergence from standalone)
   }, TIMEOUT_MS);
 });
+
+// ─── Suite 6: Raft-routed writes visible on followers (data-loss regression) ──
+//
+// These tests catch the pre-fix bug where UpdateItem / BatchWriteItem /
+// TransactWriteItems were dispatched directly to the leader's local store
+// without a Raft proposal. Writes returned 200 but were never in the Raft log;
+// on leader failover the data was permanently lost. Each test writes to the
+// leader, waits for Raft apply propagation, then reads from a FOLLOWER.
+
+describe('UpdateItem through Raft — follower sees the write', () => {
+  it('UpdateItem SET attr visible on follower', async () => {
+    servers = createCluster(3);
+    await Promise.all(servers.map(s => s.start()));
+    const leader = await findLeader(servers);
+    const port = getPort(leader);
+    const ddb = makeClient(port);
+
+    await ddb.send(new CreateTableCommand({
+      TableName: 'raft-upd-follower',
+      KeySchema: [{ AttributeName: 'pk', KeyType: 'HASH' }],
+      AttributeDefinitions: [{ AttributeName: 'pk', AttributeType: 'S' }],
+      BillingMode: 'PAY_PER_REQUEST',
+    }));
+    await new Promise(r => setTimeout(r, 300));
+
+    // Seed the item.
+    await ddb.send(new PutItemCommand({
+      TableName: 'raft-upd-follower',
+      Item: { pk: { S: 'k1' }, counter: { N: '0' } },
+    }));
+    await new Promise(r => setTimeout(r, 300));
+
+    // UpdateItem via leader.
+    const updateRes = await ddb.send(new UpdateItemCommand({
+      TableName: 'raft-upd-follower',
+      Key: { pk: { S: 'k1' } },
+      UpdateExpression: 'SET counter = :v',
+      ExpressionAttributeValues: { ':v': { N: '42' } },
+      ReturnValues: 'ALL_NEW',
+    }));
+    expect(updateRes.$metadata.httpStatusCode).toBe(200);
+    expect(updateRes.Attributes?.['counter']).toEqual({ N: '42' });
+
+    // Wait for Raft apply propagation.
+    await new Promise(r => setTimeout(r, 300));
+
+    // Read from a FOLLOWER — this is the regression check.
+    const follower = servers.find(s => !s.getRaftNode().isLeader())!;
+    const followerDdb = makeClient(getPort(follower));
+    const getRes = await followerDdb.send(new GetItemCommand({
+      TableName: 'raft-upd-follower',
+      Key: { pk: { S: 'k1' } },
+    }));
+    expect(getRes.Item?.['counter']).toEqual({ N: '42' });
+  }, TIMEOUT_MS);
+
+  it('UpdateItem ConditionExpression — success path: follower sees updated value', async () => {
+    servers = createCluster(3);
+    await Promise.all(servers.map(s => s.start()));
+    const leader = await findLeader(servers);
+    const ddb = makeClient(getPort(leader));
+
+    await ddb.send(new CreateTableCommand({
+      TableName: 'raft-upd-cond-ok',
+      KeySchema: [{ AttributeName: 'pk', KeyType: 'HASH' }],
+      AttributeDefinitions: [{ AttributeName: 'pk', AttributeType: 'S' }],
+      BillingMode: 'PAY_PER_REQUEST',
+    }));
+    await new Promise(r => setTimeout(r, 300));
+
+    await ddb.send(new PutItemCommand({
+      TableName: 'raft-upd-cond-ok',
+      Item: { pk: { S: 'k1' }, status: { S: 'PENDING' } },
+    }));
+    await new Promise(r => setTimeout(r, 300));
+
+    // Condition passes: status = 'PENDING' → update to 'DONE'.
+    const updateRes = await ddb.send(new UpdateItemCommand({
+      TableName: 'raft-upd-cond-ok',
+      Key: { pk: { S: 'k1' } },
+      UpdateExpression: 'SET #s = :done',
+      ConditionExpression: '#s = :pending',
+      ExpressionAttributeNames: { '#s': 'status' },
+      ExpressionAttributeValues: { ':done': { S: 'DONE' }, ':pending': { S: 'PENDING' } },
+      ReturnValues: 'ALL_NEW',
+    }));
+    expect(updateRes.$metadata.httpStatusCode).toBe(200);
+    expect(updateRes.Attributes?.['status']).toEqual({ S: 'DONE' });
+
+    await new Promise(r => setTimeout(r, 300));
+
+    // Follower must see the updated status.
+    const follower = servers.find(s => !s.getRaftNode().isLeader())!;
+    const followerDdb = makeClient(getPort(follower));
+    const getRes = await followerDdb.send(new GetItemCommand({
+      TableName: 'raft-upd-cond-ok',
+      Key: { pk: { S: 'k1' } },
+    }));
+    expect(getRes.Item?.['status']).toEqual({ S: 'DONE' });
+  }, TIMEOUT_MS);
+
+  it('UpdateItem ConditionExpression — failure path: follower still sees pre-state', async () => {
+    servers = createCluster(3);
+    await Promise.all(servers.map(s => s.start()));
+    const leader = await findLeader(servers);
+    const ddb = makeClient(getPort(leader));
+
+    await ddb.send(new CreateTableCommand({
+      TableName: 'raft-upd-cond-fail',
+      KeySchema: [{ AttributeName: 'pk', KeyType: 'HASH' }],
+      AttributeDefinitions: [{ AttributeName: 'pk', AttributeType: 'S' }],
+      BillingMode: 'PAY_PER_REQUEST',
+    }));
+    await new Promise(r => setTimeout(r, 300));
+
+    await ddb.send(new PutItemCommand({
+      TableName: 'raft-upd-cond-fail',
+      Item: { pk: { S: 'k1' }, status: { S: 'DONE' } },
+    }));
+    await new Promise(r => setTimeout(r, 300));
+
+    // Condition fails: status = 'PENDING' but item has 'DONE'.
+    await expect(ddb.send(new UpdateItemCommand({
+      TableName: 'raft-upd-cond-fail',
+      Key: { pk: { S: 'k1' } },
+      UpdateExpression: 'SET #s = :done',
+      ConditionExpression: '#s = :pending',
+      ExpressionAttributeNames: { '#s': 'status' },
+      ExpressionAttributeValues: { ':done': { S: 'UPDATED' }, ':pending': { S: 'PENDING' } },
+    }))).rejects.toThrow();
+
+    await new Promise(r => setTimeout(r, 300));
+
+    // Follower must still see the original 'DONE' value (not 'UPDATED').
+    const follower = servers.find(s => !s.getRaftNode().isLeader())!;
+    const followerDdb = makeClient(getPort(follower));
+    const getRes = await followerDdb.send(new GetItemCommand({
+      TableName: 'raft-upd-cond-fail',
+      Key: { pk: { S: 'k1' } },
+    }));
+    expect(getRes.Item?.['status']).toEqual({ S: 'DONE' });
+  }, TIMEOUT_MS);
+});
+
+describe('BatchWriteItem through Raft — follower sees all mutations', () => {
+  it('BatchWriteItem 3 puts + 2 deletes all visible on follower', async () => {
+    servers = createCluster(3);
+    await Promise.all(servers.map(s => s.start()));
+    const leader = await findLeader(servers);
+    const ddb = makeClient(getPort(leader));
+
+    await ddb.send(new CreateTableCommand({
+      TableName: 'raft-bwi-follower',
+      KeySchema: [{ AttributeName: 'pk', KeyType: 'HASH' }],
+      AttributeDefinitions: [{ AttributeName: 'pk', AttributeType: 'S' }],
+      BillingMode: 'PAY_PER_REQUEST',
+    }));
+    await new Promise(r => setTimeout(r, 300));
+
+    // Pre-seed two items for deletion.
+    await ddb.send(new BatchWriteItemCommand({
+      RequestItems: {
+        'raft-bwi-follower': [
+          { PutRequest: { Item: { pk: { S: 'del1' }, val: { S: 'will-be-deleted' } } } },
+          { PutRequest: { Item: { pk: { S: 'del2' }, val: { S: 'will-be-deleted' } } } },
+        ],
+      },
+    }));
+    await new Promise(r => setTimeout(r, 300));
+
+    // Execute batch: 3 puts + 2 deletes.
+    const batchRes = await ddb.send(new BatchWriteItemCommand({
+      RequestItems: {
+        'raft-bwi-follower': [
+          { PutRequest: { Item: { pk: { S: 'new1' }, val: { S: 'v1' } } } },
+          { PutRequest: { Item: { pk: { S: 'new2' }, val: { S: 'v2' } } } },
+          { PutRequest: { Item: { pk: { S: 'new3' }, val: { S: 'v3' } } } },
+          { DeleteRequest: { Key: { pk: { S: 'del1' } } } },
+          { DeleteRequest: { Key: { pk: { S: 'del2' } } } },
+        ],
+      },
+    }));
+    expect(batchRes.$metadata.httpStatusCode).toBe(200);
+    // No unprocessed items expected.
+    const unprocessed = batchRes.UnprocessedItems ?? {};
+    expect(Object.keys(unprocessed).length).toBe(0);
+
+    // Wait for Raft propagation.
+    await new Promise(r => setTimeout(r, 300));
+
+    // Read from a FOLLOWER — all 3 puts visible, both deletes gone.
+    const follower = servers.find(s => !s.getRaftNode().isLeader())!;
+    const followerDdb = makeClient(getPort(follower));
+
+    for (const pk of ['new1', 'new2', 'new3']) {
+      const res = await followerDdb.send(new GetItemCommand({
+        TableName: 'raft-bwi-follower',
+        Key: { pk: { S: pk } },
+      }));
+      expect(res.Item).toBeDefined();
+      expect(res.Item?.['val']).toBeDefined();
+    }
+    for (const pk of ['del1', 'del2']) {
+      const res = await followerDdb.send(new GetItemCommand({
+        TableName: 'raft-bwi-follower',
+        Key: { pk: { S: pk } },
+      }));
+      expect(res.Item).toBeUndefined();
+    }
+  }, TIMEOUT_MS);
+
+  it('BatchWriteItem UnprocessedItems shape is correct', async () => {
+    // Test that the response shape has UnprocessedItems key even when empty.
+    servers = createCluster(3);
+    await Promise.all(servers.map(s => s.start()));
+    const leader = await findLeader(servers);
+    const ddb = makeClient(getPort(leader));
+
+    await ddb.send(new CreateTableCommand({
+      TableName: 'raft-bwi-unproc',
+      KeySchema: [{ AttributeName: 'pk', KeyType: 'HASH' }],
+      AttributeDefinitions: [{ AttributeName: 'pk', AttributeType: 'S' }],
+      BillingMode: 'PAY_PER_REQUEST',
+    }));
+    await new Promise(r => setTimeout(r, 300));
+
+    const batchRes = await ddb.send(new BatchWriteItemCommand({
+      RequestItems: {
+        'raft-bwi-unproc': [
+          { PutRequest: { Item: { pk: { S: 'p1' } } } },
+        ],
+      },
+    }));
+    expect(batchRes.$metadata.httpStatusCode).toBe(200);
+    // SDK parses UnprocessedItems — an empty object is fine.
+    expect(batchRes.UnprocessedItems).toBeDefined();
+  }, TIMEOUT_MS);
+});
+
+describe('TransactWriteItems through Raft — atomic + follower reads', () => {
+  it('TransactWriteItems success: all items visible on follower', async () => {
+    servers = createCluster(3);
+    await Promise.all(servers.map(s => s.start()));
+    const leader = await findLeader(servers);
+    const ddb = makeClient(getPort(leader));
+
+    await ddb.send(new CreateTableCommand({
+      TableName: 'raft-twi-ok',
+      KeySchema: [{ AttributeName: 'pk', KeyType: 'HASH' }],
+      AttributeDefinitions: [{ AttributeName: 'pk', AttributeType: 'S' }],
+      BillingMode: 'PAY_PER_REQUEST',
+    }));
+    await new Promise(r => setTimeout(r, 300));
+
+    // Issue transact with 2 puts and 1 update.
+    const twRes = await ddb.send(new TransactWriteItemsCommand({
+      TransactItems: [
+        { Put: { TableName: 'raft-twi-ok', Item: { pk: { S: 'item1' }, val: { S: 'a' } } } },
+        { Put: { TableName: 'raft-twi-ok', Item: { pk: { S: 'item2' }, val: { S: 'b' } } } },
+        { Put: { TableName: 'raft-twi-ok', Item: { pk: { S: 'item3' }, val: { S: 'c' }, counter: { N: '0' } } } },
+      ],
+    }));
+    expect(twRes.$metadata.httpStatusCode).toBe(200);
+
+    // Wait for Raft propagation.
+    await new Promise(r => setTimeout(r, 300));
+
+    // Read from a FOLLOWER — all items must be visible.
+    const follower = servers.find(s => !s.getRaftNode().isLeader())!;
+    const followerDdb = makeClient(getPort(follower));
+
+    for (const [pk, val] of [['item1', 'a'], ['item2', 'b'], ['item3', 'c']]) {
+      const res = await followerDdb.send(new GetItemCommand({
+        TableName: 'raft-twi-ok',
+        Key: { pk: { S: pk } },
+      }));
+      expect(res.Item?.['val']).toEqual({ S: val });
+    }
+  }, TIMEOUT_MS);
+
+  it('TransactWriteItems ConditionCheck failure → NO items committed on follower (atomicity)', async () => {
+    servers = createCluster(3);
+    await Promise.all(servers.map(s => s.start()));
+    const leader = await findLeader(servers);
+    const ddb = makeClient(getPort(leader));
+
+    await ddb.send(new CreateTableCommand({
+      TableName: 'raft-twi-atomic',
+      KeySchema: [{ AttributeName: 'pk', KeyType: 'HASH' }],
+      AttributeDefinitions: [{ AttributeName: 'pk', AttributeType: 'S' }],
+      BillingMode: 'PAY_PER_REQUEST',
+    }));
+    await new Promise(r => setTimeout(r, 300));
+
+    // Pre-seed with status = 'LOCKED' so the condition check below fails.
+    await ddb.send(new PutItemCommand({
+      TableName: 'raft-twi-atomic',
+      Item: { pk: { S: 'guard' }, status: { S: 'LOCKED' } },
+    }));
+    await new Promise(r => setTimeout(r, 300));
+
+    // TransactWriteItems where ConditionCheck fails — none of the puts should commit.
+    await expect(ddb.send(new TransactWriteItemsCommand({
+      TransactItems: [
+        {
+          ConditionCheck: {
+            TableName: 'raft-twi-atomic',
+            Key: { pk: { S: 'guard' } },
+            ConditionExpression: '#s = :free',
+            ExpressionAttributeNames: { '#s': 'status' },
+            ExpressionAttributeValues: { ':free': { S: 'FREE' } },
+          },
+        },
+        { Put: { TableName: 'raft-twi-atomic', Item: { pk: { S: 'shouldnt-exist' }, val: { S: 'x' } } } },
+      ],
+    }))).rejects.toThrow();
+
+    // Wait for Raft propagation.
+    await new Promise(r => setTimeout(r, 300));
+
+    // Follower must NOT see the item that was part of the failed transaction.
+    const follower = servers.find(s => !s.getRaftNode().isLeader())!;
+    const followerDdb = makeClient(getPort(follower));
+    const res = await followerDdb.send(new GetItemCommand({
+      TableName: 'raft-twi-atomic',
+      Key: { pk: { S: 'shouldnt-exist' } },
+    }));
+    expect(res.Item).toBeUndefined();
+  }, TIMEOUT_MS);
+
+  it('TransactWriteItems with Update and ConditionExpression — follower sees the update', async () => {
+    servers = createCluster(3);
+    await Promise.all(servers.map(s => s.start()));
+    const leader = await findLeader(servers);
+    const ddb = makeClient(getPort(leader));
+
+    await ddb.send(new CreateTableCommand({
+      TableName: 'raft-twi-update',
+      KeySchema: [{ AttributeName: 'pk', KeyType: 'HASH' }],
+      AttributeDefinitions: [{ AttributeName: 'pk', AttributeType: 'S' }],
+      BillingMode: 'PAY_PER_REQUEST',
+    }));
+    await new Promise(r => setTimeout(r, 300));
+
+    await ddb.send(new PutItemCommand({
+      TableName: 'raft-twi-update',
+      Item: { pk: { S: 'k1' }, counter: { N: '10' } },
+    }));
+    await new Promise(r => setTimeout(r, 300));
+
+    // Transact update with a condition that passes.
+    const twRes = await ddb.send(new TransactWriteItemsCommand({
+      TransactItems: [
+        {
+          Update: {
+            TableName: 'raft-twi-update',
+            Key: { pk: { S: 'k1' } },
+            UpdateExpression: 'SET counter = :new',
+            ConditionExpression: 'counter = :expected',
+            ExpressionAttributeValues: { ':new': { N: '20' }, ':expected': { N: '10' } },
+          },
+        },
+      ],
+    }));
+    expect(twRes.$metadata.httpStatusCode).toBe(200);
+
+    await new Promise(r => setTimeout(r, 300));
+
+    // Follower must see the updated counter.
+    const follower = servers.find(s => !s.getRaftNode().isLeader())!;
+    const followerDdb = makeClient(getPort(follower));
+    const getRes = await followerDdb.send(new GetItemCommand({
+      TableName: 'raft-twi-update',
+      Key: { pk: { S: 'k1' } },
+    }));
+    expect(getRes.Item?.['counter']).toEqual({ N: '20' });
+  }, TIMEOUT_MS);
+});
