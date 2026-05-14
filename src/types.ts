@@ -94,6 +94,12 @@ export interface TableSchema {
    */
   tableClass?: TableClass;
   /**
+   * Epoch-seconds timestamp of the last time `tableClass` was changed via
+   * UpdateTable. Emitted as `TableClassSummary.LastUpdateDateTime` in
+   * DescribeTable to match the AWS wire shape.
+   */
+  tableClassLastUpdatedAt?: number;
+  /**
    * Server-side encryption shape. Accepted on CreateTable, echoed by
    * DescribeTable. No actual encryption happens — this is a stub for SDK
    * compat.

@@ -100,7 +100,13 @@ function mapError(err: unknown): { status: number; body: object } {
     return { status: 400, body };
   }
   if (err instanceof TransactionCanceledException) {
-    return { status: 400, body: { __type: 'TransactionCanceledException', message: (err as Error).message, CancellationReasons: (err as TransactionCanceledException).cancellationReasons } };
+    // AWS omits `Message` entirely for non-failed items (Code === 'None').
+    // Emitting Message: "" diverges from the wire shape and can confuse SDK
+    // consumers that check for presence rather than emptiness.
+    const reasons = (err as TransactionCanceledException).cancellationReasons.map(r =>
+      r.Code === 'None' ? { Code: r.Code, ...(r.Item !== undefined ? { Item: r.Item } : {}) } : r,
+    );
+    return { status: 400, body: { __type: 'TransactionCanceledException', message: (err as Error).message, CancellationReasons: reasons } };
   }
   if (err instanceof ResourceNotFoundException) {
     return { status: 400, body: { __type: 'ResourceNotFoundException', message: (err as Error).message } };
@@ -279,6 +285,7 @@ function buildTableDescription(
     table['ProvisionedThroughput'] = {
       ReadCapacityUnits: schema.provisionedThroughput.ReadCapacityUnits,
       WriteCapacityUnits: schema.provisionedThroughput.WriteCapacityUnits,
+      NumberOfDecreasesToday: 0,
     };
   }
 
@@ -295,6 +302,13 @@ function buildTableDescription(
     IndexStatus: status === 'CREATING' ? 'CREATING' : 'ACTIVE',
     ItemCount: store ? store.getGSIItemCount(tableName, g.indexName) : 0,
     IndexSizeBytes: store ? store.getGSIIndexSizeBytes(tableName, g.indexName) : 0,
+    ProvisionedThroughput: {
+      ReadCapacityUnits: schema.provisionedThroughput?.ReadCapacityUnits ?? 0,
+      WriteCapacityUnits: schema.provisionedThroughput?.WriteCapacityUnits ?? 0,
+      NumberOfDecreasesToday: 0,
+    },
+    IndexArn: `${tableArn}/index/${g.indexName}`,
+    Backfilling: false,
   }));
 
   if (schema.lsis && schema.lsis.length > 0) {
@@ -320,7 +334,11 @@ function buildTableDescription(
     };
     if (store) {
       const latestStreamArn = store.streams.getStreamArn(tableName);
-      if (latestStreamArn) table['LatestStreamArn'] = latestStreamArn;
+      if (latestStreamArn) {
+        table['LatestStreamArn'] = latestStreamArn;
+        const latestStreamLabel = store.streams.getStreamLabel(tableName);
+        if (latestStreamLabel) table['LatestStreamLabel'] = latestStreamLabel;
+      }
     }
   }
 
@@ -328,7 +346,10 @@ function buildTableDescription(
     table['DeletionProtectionEnabled'] = true;
   }
   if (schema.tableClass) {
-    table['TableClassSummary'] = { TableClass: schema.tableClass };
+    table['TableClassSummary'] = {
+      TableClass: schema.tableClass,
+      ...(schema.tableClassLastUpdatedAt !== undefined ? { LastUpdateDateTime: schema.tableClassLastUpdatedAt } : {}),
+    };
   }
   if (schema.sseDescription) {
     const sse: Record<string, unknown> = { Status: schema.sseDescription.status };
@@ -1293,8 +1314,13 @@ async function handleDeleteTable(store: ItemStore, body: Record<string, unknown>
       `Use UpdateTable to set DeletionProtectionEnabled=false first.`,
     );
   }
-  const out = await deleteTable(store, { tableName: TableName });
-  return { TableDescription: { TableName: schema.tableName, TableStatus: out.tableDescription.tableStatus, KeySchema: buildKeySchema(schema), GlobalSecondaryIndexes: schema.gsis?.map(g => ({ IndexName: g.indexName, KeySchema: buildGSIKeySchema(g), Projection: g.projection, IndexStatus: 'DELETING' })) ?? [] } };
+  // Capture live stats before the table is removed from the store.
+  const itemCount = store.getItemCount(TableName);
+  const tableSizeBytes = store.getTableSizeBytes(TableName);
+  // Build a pre-deletion description with the store still intact (GSI/LSI stats).
+  const preDeleteDesc = buildTableDescription(schema, 'DELETING', itemCount, tableSizeBytes, store);
+  await deleteTable(store, { tableName: TableName });
+  return { TableDescription: preDeleteDesc };
 }
 
 async function handleUpdateTable(store: ItemStore, body: Record<string, unknown>, _cap?: CapacityManager, ctx?: DispatchContext): Promise<object> {

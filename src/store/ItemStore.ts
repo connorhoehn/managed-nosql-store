@@ -1028,7 +1028,7 @@ export class ItemStore {
   /** Update the storage-tier hint (Standard vs Standard-IA). Echo-only locally. */
   setTableClass(tableName: string, tableClass: import('../types').TableClass): void {
     const td = this.getTable(tableName);
-    td.schema = { ...td.schema, tableClass };
+    td.schema = { ...td.schema, tableClass, tableClassLastUpdatedAt: Date.now() / 1000 };
   }
 
   /**

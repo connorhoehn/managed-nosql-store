@@ -173,6 +173,11 @@ export class StreamManager {
     return this.streamArnByTable.get(tableName);
   }
 
+  getStreamLabel(tableName: string): string | undefined {
+    const arn = this.streamArnByTable.get(tableName);
+    return arn ? this.streams.get(arn)?.streamLabel : undefined;
+  }
+
   removeStream(tableName: string): void {
     const arn = this.streamArnByTable.get(tableName);
     if (arn) this.streams.delete(arn);
