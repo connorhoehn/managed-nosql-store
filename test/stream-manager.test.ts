@@ -55,7 +55,11 @@ describe('StreamManager', () => {
       });
 
       expect(iteratorId).toBeDefined();
-      expect(iteratorId).toContain('iter-');
+      // Signed stateless token: <base64url-body>.<base64url-hmac>. The
+      // legacy `iter-N` format was replaced when the manager moved off
+      // its in-memory map onto cross-node-verifiable HMAC tokens.
+      expect(typeof iteratorId).toBe('string');
+      expect(iteratorId).toMatch(/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/);
     });
 
     it('creates iterator with AT_SEQUENCE_NUMBER', () => {

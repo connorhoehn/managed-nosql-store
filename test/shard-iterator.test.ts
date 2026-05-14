@@ -161,34 +161,31 @@ describe('ShardIteratorManager', () => {
   });
 
   describe('cleanup', () => {
-    it('removes expired iterators', () => {
+    // Stateless tokens carry their own expiry; the manager keeps no
+    // server-side state, so `cleanup()` has nothing to evict and now
+    // always returns 0. Expiry semantics are unchanged: expired tokens
+    // fail to decode and getIterator returns undefined.
+    it('expired iterators decode as undefined', () => {
       const iter1 = manager.createIterator('table1', 'shard-1', 'TRIM_HORIZON', undefined, 0, 100);
       const iter2 = manager.createIterator('table2', 'shard-2', 'LATEST', undefined, 0, 100);
 
-      // Both should exist
       expect(manager.getIterator(iter1)).toBeDefined();
       expect(manager.getIterator(iter2)).toBeDefined();
 
-      // Expire both
+      // Past the 15-minute expiry window.
       vi.advanceTimersByTime(16 * 60 * 1000);
 
-      // Cleanup should remove 2
-      const removed = manager.cleanup();
-      expect(removed).toBe(2);
+      // cleanup is a no-op now — expiry is enforced lazily at decode.
+      expect(manager.cleanup()).toBe(0);
 
-      // Both should be gone
       expect(manager.getIterator(iter1)).toBeUndefined();
       expect(manager.getIterator(iter2)).toBeUndefined();
     });
 
-    it('does not remove valid iterators', () => {
+    it('does not affect valid iterators', () => {
       const iter1 = manager.createIterator('table1', 'shard-1', 'TRIM_HORIZON', undefined, 0, 100);
-
-      // Advance time by 5 minutes (still valid)
       vi.advanceTimersByTime(5 * 60 * 1000);
-
-      const removed = manager.cleanup();
-      expect(removed).toBe(0);
+      expect(manager.cleanup()).toBe(0);
       expect(manager.getIterator(iter1)).toBeDefined();
     });
   });

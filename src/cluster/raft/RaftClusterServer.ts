@@ -56,6 +56,7 @@ import { CapacityManager, calculateItemSizeBytes } from '../../capacity/Capacity
 import { buildWriteCapacityWithGSIs } from '../../operations/capacity';
 import { extractPartitionKeyString } from '../../server/handlers';
 import { TTLSweeper } from '../../ttl/TTLSweeper';
+import { deriveClusterIteratorSecret } from '../../streams/SignedShardIterator';
 import type { Item, Key } from '../../types';
 
 /** How often the adaptive-capacity sweeper runs. Matches HttpServer. */
@@ -262,6 +263,15 @@ export class RaftClusterServer {
 
     // Start Raft consensus first
     await this.raftNode.start();
+
+    // Derive a cluster-shared HMAC secret for shard iterator tokens.
+    // Every node computes the same hash over the sorted membership list,
+    // so a token issued on the leader verifies on every follower (and
+    // vice-versa post-leader-change). Standalone tokens use the
+    // process-random default from ShardIteratorManager's constructor.
+    const memberIds = [this.raftNode.config.nodeId, ...this.raftNode.config.peers].sort();
+    const iteratorSecret = deriveClusterIteratorSecret(memberIds.join('|'));
+    this.raftNode.getStore().streams.setIteratorSecret(iteratorSecret);
 
     // CreateTable / UpdateTable → per-table quota sync. Fires on each node
     // after the Raft apply phase, so every follower's local throttle has
@@ -647,6 +657,7 @@ export class RaftClusterServer {
         const attrDefs: Array<{ AttributeName: string; AttributeType: string }> = b.AttributeDefinitions ?? [];
         const attrType = (name: string) => attrDefs.find((a: any) => a.AttributeName === name)?.AttributeType ?? 'S';
 
+        const ss = b.StreamSpecification as { StreamEnabled?: boolean; StreamViewType?: string } | undefined;
         await this.raftNode.createTable({
           tableName: b.TableName,
           hashKey: { name: hashKeyEntry.AttributeName, type: attrType(hashKeyEntry.AttributeName) as any },
@@ -663,6 +674,12 @@ export class RaftClusterServer {
             };
           }),
           lsis: [],
+          // Propagate streams through Raft so every node enables the
+          // stream + agrees on the view type. Without this CreateTable
+          // with StreamSpecification was silently dropping the stream
+          // config in cluster mode.
+          streamEnabled: ss?.StreamEnabled === true,
+          streamViewType: ss?.StreamViewType as any,
         });
         return { status: 200, body: { TableDescription: { TableName: b.TableName, TableStatus: 'CREATING' } } };
       }

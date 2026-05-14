@@ -123,6 +123,15 @@ export class StreamManager {
    */
   defaultInitialShards = DEFAULT_INITIAL_SHARDS;
 
+  /**
+   * Override the iterator HMAC secret. Clustered callers pass a
+   * cluster-shared deterministic secret so iterators issued on any node
+   * verify on any other node.
+   */
+  setIteratorSecret(secret: Buffer): void {
+    this.iteratorManager.setSecret(secret);
+  }
+
   enableStream(tableName: string, schemaOrViewType?: TableSchema | StreamViewType, explicitViewType?: StreamViewType, opts?: { initialShards?: number }): string {
     let schema: TableSchema | undefined;
     let viewType: StreamViewType;
@@ -294,7 +303,11 @@ export class StreamManager {
     this.streams.clear();
     this.streamArnByTable.clear();
     this.stateByTable.clear();
-    this.iteratorManager = new ShardIteratorManager();
+    // Don't reset the iterator manager here — its HMAC secret has been set
+    // by the cluster server at startup and stateless tokens don't carry
+    // server state across restarts anyway. Outstanding iterators issued
+    // before the snapshot stay valid (they re-verify against the same
+    // cluster-shared secret).
 
     for (const stream of snap.streams) {
       this.streams.set(stream.streamArn, stream);
