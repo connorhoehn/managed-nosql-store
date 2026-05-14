@@ -1,4 +1,4 @@
-import { TableSchema, BillingMode, ProvisionedThroughput } from '../types';
+import { TableSchema, BillingMode, ProvisionedThroughput, TableClass, SSESpecification } from '../types';
 import { ItemStore } from '../store/ItemStore';
 import { ValidationException } from '../errors';
 
@@ -25,6 +25,14 @@ export interface CreateTableInput {
   streamViewType?: 'NEW_IMAGE' | 'OLD_IMAGE' | 'KEYS_ONLY' | 'NEW_AND_OLD_IMAGES';
   billingMode?: BillingMode;
   provisionedThroughput?: ProvisionedThroughput;
+  /** Optional tags applied at table-creation time (in addition to any later TagResource). */
+  tags?: Array<{ Key: string; Value: string }>;
+  /** When true, DeleteTable is rejected (operator-enforced safeguard). */
+  deletionProtectionEnabled?: boolean;
+  /** Storage class hint (Standard vs Standard-IA). */
+  tableClass?: TableClass;
+  /** Server-side encryption settings (echoed in DescribeTable; no-op at storage layer). */
+  sseSpecification?: SSESpecification;
 }
 
 export function createTable(store: ItemStore, input: CreateTableInput): void {
@@ -71,6 +79,27 @@ export function createTable(store: ItemStore, input: CreateTableInput): void {
     streamViewType: input.streamViewType,
     billingMode: input.billingMode,
     provisionedThroughput: input.provisionedThroughput,
+    deletionProtectionEnabled: input.deletionProtectionEnabled,
+    tableClass: input.tableClass,
+    // SSE: project the request shape to the description shape. AWS reports
+    // ENABLED when SSE is requested and ACTIVE-ish; we just echo.
+    sseDescription: input.sseSpecification?.enabled
+      ? {
+          status: 'ENABLED',
+          sseType: input.sseSpecification.sseType ?? 'AES256',
+          ...(input.sseSpecification.kmsMasterKeyId
+            ? { kmsMasterKeyArn: input.sseSpecification.kmsMasterKeyId }
+            : {}),
+        }
+      : undefined,
   };
   store.createTable(schema);
+  // Apply tags after table creation. Reuses the existing per-tag setter
+  // (idempotent) so test fixtures and real CreateTable callers go through
+  // the same path.
+  if (input.tags && input.tags.length > 0) {
+    for (const t of input.tags) {
+      store.addTag(input.tableName, t.Key, t.Value);
+    }
+  }
 }

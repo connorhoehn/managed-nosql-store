@@ -1015,6 +1015,43 @@ export class ItemStore {
     td.schema = { ...td.schema, ttlAttribute: attributeName };
   }
 
+  /**
+   * Toggle the deletion-protection guard. When true, DeleteTable is
+   * rejected at the wire layer with ResourceInUseException (the AWS-
+   * canonical signal). Operators flip it off, then call DeleteTable.
+   */
+  setDeletionProtection(tableName: string, enabled: boolean): void {
+    const td = this.getTable(tableName);
+    td.schema = { ...td.schema, deletionProtectionEnabled: enabled };
+  }
+
+  /** Update the storage-tier hint (Standard vs Standard-IA). Echo-only locally. */
+  setTableClass(tableName: string, tableClass: import('../types').TableClass): void {
+    const td = this.getTable(tableName);
+    td.schema = { ...td.schema, tableClass };
+  }
+
+  /**
+   * Enable streams on an existing table after CreateTable. Idempotent —
+   * a no-op if streams are already enabled with the same view type.
+   * Accepts any AWS-shape StreamViewType string and normalizes.
+   */
+  enableStream(tableName: string, viewType: string | undefined): void {
+    const td = this.getTable(tableName);
+    const normalized = (viewType ?? 'NEW_AND_OLD_IMAGES') as TableSchema['streamViewType'];
+    if (td.schema.streamEnabled && td.schema.streamViewType === normalized) return;
+    td.schema = { ...td.schema, streamEnabled: true, streamViewType: normalized };
+    this.streams.enableStream(tableName, td.schema);
+  }
+
+  /** Disable streams on an existing table. Idempotent. */
+  disableStream(tableName: string): void {
+    const td = this.getTable(tableName);
+    if (!td.schema.streamEnabled) return;
+    td.schema = { ...td.schema, streamEnabled: false };
+    this.streams.removeStream(tableName);
+  }
+
   getTtlAttribute(tableName: string): string | undefined {
     return this.getTable(tableName).schema.ttlAttribute;
   }

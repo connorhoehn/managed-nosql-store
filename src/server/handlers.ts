@@ -247,6 +247,18 @@ async function handleCreateTable(store: ItemStore, body: Record<string, unknown>
   const streamSpec = (body as any).StreamSpecification;
   const billingMode = (body as any).BillingMode;
   const provisionedThroughput = (body as any).ProvisionedThroughput;
+  // Previously-ignored CreateTable inputs — now plumbed end-to-end:
+  //   - Tags: applied through addTag() so ListTagsOfResource reports them.
+  //   - DeletionProtectionEnabled: stored on the schema; checked in DeleteTable.
+  //   - TableClass: stored + echoed in DescribeTable.
+  //   - SSESpecification: projected to the SSEDescription shape and echoed
+  //     (this store has no actual encryption layer — see types.ts comment).
+  const tagsRaw = (body as any).Tags as Array<{ Key: string; Value: string }> | undefined;
+  const deletionProtectionEnabled = (body as any).DeletionProtectionEnabled === true ? true : undefined;
+  const tableClass = (body as any).TableClass as ('STANDARD' | 'STANDARD_INFREQUENT_ACCESS') | undefined;
+  const sseSpecRaw = (body as any).SSESpecification as
+    | { Enabled?: boolean; SSEType?: 'AES256' | 'KMS'; KMSMasterKeyId?: string }
+    | undefined;
   await createTable(store, {
     tableName: TableName,
     hashKey: { name: hashKey.AttributeName, type: attrType(hashKey.AttributeName) as any },
@@ -275,6 +287,12 @@ async function handleCreateTable(store: ItemStore, body: Record<string, unknown>
     streamViewType: streamSpec?.StreamViewType,
     billingMode,
     provisionedThroughput,
+    tags: tagsRaw,
+    deletionProtectionEnabled,
+    tableClass,
+    sseSpecification: sseSpecRaw
+      ? { enabled: sseSpecRaw.Enabled, sseType: sseSpecRaw.SSEType, kmsMasterKeyId: sseSpecRaw.KMSMasterKeyId }
+      : undefined,
   });
   return { TableDescription: { TableName, TableStatus: 'CREATING' } };
 }
@@ -605,6 +623,25 @@ async function handleDescribeTable(store: ItemStore, body: Record<string, unknow
     table['ProvisionedThroughput'] = {
       ReadCapacityUnits: schema.provisionedThroughput.ReadCapacityUnits,
       WriteCapacityUnits: schema.provisionedThroughput.WriteCapacityUnits,
+    };
+  }
+  // Previously-PARTIAL CreateTable fields now round-tripped via DescribeTable:
+  if (schema.deletionProtectionEnabled === true) {
+    table['DeletionProtectionEnabled'] = true;
+  }
+  if (schema.tableClass) {
+    table['TableClassSummary'] = { TableClass: schema.tableClass };
+  }
+  if (schema.sseDescription) {
+    const sse: Record<string, unknown> = { Status: schema.sseDescription.status };
+    if (schema.sseDescription.sseType) sse['SSEType'] = schema.sseDescription.sseType;
+    if (schema.sseDescription.kmsMasterKeyArn) sse['KMSMasterKeyArn'] = schema.sseDescription.kmsMasterKeyArn;
+    table['SSEDescription'] = sse;
+  }
+  if (schema.streamEnabled) {
+    table['StreamSpecification'] = {
+      StreamEnabled: true,
+      StreamViewType: schema.streamViewType ?? 'NEW_AND_OLD_IMAGES',
     };
   }
 
@@ -1092,6 +1129,16 @@ async function handleDeleteTable(store: ItemStore, body: Record<string, unknown>
   const { TableName } = body as { TableName: string };
   validateTableName(TableName);
   const schema = await store.describeTable(TableName);
+  // DeletionProtectionEnabled — AWS rejects DeleteTable with a typed
+  // ResourceInUseException when this flag is on. Operators must first
+  // UpdateTable to turn protection off, then call DeleteTable. Matching
+  // AWS's exact error message helps SDK consumers debug the same way.
+  if (schema.deletionProtectionEnabled === true) {
+    throw new ResourceInUseException(
+      `Table "${TableName}" cannot be deleted while DeletionProtection is enabled. ` +
+      `Use UpdateTable to set DeletionProtectionEnabled=false first.`,
+    );
+  }
   const out = await deleteTable(store, { tableName: TableName });
   return { TableDescription: { TableName: schema.tableName, TableStatus: out.tableDescription.tableStatus, KeySchema: buildKeySchema(schema), GlobalSecondaryIndexes: schema.gsis?.map(g => ({ IndexName: g.indexName, KeySchema: buildGSIKeySchema(g), Projection: g.projection, IndexStatus: 'DELETING' })) ?? [] } };
 }
@@ -1135,6 +1182,25 @@ async function handleUpdateTable(store: ItemStore, body: Record<string, unknown>
     billingMode: b.BillingMode,
     provisionedThroughput: b.ProvisionedThroughput,
   });
+
+  // Apply previously-PARTIAL UpdateTable fields directly on the schema.
+  // The store's existing updateTable helper only handles GSIs + billing;
+  // these are small, sync edits.
+  if (typeof b.DeletionProtectionEnabled === 'boolean') {
+    store.setDeletionProtection(TableName, b.DeletionProtectionEnabled);
+  }
+  if (b.StreamSpecification && typeof b.StreamSpecification === 'object') {
+    const ss = b.StreamSpecification as { StreamEnabled?: boolean; StreamViewType?: string };
+    if (ss.StreamEnabled === true) {
+      store.enableStream(TableName, ss.StreamViewType);
+    } else if (ss.StreamEnabled === false) {
+      store.disableStream(TableName);
+    }
+  }
+  if (b.TableClass) {
+    store.setTableClass(TableName, b.TableClass);
+  }
+
   const schema = out.tableDescription;
   return { TableDescription: { TableName: schema.tableName, TableStatus: 'UPDATING', KeySchema: buildKeySchema(schema), GlobalSecondaryIndexes: schema.gsis?.map(g => ({ IndexName: g.indexName, KeySchema: buildGSIKeySchema(g), Projection: g.projection, IndexStatus: 'ACTIVE' })) ?? [] } };
 }
