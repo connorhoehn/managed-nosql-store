@@ -29,7 +29,13 @@ import {
   createComposeYaml,
   nodeNames,
   nodePorts,
+  progress,
+  startHeartbeat,
+  markOutcome,
+  writeSummary,
 } from './fixtures/cluster';
+
+const TEST = 'network-partition';
 
 const STRESS = process.env['STRESS_TEST'] === '1';
 const NODE_COUNT = parseInt(process.env['CLUSTER_SIZE'] ?? '3', 10);
@@ -261,6 +267,7 @@ describe.skipIf(!STRESS)(`${NODE_COUNT}-node Raft cluster — network partition 
   let clusterNetwork = '';
 
   beforeAll(async () => {
+    progress(TEST, 'setup-start');
     // Build the image only if it's missing — speeds up iteration.
     let needBuild = false;
     try {
@@ -277,8 +284,12 @@ describe.skipIf(!STRESS)(`${NODE_COUNT}-node Raft cluster — network partition 
     try { compose('down -v'); } catch { /* nothing to clean */ }
     console.log('Bringing up cluster...');
     compose('up -d');
+    progress(TEST, 'cluster-up');
     console.log('Waiting for leader election...');
+    const cancelHb = startHeartbeat(TEST, 'waiting for initial leader election');
     const leaderPort = await waitForLeader(60_000);
+    cancelHb();
+    progress(TEST, 'leader-elected', { leaderPort });
     console.log(`Leader on port ${leaderPort}`);
     clusterNetwork = findClusterNetwork();
     console.log(`Cluster network: ${clusterNetwork}`);
@@ -332,11 +343,14 @@ describe.skipIf(!STRESS)(`${NODE_COUNT}-node Raft cluster — network partition 
   }, TIMEOUT);
 
   afterAll(async () => {
+    progress(TEST, 'teardown');
+    writeSummary();
     console.log('Tearing down cluster...');
     try { compose('down -v'); } catch (e) { console.error('teardown error:', e); }
   }, TIMEOUT);
 
   it('isolates a follower — majority commits, minority refuses, post-heal converges', async () => {
+    progress(TEST, 'test-start', { scenario: 'isolate-follower' });
     const leaderPort = await waitForLeader(30_000);
     const leaderStatus = await getStatus(leaderPort);
     const leaderId = leaderStatus.nodeId;
@@ -353,6 +367,7 @@ describe.skipIf(!STRESS)(`${NODE_COUNT}-node Raft cluster — network partition 
       expect(res.status).toBe(200);
       phase1Keys.push(key);
     }
+    progress(TEST, 'writes-acknowledged', { phase: 1, count: phase1Keys.length });
     console.log(`Phase 1: ${phase1Keys.length} writes acked.`);
 
     // Step 2 — pick a follower to isolate.
@@ -368,6 +383,7 @@ describe.skipIf(!STRESS)(`${NODE_COUNT}-node Raft cluster — network partition 
     const isolatedIdx = CONTAINERS.indexOf(followerId!);
     const isolatedPort = PORTS[isolatedIdx];
     console.log(`Isolating follower ${followerId} (port ${isolatedPort})`);
+    progress(TEST, 'network-blocked', { nodeId: followerId, port: isolatedPort });
 
     // Step 3 — disconnect from cluster network.
     execSync(`docker network disconnect ${clusterNetwork} ${followerId}`, { stdio: 'inherit' });
@@ -420,7 +436,9 @@ describe.skipIf(!STRESS)(`${NODE_COUNT}-node Raft cluster — network partition 
     // writeWithLeaderRedirect to exhaust its attempt budget at 5+ nodes.
     // 12 000 ms > 10 000 ms dead-timeout; safe 20% slack.
     console.log(`Waiting for dead-peer detection to complete (~12s)...`);
+    const cancelDeadPeer = startHeartbeat(TEST, 'waiting for dead-peer detection');
     await new Promise(r => setTimeout(r, 12_000));
+    cancelDeadPeer();
 
     // Step 5 — majority continues writing (300 items). Exclude the
     // isolated port so redirect never lands on the minority side.
@@ -435,6 +453,7 @@ describe.skipIf(!STRESS)(`${NODE_COUNT}-node Raft cluster — network partition 
       expect(res.status).toBe(200);
       phase2Keys.push(key);
     }
+    progress(TEST, 'writes-acknowledged', { phase: 2, count: phase2Keys.length });
     console.log(`Phase 2 (during isolation): ${phase2Keys.length} writes acked on majority.`);
 
     // Step 6 — minority must refuse writes.
@@ -451,11 +470,13 @@ describe.skipIf(!STRESS)(`${NODE_COUNT}-node Raft cluster — network partition 
     }
 
     // Step 7 — heal.
+    progress(TEST, 'recover', { nodeId: followerId });
     console.log(`Healing: reconnecting ${followerId}`);
     execSync(`docker network connect ${clusterNetwork} ${followerId}`, { stdio: 'inherit' });
 
     // Step 8 — wait for the isolated node to catch up. Convergence proxy:
     // its term must catch up to peers' term, and it must be reachable.
+    const cancelCatchup = startHeartbeat(TEST, `waiting for ${followerId} to catch up after heal`);
     const catchupStart = Date.now();
     const catchupDeadline = catchupStart + 60_000;
     let converged = false;
@@ -477,6 +498,7 @@ describe.skipIf(!STRESS)(`${NODE_COUNT}-node Raft cluster — network partition 
       await new Promise(r => setTimeout(r, 500));
     }
     const catchupMs = Date.now() - catchupStart;
+    cancelCatchup();
     console.log(`Catchup (term): converged=${converged} in ${catchupMs}ms. isolated=${JSON.stringify(lastIsolatedStatus)} majority=${JSON.stringify(lastMajorityStatus)}`);
     expect(converged).toBe(true);
 
@@ -493,6 +515,7 @@ describe.skipIf(!STRESS)(`${NODE_COUNT}-node Raft cluster — network partition 
       if (gi && gi.status === 200 && gi.data?.Item) { sentinelArrived = true; break; }
       await new Promise(r => setTimeout(r, 300));
     }
+    progress(TEST, 'verify-durability', { scenario: 'follower-isolate', converged, sentinelArrived, catchupMs });
     console.log(`Data convergence sentinel ${sentinelKey} arrived on rejoined node: ${sentinelArrived}`);
     expect(sentinelArrived).toBe(true);
 
@@ -527,9 +550,12 @@ describe.skipIf(!STRESS)(`${NODE_COUNT}-node Raft cluster — network partition 
     }
     expect(rejoinedMissingP1).toBe(0);
     expect(rejoinedMissingP2).toBe(0);
+    progress(TEST, 'done', { scenario: 'follower-isolate' });
+    markOutcome(TEST, 'pass');
   }, TIMEOUT);
 
   it('isolates the leader — majority elects new leader, stale leader cannot commit, post-heal converges', async () => {
+    progress(TEST, 'test-start', { scenario: 'isolate-leader' });
     // Wait for the cluster to fully quiesce after test 1's heal: all
     // three nodes must agree on the same leader. Without this, test 2's
     // initial PutItem can hit a follower mid-reconciliation and 503.
@@ -569,10 +595,12 @@ describe.skipIf(!STRESS)(`${NODE_COUNT}-node Raft cluster — network partition 
       expect(res.status).toBe(200);
       phase1Keys.push(key);
     }
+    progress(TEST, 'writes-acknowledged', { phase: 1, count: phase1Keys.length });
     console.log(`Phase 1: ${phase1Keys.length} writes acked.`);
 
     // Isolate the leader.
     console.log(`Isolating leader ${oldLeaderId}`);
+    progress(TEST, 'network-blocked', { nodeId: oldLeaderId, role: 'leader' });
     const electionStart = Date.now();
     execSync(`docker network disconnect ${clusterNetwork} ${oldLeaderId}`, { stdio: 'inherit' });
 
@@ -613,6 +641,7 @@ describe.skipIf(!STRESS)(`${NODE_COUNT}-node Raft cluster — network partition 
       await new Promise(r => setTimeout(r, 300));
     }
     const electionMs = Date.now() - electionStart;
+    progress(TEST, 'leader-elected', { nodeId: newLeaderId, port: newLeaderPort, term: newLeaderTerm, electionMs });
     console.log(`New majority leader: ${newLeaderId} (port ${newLeaderPort}, term ${newLeaderTerm}) elected+stable in ${electionMs}ms`);
     expect(newLeaderPort).not.toBeNull();
     expect(newLeaderId).not.toBe(oldLeaderId);
@@ -649,6 +678,7 @@ describe.skipIf(!STRESS)(`${NODE_COUNT}-node Raft cluster — network partition 
       expect(res.status).toBe(200);
       phase2Keys.push(key);
     }
+    progress(TEST, 'writes-acknowledged', { phase: 2, count: phase2Keys.length });
     console.log(`Phase 2 (after re-election): ${phase2Keys.length} writes acked.`);
 
     // Try writes against the isolated old leader. Whatever it does, none
@@ -663,11 +693,13 @@ describe.skipIf(!STRESS)(`${NODE_COUNT}-node Raft cluster — network partition 
     const isolatedAcked = isolatedWriteResults.filter(r => r.result.status === 200).map(r => r.key);
 
     // Heal.
+    progress(TEST, 'recover', { nodeId: oldLeaderId });
     console.log(`Healing: reconnecting ${oldLeaderId}`);
     execSync(`docker network connect ${clusterNetwork} ${oldLeaderId}`, { stdio: 'inherit' });
 
     // Wait for convergence — old leader must step down to follower and
     // adopt the new leader's term.
+    const cancelHealHb = startHeartbeat(TEST, `waiting for old leader ${oldLeaderId} to converge after heal`);
     const catchupStart = Date.now();
     const catchupDeadline = catchupStart + 60_000;
     let converged = false;
@@ -689,6 +721,7 @@ describe.skipIf(!STRESS)(`${NODE_COUNT}-node Raft cluster — network partition 
       await new Promise(r => setTimeout(r, 500));
     }
     const catchupMs = Date.now() - catchupStart;
+    cancelHealHb();
     console.log(`Catchup (term): converged=${converged} in ${catchupMs}ms. oldLeader=${JSON.stringify(lastOldLeaderStatus)} newLeader=${JSON.stringify(lastNewLeaderStatus)}`);
     expect(converged).toBe(true);
 
@@ -705,6 +738,7 @@ describe.skipIf(!STRESS)(`${NODE_COUNT}-node Raft cluster — network partition 
     console.log(`Data convergence sentinel ${sentinelKey} arrived on rejoined old leader: ${sentinelArrived}`);
     expect(sentinelArrived).toBe(true);
 
+    progress(TEST, 'verify-durability', { scenario: 'leader-isolate', converged, sentinelArrived, catchupMs });
     // Assertion A — phase1 + phase2 writes visible on ALL nodes.
     let perNodeMissing: Record<string, number> = {};
     for (const port of PORTS) {
@@ -739,5 +773,7 @@ describe.skipIf(!STRESS)(`${NODE_COUNT}-node Raft cluster — network partition 
       console.warn(`Note: isolated old-leader returned 200 for ${isolatedAcked.length} writes during partition (it had no quorum). Ghosts surviving heal: ${ghostsFound}.`);
     }
     expect(ghostsFound).toBe(0);
+    progress(TEST, 'done', { scenario: 'leader-isolate', ghostsFound });
+    markOutcome(TEST, 'pass');
   }, TIMEOUT);
 });
