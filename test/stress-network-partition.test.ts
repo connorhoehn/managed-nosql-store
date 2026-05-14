@@ -22,18 +22,36 @@
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { execSync } from 'child_process';
+import * as fs from 'fs';
+import * as os from 'os';
 import http from 'http';
+import {
+  createComposeYaml,
+  nodeNames,
+  nodePorts,
+} from './fixtures/cluster';
 
 const STRESS = process.env['STRESS_TEST'] === '1';
+const NODE_COUNT = parseInt(process.env['CLUSTER_SIZE'] ?? '3', 10);
 const COMPOSE_FILE = 'docker-compose-cluster.example.yml';
 const IMAGE = 'managed-nosql-store:stress-test';
-const PORTS = [8000, 8001, 8002];
-const CONTAINERS = ['ddb-0', 'ddb-1', 'ddb-2'];
+const PORTS = nodePorts(NODE_COUNT);
+const CONTAINERS = nodeNames(NODE_COUNT);
 
 interface ClusterStatus { nodeId: string; role: 'leader' | 'follower' | 'candidate'; leader: string | null; term: number }
 
 function compose(args: string): string {
-  return execSync(`docker compose -f ${COMPOSE_FILE} ${args}`, {
+  if (NODE_COUNT === 3) {
+    return execSync(`docker compose -f ${COMPOSE_FILE} ${args}`, {
+      env: { ...process.env, MNS_IMAGE: IMAGE },
+      encoding: 'utf8',
+      stdio: ['inherit', 'pipe', 'pipe'],
+    });
+  }
+  const yaml = createComposeYaml({ nodeCount: NODE_COUNT, image: IMAGE });
+  const tmpFile = os.tmpdir() + `/docker-compose-netpart-n${NODE_COUNT}.yml`;
+  fs.writeFileSync(tmpFile, yaml);
+  return execSync(`docker compose -f ${tmpFile} ${args}`, {
     env: { ...process.env, MNS_IMAGE: IMAGE },
     encoding: 'utf8',
     stdio: ['inherit', 'pipe', 'pipe'],
@@ -57,9 +75,9 @@ async function getStatus(port: number): Promise<ClusterStatus> {
   return new Promise((resolve, reject) => {
     const req = http.get(`http://127.0.0.1:${port}/cluster/status`, res => {
       let raw = '';
-      res.on('data', d => { raw += d; });
+      res.on('data', (d: Buffer) => { raw += d; });
       res.on('end', () => {
-        try { resolve(JSON.parse(raw)); }
+        try { resolve(JSON.parse(raw) as ClusterStatus); }
         catch (e) { reject(e); }
       });
     });
@@ -239,7 +257,7 @@ async function tryIsolatedWrite(port: number, key: string, table: string): Promi
   }
 }
 
-describe.skipIf(!STRESS)('3-node Raft cluster — network partition safety', () => {
+describe.skipIf(!STRESS)(`${NODE_COUNT}-node Raft cluster — network partition safety`, () => {
   let clusterNetwork = '';
 
   beforeAll(async () => {
@@ -307,7 +325,7 @@ describe.skipIf(!STRESS)('3-node Raft cluster — network partition safety', () 
           if (g.status === 200) ready++;
         } catch { /* node not ready yet */ }
       }
-      if (ready === PORTS.length) { allReady = true; break; }
+      if (ready === NODE_COUNT) { allReady = true; break; }
       await new Promise(r => setTimeout(r, 500));
     }
     expect(allReady).toBe(true);
@@ -514,7 +532,7 @@ describe.skipIf(!STRESS)('3-node Raft cluster — network partition safety', () 
       for (const port of PORTS) {
         try { statuses.push(await getStatus(port)); } catch { /* skip */ }
       }
-      if (statuses.length === 3) {
+      if (statuses.length === NODE_COUNT) {
         const leaders = new Set(statuses.map(s => s.leader));
         const roles = statuses.map(s => s.role);
         const leaderObs = statuses.find(s => s.role === 'leader');
