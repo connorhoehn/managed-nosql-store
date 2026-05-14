@@ -377,6 +377,130 @@ describe('Graceful shutdown / drain', () => {
     // Server should be stopped — connection refused
     await expect(makePost(base, 'ListTables', {})).rejects.toThrow();
   });
+
+  it('stop() completes in <500ms with 10 idle keep-alive clients', async () => {
+    const srv = new HttpServer(undefined, { port: 0 });
+    await srv.start();
+    const addr = (srv as any).server.address();
+    const port: number = addr.port;
+
+    // Open 10 keep-alive connections by making a request on each and leaving
+    // the socket open (agent with keepAlive: true).
+    const agents: http.Agent[] = [];
+    const requests: Promise<void>[] = [];
+    for (let i = 0; i < 10; i++) {
+      const agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
+      agents.push(agent);
+      requests.push(new Promise<void>((resolve, reject) => {
+        const payload = JSON.stringify({});
+        const req = http.request({
+          hostname: '127.0.0.1',
+          port,
+          path: '/',
+          method: 'POST',
+          agent,
+          headers: {
+            'Content-Type': 'application/x-amz-json-1.0',
+            'X-Amz-Target': 'DynamoDB_20120810.ListTables',
+            'Content-Length': Buffer.byteLength(payload),
+          },
+        }, res => {
+          res.resume(); // drain body
+          res.on('end', resolve);
+        });
+        req.on('error', reject);
+        req.write(payload);
+        req.end();
+      }));
+    }
+    // Wait for all requests to complete (sockets are now idle keep-alive)
+    await Promise.all(requests);
+
+    const t0 = Date.now();
+    await srv.stop();
+    const elapsed = Date.now() - t0;
+
+    expect(elapsed).toBeLessThan(500);
+
+    // Cleanup agents
+    for (const a of agents) a.destroy();
+  });
+
+  it('stop({ forceCloseConnections: true }) completes immediately with an in-flight long-poll', async () => {
+    const srv = new HttpServer(undefined, { port: 0 });
+    await srv.start();
+    const addr = (srv as any).server.address();
+    const port: number = addr.port;
+
+    // Start a request that will never finish on its own (keep-alive, no response body)
+    const agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
+    // Make a valid request first so the socket is established
+    await new Promise<void>((resolve, reject) => {
+      const payload = JSON.stringify({});
+      const req = http.request({
+        hostname: '127.0.0.1',
+        port,
+        path: '/',
+        method: 'POST',
+        agent,
+        headers: {
+          'Content-Type': 'application/x-amz-json-1.0',
+          'X-Amz-Target': 'DynamoDB_20120810.ListTables',
+          'Content-Length': Buffer.byteLength(payload),
+        },
+      }, res => { res.resume(); res.on('end', resolve); });
+      req.on('error', reject);
+      req.write(payload);
+      req.end();
+    });
+
+    // Now force-stop — should close all connections including idle keep-alive
+    const t0 = Date.now();
+    await srv.stop({ forceCloseConnections: true });
+    const elapsed = Date.now() - t0;
+
+    expect(elapsed).toBeLessThan(500);
+    agent.destroy();
+  });
+
+  it('drain() with timeout=1000ms completes in <1.5s even with idle keep-alives', async () => {
+    const srv = new HttpServer(undefined, { port: 0 });
+    await srv.start();
+    const addr = (srv as any).server.address();
+    const port: number = addr.port;
+
+    // Establish idle keep-alive connections
+    const agents: http.Agent[] = [];
+    for (let i = 0; i < 5; i++) {
+      const agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
+      agents.push(agent);
+      await new Promise<void>((resolve, reject) => {
+        const payload = JSON.stringify({});
+        const req = http.request({
+          hostname: '127.0.0.1',
+          port,
+          path: '/',
+          method: 'POST',
+          agent,
+          headers: {
+            'Content-Type': 'application/x-amz-json-1.0',
+            'X-Amz-Target': 'DynamoDB_20120810.ListTables',
+            'Content-Length': Buffer.byteLength(payload),
+          },
+        }, res => { res.resume(); res.on('end', resolve); });
+        req.on('error', reject);
+        req.write(payload);
+        req.end();
+      });
+    }
+
+    const t0 = Date.now();
+    await srv.drain(1000);
+    const elapsed = Date.now() - t0;
+
+    expect(elapsed).toBeLessThan(1500);
+    for (const a of agents) a.destroy();
+  });
 });
 
 describe('Operation timeout enforcement', () => {

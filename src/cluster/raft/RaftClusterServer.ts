@@ -529,6 +529,12 @@ export class RaftClusterServer {
 
   /**
    * Stop both HTTP server and Raft node.
+   *
+   * Order matters for fast failover: stop the Raft node FIRST so peers
+   * detect the departure immediately and begin a new election. Then close
+   * the HTTP admission layer. Closing idle keep-alive sockets before
+   * admission.stop() prevents the ~30s hang from Node's default
+   * keep-alive idle timeout.
    */
   async stop(): Promise<void> {
     if (!this.started) return;
@@ -545,13 +551,21 @@ export class RaftClusterServer {
       clearInterval(this.backupRetentionTimer);
       this.backupRetentionTimer = undefined;
     }
+
+    // Stop the Raft node first so peers detect departure and begin a new
+    // election immediately, rather than waiting for the HTTP drain to finish.
+    this.auditLog.close();
+    await this.raftNode.stop();
+
     if (this.admission) {
+      // Drop idle keep-alive sockets so nodeServer.close() inside
+      // admission.stop() is not held open by lingering connections.
+      // Node 18.2+ (guaranteed by engines: >=20) ships both APIs.
+      this.admission.nodeServer.closeIdleConnections();
       await this.admission.stop();
       this.admission = null;
     }
 
-    this.auditLog.close();
-    await this.raftNode.stop();
     this.started = false;
   }
 
@@ -578,6 +592,9 @@ export class RaftClusterServer {
       await this.stop();
       return;
     }
+    // Drop idle keep-alive sockets immediately — they're not in-flight and
+    // would otherwise hold nodeServer.close() open until their idle timeout.
+    this.admission.nodeServer.closeIdleConnections();
     const deadline = Date.now() + timeoutMs;
     while (this.admission.inFlightCount() > 0 && Date.now() < deadline) {
       await new Promise(resolve => setTimeout(resolve, 100));
