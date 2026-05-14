@@ -24,6 +24,7 @@
  */
 
 import http from 'http';
+import * as fs from 'fs';
 import {
   AdmissionHttpServer,
   type AdmissionRequest,
@@ -80,6 +81,13 @@ const WRITE_OPERATIONS = new Set([
   'CreateGlobalTable',
   'UpdateGlobalTable',
   'UpdateGlobalTableSettings',
+  // Backups + PITR: writes/mutations flow through Raft so every node
+  // converges on the same registry view.
+  'CreateBackup',
+  'DeleteBackup',
+  'UpdateContinuousBackups',
+  'RestoreTableFromBackup',
+  'RestoreTableToPointInTime',
 ]);
 
 /** Operations that are read-only and can be served from local state. */
@@ -100,6 +108,10 @@ const READ_OPERATIONS = new Set([
   'DescribeGlobalTable',
   'ListGlobalTables',
   'DescribeGlobalTableSettings',
+  // Backups + PITR: reads from the local registry view kept in sync via Raft.
+  'DescribeBackup',
+  'ListBackups',
+  'DescribeContinuousBackups',
 ]);
 
 /** DDB SDKs read `__type` from the JSON body regardless of HTTP status. */
@@ -157,6 +169,8 @@ export class RaftClusterServer {
    * gated on `raftNode.isLeader()` so only one node per cluster ships.
    */
   private globalTablesRegistry: import('../../global-tables/GlobalTablesRegistry').GlobalTablesRegistry | undefined;
+  /** Optional BackupsRegistry — mirrors globalTablesRegistry pattern. */
+  private backupsRegistry: import('../../backup/BackupsRegistry').BackupsRegistry | undefined;
   /**
    * Captured after admission.start() so DescribeEndpoints returns the
    * actual bound address. Pre-listen / not-started: undefined → handlers
@@ -243,6 +257,17 @@ export class RaftClusterServer {
     }).stateMachine;
     if (sm && typeof (sm as { attachGlobalTablesRegistry?: unknown }).attachGlobalTablesRegistry === 'function') {
       (sm as { attachGlobalTablesRegistry: (r: typeof reg) => void }).attachGlobalTablesRegistry(reg);
+    }
+  }
+
+  /** Attach a BackupsRegistry — mirrors attachGlobalTablesRegistry pattern. */
+  attachBackupsRegistry(reg: import('../../backup/BackupsRegistry').BackupsRegistry): void {
+    this.backupsRegistry = reg;
+    const sm = (this.raftNode as unknown as {
+      stateMachine: import('./DynamoStateMachine').DynamoStateMachine | null;
+    }).stateMachine;
+    if (sm && typeof (sm as { attachBackupsRegistry?: unknown }).attachBackupsRegistry === 'function') {
+      (sm as { attachBackupsRegistry: (r: typeof reg) => void }).attachBackupsRegistry(reg);
     }
   }
 
@@ -806,6 +831,124 @@ export class RaftClusterServer {
         return await dispatch(this.raftNode.getStore(), `DynamoDB_20120810.UpdateGlobalTableSettings`, body, this.buildDispatchCtx());
       }
 
+      // ─── Backups + PITR (leader-only file work + Raft-coordinated registry) ──
+
+      case 'CreateBackup': {
+        if (!this.backupsRegistry) {
+          return { status: 400, body: { __type: 'ResourceNotFoundException', message: 'Backups are not enabled on this node' } };
+        }
+        // Leader creates the snapshot file locally, then proposes the record
+        // so every node's registry converges. The file stays on this leader's
+        // disk; snapshot replication across leaders is not implemented.
+        const record = this.backupsRegistry.createBackup({
+          tableName: b.TableName,
+          backupName: b.BackupName,
+        });
+        await this.raftNode.proposeBackupRecorded({
+          type: 'create-backup',
+          backupId: record.backupId,
+          backupArn: record.backupArn,
+          backupName: record.backupName,
+          tableName: record.tableName,
+          creationDateTime: record.creationDateTime,
+          backupSizeBytes: record.backupSizeBytes,
+          itemCount: record.itemCount,
+          // createBackup always returns status:'AVAILABLE' and backupType:'USER';
+          // the union types are wider but the narrowed literals are what the
+          // DynamoCommand variant expects.
+          status: record.status as 'AVAILABLE',
+          backupType: record.backupType as 'USER',
+          snapshotId: record.snapshotId,
+        });
+        return {
+          status: 200,
+          body: {
+            BackupDetails: {
+              BackupArn: record.backupArn,
+              BackupName: record.backupName,
+              BackupSizeBytes: record.backupSizeBytes,
+              BackupStatus: record.status,
+              BackupType: record.backupType,
+              BackupCreationDateTime: record.creationDateTime / 1000,
+            },
+          },
+        };
+      }
+
+      case 'DeleteBackup': {
+        if (!this.backupsRegistry) {
+          return { status: 400, body: { __type: 'ResourceNotFoundException', message: 'Backups are not enabled on this node' } };
+        }
+        // Validate the record exists before proposing deletion.
+        const toDelete = this.backupsRegistry.describeBackup(b.BackupArn);
+        await this.raftNode.proposeBackupDeleted(b.BackupArn);
+        return {
+          status: 200,
+          body: {
+            BackupDescription: {
+              BackupDetails: {
+                BackupArn: toDelete.backupArn,
+                BackupName: toDelete.backupName,
+                BackupSizeBytes: toDelete.backupSizeBytes,
+                BackupStatus: 'DELETED',
+                BackupType: toDelete.backupType,
+                BackupCreationDateTime: toDelete.creationDateTime / 1000,
+              },
+              SourceTableDetails: {
+                TableName: toDelete.tableName,
+                ItemCount: toDelete.itemCount,
+                TableSizeBytes: toDelete.backupSizeBytes,
+              },
+            },
+          },
+        };
+      }
+
+      case 'UpdateContinuousBackups': {
+        if (!this.backupsRegistry) {
+          return { status: 400, body: { __type: 'ResourceNotFoundException', message: 'Backups are not enabled on this node' } };
+        }
+        const spec = (b.PointInTimeRecoverySpecification as { PointInTimeRecoveryEnabled?: boolean } | undefined);
+        if (!spec || typeof spec !== 'object') {
+          return { status: 400, body: { __type: 'ValidationException', message: 'PointInTimeRecoverySpecification is required' } };
+        }
+        const pitrEnabled = spec.PointInTimeRecoveryEnabled === true;
+        await this.raftNode.proposeSetPitr(b.TableName, pitrEnabled);
+        // Return the updated state from the local registry (apply is sync on leader).
+        return await dispatch(this.raftNode.getStore(), `DynamoDB_20120810.DescribeContinuousBackups`, body, this.buildDispatchCtx());
+      }
+
+      case 'RestoreTableFromBackup': {
+        if (!this.backupsRegistry) {
+          return { status: 400, body: { __type: 'ResourceNotFoundException', message: 'Backups are not enabled on this node' } };
+        }
+        // Snapshot file must exist on this leader's disk. When the backup was
+        // created on a different leader, the file won't be here — cross-leader
+        // snapshot replication is not yet implemented.
+        if (!this.backupsRegistry.snapshotExists(b.BackupArn)) {
+          return {
+            status: 400,
+            body: {
+              __type: 'ResourceNotFoundException',
+              message: 'Snapshot file not available on the current leader (was likely created on a different leader). Cross-leader snapshot replication is not yet implemented.',
+            },
+          };
+        }
+        return await dispatch(this.raftNode.getStore(), `DynamoDB_20120810.RestoreTableFromBackup`, body, this.buildDispatchCtx());
+      }
+
+      case 'RestoreTableToPointInTime': {
+        if (!this.backupsRegistry) {
+          return { status: 400, body: { __type: 'ResourceNotFoundException', message: 'Backups are not enabled on this node' } };
+        }
+        // PITR restore creates a snapshot from current state on this node.
+        // If the PITR snapshot was created on a different leader the WAL files
+        // may not be here — cross-leader snapshot replication is not yet
+        // implemented. Fall through to the handler which will surface any
+        // missing snapshot via a ResourceNotFoundException.
+        return await dispatch(this.raftNode.getStore(), `DynamoDB_20120810.RestoreTableToPointInTime`, body, this.buildDispatchCtx());
+      }
+
       default:
         return { status: 400, body: { __type: 'UnknownOperationException', message: `Unknown write operation: ${opName}` } };
     }
@@ -853,6 +996,7 @@ export class RaftClusterServer {
     return {
       capacityManager: this.capacityManager,
       globalTablesRegistry: this.globalTablesRegistry,
+      backupsRegistry: this.backupsRegistry,
       serverEndpoint: this.serverEndpoint,
     };
   }

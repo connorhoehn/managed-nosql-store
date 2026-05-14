@@ -389,6 +389,24 @@ export class DistributedRaftNode {
     });
   }
 
+  // ─── Backups + PITR admin (Raft-coordinated) ──────────────────────────
+  // Mirror the registerGlobalTable / addGlobalTableReplica pattern above.
+
+  async proposeBackupRecorded(record: import('./DynamoStateMachine').DynamoCommand & { type: 'create-backup' }): Promise<void> {
+    this.requireStarted();
+    await this.propose(record);
+  }
+
+  async proposeBackupDeleted(backupArn: string): Promise<void> {
+    this.requireStarted();
+    await this.propose({ type: 'delete-backup', backupArn });
+  }
+
+  async proposeSetPitr(tableName: string, enabled: boolean): Promise<void> {
+    this.requireStarted();
+    await this.propose({ type: 'set-pitr', tableName, enabled });
+  }
+
   /**
    * Batch put: write multiple items atomically through a single Raft proposal.
    * All items must be in the same table for atomicity guarantees.

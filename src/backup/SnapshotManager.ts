@@ -120,6 +120,11 @@ export class SnapshotManager {
     return metadata;
   }
 
+  /** Returns true if the snapshot file exists locally on this node's disk. */
+  snapshotExists(snapshotId: string): boolean {
+    return fs.existsSync(path.join(this.backupDir, `${snapshotId}.json`));
+  }
+
   /**
    * Restore store from a snapshot
    */
