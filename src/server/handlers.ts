@@ -151,7 +151,7 @@ type Handler = (store: ItemStore, body: Record<string, unknown>, capacityManager
  * Extract a partition key string from an Item or Key for capacity tracking.
  * Returns a string representation of the hash key value.
  */
-function extractPartitionKeyString(store: ItemStore, tableName: string, keyOrItem: Item | Key): string {
+export function extractPartitionKeyString(store: ItemStore, tableName: string, keyOrItem: Item | Key): string {
   try {
     const schema = store.getSchema(tableName);
     const pkVal = keyOrItem[schema.hashKey.name];

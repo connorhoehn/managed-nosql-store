@@ -52,7 +52,13 @@ import {
 import { extractTraceContext, runWithTrace, currentTraceId } from '../../server/trace';
 import { assertJsonDepthAndKeys } from '../../server/validation';
 import { ValidationException } from '../../errors';
+import { CapacityManager, calculateItemSizeBytes } from '../../capacity/CapacityManager';
+import { buildWriteCapacityWithGSIs } from '../../operations/capacity';
+import { extractPartitionKeyString } from '../../server/handlers';
 import type { Item, Key } from '../../types';
+
+/** How often the adaptive-capacity sweeper runs. Matches HttpServer. */
+const ADAPTIVE_CAPACITY_SWEEP_INTERVAL_MS = 30_000;
 
 /** Operations that mutate state and must go through Raft consensus. */
 const WRITE_OPERATIONS = new Set([
@@ -151,6 +157,16 @@ export class RaftClusterServer {
    * fall back to 'localhost:8000'.
    */
   private serverEndpoint: { address: string; port: number } | undefined;
+  /**
+   * Per-node CapacityManager. Capacity accounting is a measurement
+   * surface (matches real DDB: per-router token buckets, not shared
+   * consensus state) so we run one per node and report local consumption
+   * via the standard ConsumedCapacity response field. The adaptive
+   * partition-rebalancing sweep only runs on the leader to avoid
+   * conflicting reallocation decisions across nodes.
+   */
+  private readonly capacityManager: CapacityManager;
+  private adaptiveCapacityTimer: NodeJS.Timeout | undefined;
 
   constructor(config: RaftClusterServerConfig) {
     this.httpPort = config.httpPort ?? 8000;
@@ -168,6 +184,14 @@ export class RaftClusterServer {
     const envPerTableCfg = loadPerTableThrottleConfigFromEnv();
     this.perTableCfg = { ...envPerTableCfg, ...(config.perTableThrottle ?? {}) };
     this.perTableThrottle = new PerTableThrottle(this.perTableCfg);
+
+    // Capacity manager wiring. Mirror HttpServer's env-driven config so
+    // clustered + standalone share the same partition-bucketing behavior.
+    const envBuckets = process.env['CAPACITY_PARTITION_BUCKETS'];
+    const partitionBuckets = envBuckets !== undefined
+      ? Math.max(0, Number.parseInt(envBuckets, 10) || 0)
+      : 256;
+    this.capacityManager = new CapacityManager({ partitionBuckets });
 
     const envLimits = loadBodyLimitsFromEnv();
     const limits = { ...envLimits, ...(config.bodyLimits ?? {}) };
@@ -240,13 +264,55 @@ export class RaftClusterServer {
         this.perTableThrottle.removeQuota(schema.tableName);
       }
     };
+    // Capacity-manager table registration. Fires on apply, so every
+    // node's CapacityManager has the same configured set of tables and
+    // can charge RCU/WCU + populate ConsumedCapacity response fields.
+    const syncCapacityFromSchema = (schema: { tableName: string; billingMode?: string; provisionedThroughput?: { ReadCapacityUnits?: number; WriteCapacityUnits?: number } }): void => {
+      const billingMode = schema.billingMode === 'PROVISIONED' ? 'PROVISIONED' : 'PAY_PER_REQUEST';
+      if (billingMode === 'PROVISIONED') {
+        this.capacityManager.updateTableConfig(schema.tableName, {
+          billingMode: 'PROVISIONED',
+          provisionedThroughput: {
+            ReadCapacityUnits: schema.provisionedThroughput?.ReadCapacityUnits ?? 5,
+            WriteCapacityUnits: schema.provisionedThroughput?.WriteCapacityUnits ?? 5,
+          },
+        });
+      } else {
+        this.capacityManager.updateTableConfig(schema.tableName, { billingMode: 'PAY_PER_REQUEST' });
+      }
+    };
     this.raftNode.getStore().addWriteObserver({
-      onTableCreated: syncQuotaFromSchema,
-      onTableUpdated: syncQuotaFromSchema,
+      onTableCreated: (schema): void => {
+        syncQuotaFromSchema(schema);
+        this.capacityManager.registerTable(schema.tableName);
+        syncCapacityFromSchema(schema);
+      },
+      onTableUpdated: (schema): void => {
+        syncQuotaFromSchema(schema);
+        syncCapacityFromSchema(schema);
+      },
       onTableDeleted: (tableName): void => {
         this.perTableThrottle.removeQuota(tableName);
+        this.capacityManager.unregisterTable(tableName);
       },
     });
+
+    // Leader-only adaptive-capacity sweep: rebalance per-partition WCU/RCU
+    // headroom every 30s on PROVISIONED tables. Gating on isLeader() prevents
+    // followers from making conflicting reallocation decisions. The check is
+    // cheap (just a state read on the local Raft node) so the tick itself
+    // runs everywhere; only the body short-circuits on followers.
+    this.adaptiveCapacityTimer = setInterval(() => {
+      if (!this.raftNode.isLeader()) return;
+      for (const tableName of this.capacityManager.listTables()) {
+        try {
+          this.capacityManager.runAdaptiveCapacity(tableName);
+        } catch {
+          // Defensive: a misconfigured table shouldn't kill the sweeper.
+        }
+      }
+    }, ADAPTIVE_CAPACITY_SWEEP_INTERVAL_MS);
+    this.adaptiveCapacityTimer.unref?.();
 
     // Construct + start the AdmissionHttpServer. We construct here (not in
     // the ctor) so each `start()` after a `stop()` gets a fresh listener.
@@ -276,6 +342,10 @@ export class RaftClusterServer {
   async stop(): Promise<void> {
     if (!this.started) return;
 
+    if (this.adaptiveCapacityTimer) {
+      clearInterval(this.adaptiveCapacityTimer);
+      this.adaptiveCapacityTimer = undefined;
+    }
     if (this.admission) {
       await this.admission.stop();
       this.admission = null;
@@ -575,21 +645,41 @@ export class RaftClusterServer {
           const result = await dispatch(store, `DynamoDB_20120810.PutItem`, body, this.buildDispatchCtx());
           if (result.status !== 200) return result;
         }
-        const previousItem = await this.raftNode.put(b.TableName, b.Item as Item);
+        const item = b.Item as Item;
+        // Charge local capacity before the proposal so throughput shows up
+        // on the leader's metrics even when the apply completes elsewhere.
+        try {
+          const pk = extractPartitionKeyString(store, b.TableName, item);
+          this.capacityManager.consumeWrite(b.TableName, pk, calculateItemSizeBytes(item));
+        } catch { /* schema may not be wired yet on first PutItem after a crash */ }
+        const previousItem = await this.raftNode.put(b.TableName, item);
         const responseBody: Record<string, unknown> = {};
         if (b.ReturnValues === 'ALL_OLD' && previousItem) {
           responseBody['Attributes'] = previousItem;
         }
+        const cc = buildWriteCapacityWithGSIs(b.ReturnConsumedCapacity, b.TableName, item, store.getSchema(b.TableName));
+        if (cc) responseBody['ConsumedCapacity'] = cc;
         return { status: 200, body: responseBody };
       }
 
       case 'DeleteItem': {
-        const previousItem = await this.raftNode.delete(b.TableName, b.Key as Key);
+        const store = this.raftNode.getStore();
+        const key = b.Key as Key;
+        try {
+          const pk = extractPartitionKeyString(store, b.TableName, key);
+          // DeleteItem charges 1 WCU regardless of item size (matches DDB).
+          this.capacityManager.consumeWrite(b.TableName, pk, 0);
+        } catch { /* schema lookup may fail for missing table — DDB would 4xx downstream */ }
+        const previousItem = await this.raftNode.delete(b.TableName, key);
         const responseBody: Record<string, unknown> = {};
         if (b.ReturnValues === 'ALL_OLD' && previousItem) {
           responseBody['Attributes'] = previousItem;
         }
-        return { status: 200, body: previousItem ? responseBody : {} };
+        // DeleteItem ConsumedCapacity uses the deleted item's size when present
+        // (or 0 when no item existed — still charged 1 WCU for the attempted delete).
+        const cc = buildWriteCapacityWithGSIs(b.ReturnConsumedCapacity, b.TableName, previousItem ?? key, store.getSchema(b.TableName));
+        if (cc) responseBody['ConsumedCapacity'] = cc;
+        return { status: 200, body: previousItem || cc ? responseBody : {} };
       }
 
       case 'UpdateItem':
@@ -689,6 +779,7 @@ export class RaftClusterServer {
    */
   private buildDispatchCtx(): import('../../server/handlers').DispatchContext {
     return {
+      capacityManager: this.capacityManager,
       globalTablesRegistry: this.globalTablesRegistry,
       serverEndpoint: this.serverEndpoint,
     };
