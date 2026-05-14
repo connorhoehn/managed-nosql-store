@@ -181,3 +181,72 @@ describe('Decimal precision in sort key comparisons (Bug #2)', () => {
     expect(descLabels).toEqual(['99', '98', '97']);
   });
 });
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Bug fix: begins_with on Binary sort key in KeyConditionExpression
+// Wave 8 added Binary support to condition.ts but missed the parallel
+// buildSortFilter() evaluator in key-condition.ts.
+// ─────────────────────────────────────────────────────────────────────────────
+describe('begins_with on Binary sort key (KeyConditionExpression)', () => {
+  let store: ItemStore;
+
+  // B type in AttributeValue is Uint8Array
+  const u8 = (bytes: number[]) => new Uint8Array(bytes);
+
+  beforeEach(async () => {
+    store = new ItemStore();
+    await createTable(store, {
+      tableName: 'bin-sk-test',
+      hashKey: { name: 'pk', type: 'S' },
+      sortKey: { name: 'sk', type: 'B' },
+    });
+
+    // Insert items with binary sort keys:
+    //   [0x01, 0x02, 0x03]  — prefix [0x01, 0x02] matches
+    //   [0x01, 0x02, 0xFF]  — prefix [0x01, 0x02] matches
+    //   [0x01, 0x03, 0x00]  — prefix [0x01, 0x02] does NOT match
+    //   [0x02, 0x00]        — prefix [0x01, 0x02] does NOT match
+    await putItem(store, { tableName: 'bin-sk-test', item: { pk: { S: 'p1' }, sk: { B: u8([0x01, 0x02, 0x03]) }, label: { S: 'match-1' } } });
+    await putItem(store, { tableName: 'bin-sk-test', item: { pk: { S: 'p1' }, sk: { B: u8([0x01, 0x02, 0xFF]) }, label: { S: 'match-2' } } });
+    await putItem(store, { tableName: 'bin-sk-test', item: { pk: { S: 'p1' }, sk: { B: u8([0x01, 0x03, 0x00]) }, label: { S: 'no-match-1' } } });
+    await putItem(store, { tableName: 'bin-sk-test', item: { pk: { S: 'p1' }, sk: { B: u8([0x02, 0x00]) },       label: { S: 'no-match-2' } } });
+  });
+
+  it('returns items whose binary sk starts with the given prefix bytes', async () => {
+    const result = await query(store, {
+      tableName: 'bin-sk-test',
+      keyConditionExpression: 'pk = :pk AND begins_with(sk, :prefix)',
+      expressionAttributeValues: {
+        ':pk': { S: 'p1' },
+        ':prefix': { B: u8([0x01, 0x02]) },
+      },
+    });
+    expect(result.items).toHaveLength(2);
+    const labels = result.items.map(i => (i.label as { S: string }).S).sort();
+    expect(labels).toEqual(['match-1', 'match-2']);
+  });
+
+  it('returns empty when no items match the prefix (not silent-empty from missing B branch)', async () => {
+    const result = await query(store, {
+      tableName: 'bin-sk-test',
+      keyConditionExpression: 'pk = :pk AND begins_with(sk, :prefix)',
+      expressionAttributeValues: {
+        ':pk': { S: 'p1' },
+        ':prefix': { B: u8([0xFF, 0xFF]) },
+      },
+    });
+    expect(result.items).toHaveLength(0);
+  });
+
+  it('exact single-byte prefix returns all items starting with that byte', async () => {
+    const result = await query(store, {
+      tableName: 'bin-sk-test',
+      keyConditionExpression: 'pk = :pk AND begins_with(sk, :prefix)',
+      expressionAttributeValues: {
+        ':pk': { S: 'p1' },
+        ':prefix': { B: u8([0x01]) },
+      },
+    });
+    expect(result.items).toHaveLength(3);
+  });
+});

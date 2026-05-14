@@ -687,6 +687,17 @@ function applyAdd(body: string, item: Item, ctx: ExpressionContext): void {
         item[attrName] = { SS: [...new Set([...existing.SS, ...delta.SS])] };
       } else if ('NS' in existing && 'NS' in delta) {
         item[attrName] = { NS: [...new Set([...existing.NS, ...delta.NS])] };
+      } else if ('BS' in existing && 'BS' in delta) {
+        // Byte-wise deduplication: mirror the applyDelete BS pattern
+        const merged: Uint8Array[] = [...existing.BS];
+        for (const newElem of delta.BS) {
+          const newBuf = Buffer.from(newElem);
+          const alreadyPresent = merged.some(existElem =>
+            Buffer.from(existElem).equals(newBuf)
+          );
+          if (!alreadyPresent) merged.push(newElem);
+        }
+        item[attrName] = { BS: merged };
       } else throw new ValidationException('ADD type mismatch');
     }
   }
