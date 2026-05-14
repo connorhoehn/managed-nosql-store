@@ -95,7 +95,25 @@ export type DynamoCommand =
       type: 'remove-global-table-replica';
       globalTableName: string;
       regionName: string;
-    };
+    }
+  // ─── Backups + PITR admin (Raft-coordinated registry) ───────────────────
+  // Payload carries everything the registry needs; no snapshot I/O —
+  // the leader already wrote the file before proposing.
+  | {
+      type: 'create-backup';
+      backupId: string;
+      backupArn: string;
+      backupName: string;
+      tableName: string;
+      creationDateTime: number;
+      backupSizeBytes: number;
+      itemCount: number;
+      status: 'AVAILABLE';
+      backupType: 'USER';
+      snapshotId: string;
+    }
+  | { type: 'delete-backup'; backupArn: string }
+  | { type: 'set-pitr'; tableName: string; enabled: boolean };
 
 /**
  * Result of applying a command.
@@ -108,7 +126,10 @@ export type DynamoCommandResult =
   | { type: 'set-ttl-attribute' }
   | { type: 'register-global-table' }
   | { type: 'add-global-table-replica' }
-  | { type: 'remove-global-table-replica' };
+  | { type: 'remove-global-table-replica' }
+  | { type: 'create-backup' }
+  | { type: 'delete-backup' }
+  | { type: 'set-pitr' };
 
 /** A single table block in a snapshot. */
 export interface SnapshotTable {
@@ -189,6 +210,8 @@ export class DynamoStateMachine extends RaftStateMachineBase<DynamoCommand, Dyna
    * Single-region single-node deployments leave this undefined.
    */
   private globalTablesRegistry: import('../../global-tables/GlobalTablesRegistry').GlobalTablesRegistry | undefined;
+  /** Optional BackupsRegistry — mirrors globalTablesRegistry pattern. */
+  private backupsRegistry: import('../../backup/BackupsRegistry').BackupsRegistry | undefined;
 
   constructor(clusterConfig: RaftClusterConfig) {
     super(clusterConfig);
@@ -203,6 +226,11 @@ export class DynamoStateMachine extends RaftStateMachineBase<DynamoCommand, Dyna
    */
   attachGlobalTablesRegistry(reg: import('../../global-tables/GlobalTablesRegistry').GlobalTablesRegistry): void {
     this.globalTablesRegistry = reg;
+  }
+
+  /** Attach a BackupsRegistry — mirrors attachGlobalTablesRegistry pattern. */
+  attachBackupsRegistry(reg: import('../../backup/BackupsRegistry').BackupsRegistry): void {
+    this.backupsRegistry = reg;
   }
 
   // ─── Entity-level stubs ─────────────────────────────────────────────────
@@ -345,6 +373,43 @@ export class DynamoStateMachine extends RaftStateMachineBase<DynamoCommand, Dyna
           });
         }
         return { type: 'remove-global-table-replica' };
+      }
+
+      // ─── Backups + PITR admin commands (Raft-coordinated) ────────────────
+      // All three are idempotent: re-applying after restart/snapshot restore
+      // must reach the same state. No snapshot I/O — leader pre-computed
+      // everything and embedded it in the payload before proposing.
+
+      case 'create-backup': {
+        if (this.backupsRegistry) {
+          this.backupsRegistry.recordBackup({
+            backupId: command.backupId,
+            backupArn: command.backupArn,
+            backupName: command.backupName,
+            tableName: command.tableName,
+            creationDateTime: command.creationDateTime,
+            backupSizeBytes: command.backupSizeBytes,
+            itemCount: command.itemCount,
+            status: command.status,
+            backupType: command.backupType,
+            snapshotId: command.snapshotId,
+          });
+        }
+        return { type: 'create-backup' };
+      }
+
+      case 'delete-backup': {
+        if (this.backupsRegistry) {
+          this.backupsRegistry.recordBackupDeletion(command.backupArn);
+        }
+        return { type: 'delete-backup' };
+      }
+
+      case 'set-pitr': {
+        if (this.backupsRegistry) {
+          this.backupsRegistry.recordPitrChange(command.tableName, command.enabled);
+        }
+        return { type: 'set-pitr' };
       }
 
       default:

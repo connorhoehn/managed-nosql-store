@@ -223,6 +223,36 @@ export class BackupsRegistry {
     }
   }
 
+  /** Whether the snapshot file for the given backup exists on this node's disk. */
+  snapshotExists(backupArn: string): boolean {
+    const r = this.backups.get(backupArn);
+    if (!r) return false;
+    return this.snapshotManager.snapshotExists(r.snapshotId);
+  }
+
+  // ─── Raft-apply-side record mutations (no snapshot I/O) ──────────────
+  // Called from DynamoStateMachine.applyCommand on every node; idempotent.
+
+  recordBackup(record: BackupRecord): void {
+    this.backups.set(record.backupArn, { ...record });
+  }
+
+  recordBackupDeletion(backupArn: string): void {
+    this.backups.delete(backupArn);
+  }
+
+  recordPitrChange(tableName: string, enabled: boolean): void {
+    const state = this.getOrInitContinuousState(tableName);
+    state.pointInTimeRecoveryStatus = enabled ? 'ENABLED' : 'DISABLED';
+    if (enabled) {
+      state.earliestRestorableDateTime = state.earliestRestorableDateTime ?? Date.now();
+      state.latestRestorableDateTime = Date.now();
+    } else {
+      state.earliestRestorableDateTime = undefined;
+      state.latestRestorableDateTime = undefined;
+    }
+  }
+
   // ─── Continuous backups + PITR ────────────────────────────────────────
 
   describeContinuousBackups(tableName: string): ContinuousBackupsState {
