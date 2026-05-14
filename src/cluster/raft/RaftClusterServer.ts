@@ -64,6 +64,7 @@ import type { Item, Key } from '../../types';
 // The ./dist/* wildcard export in distributed-core's package.json covers this path.
 import { RaftMembershipManager } from 'distributed-core/dist/cluster/raft/membership/RaftMembershipManager';
 import { MembershipAdapter } from './MembershipAdapter';
+import { safeCompare } from './safeCompare';
 
 /** How often the adaptive-capacity sweeper runs. Matches HttpServer. */
 const ADAPTIVE_CAPACITY_SWEEP_INTERVAL_MS = 30_000;
@@ -179,6 +180,13 @@ export interface RaftClusterServerConfig {
    * Operators wire this via env or the config object passed to RaftClusterServer.
    */
   httpPeerEndpoints?: Record<string, string>;
+  /**
+   * Shared-secret token required on admin endpoints. Read from
+   * MNS_ADMIN_TOKEN env when not supplied via config. When unset,
+   * the admin endpoints are OPEN (legacy v0.5 behavior) — print a
+   * one-line stderr warning at start() so operators see it.
+   */
+  adminToken?: string;
 }
 
 /**
@@ -238,6 +246,13 @@ export class RaftClusterServer {
    * Populated from RaftClusterServerConfig.httpPeerEndpoints at construction.
    */
   private readonly httpPeerEndpoints: Record<string, string>;
+  /**
+   * Resolved admin token. Empty string means the admin endpoints are open
+   * (legacy v0.5 behavior). Resolved from config.adminToken → env at start().
+   */
+  private adminToken = '';
+  /** Raw value from the config object — resolved at start() once env is ready. */
+  private readonly _configAdminToken: string | undefined;
 
   constructor(config: RaftClusterServerConfig) {
     this.httpPort = config.httpPort ?? 8000;
@@ -265,6 +280,9 @@ export class RaftClusterServer {
     this.capacityManager = new CapacityManager({ partitionBuckets });
 
     this.httpPeerEndpoints = config.httpPeerEndpoints ?? {};
+    // Stash the config-level token so start() can resolve it once (env may
+    // not be fully populated at construction time in some test harnesses).
+    this._configAdminToken = config.adminToken;
 
     const envLimits = loadBodyLimitsFromEnv();
     const limits = { ...envLimits, ...(config.bodyLimits ?? {}) };
@@ -437,6 +455,13 @@ export class RaftClusterServer {
       this.serverEndpoint = { address: host, port: addr.port };
     }
 
+    // Resolve admin token: config value takes precedence over env, env over
+    // nothing. An empty resolved value means the legacy-open path.
+    this.adminToken = this._configAdminToken ?? process.env['MNS_ADMIN_TOKEN'] ?? '';
+    if (!this.adminToken) {
+      process.stderr.write('[RaftCluster] WARNING: admin endpoints unauthenticated (set MNS_ADMIN_TOKEN to enable)\n');
+    }
+
     this.started = true;
     console.log(
       `[RaftCluster] Node ${this.raftNode.config.nodeId} (${this.raftNode.getRole()}) started — ` +
@@ -548,12 +573,28 @@ export class RaftClusterServer {
     // Dynamic Raft membership — leader-only admin endpoints.
     // Joint-consensus protocol is handled by RaftMembershipManager (distributed-core).
     if (req.method === 'POST' && (req.url === '/cluster/membership/add' || req.url === '/cluster/membership/remove')) {
+      if (this.adminToken) {
+        const got = (req.headers['authorization'] || '').toString();
+        const expected = `Bearer ${this.adminToken}`;
+        if (!safeCompare(got, expected)) {
+          res.json(401, { __type: 'AccessDeniedException', message: 'Unauthorized' }, { 'Content-Type': DDB_CT });
+          return;
+        }
+      }
       return this.handleMembershipChange(req, res);
     }
 
     // Snapshot replication: receive snapshot bytes from the leader.
     // Bypasses the admission body-size cap — snapshots can be large.
     if (req.method === 'POST' && req.url === '/backup/snapshot-replicate') {
+      if (this.adminToken) {
+        const got = (req.headers['authorization'] || '').toString();
+        const expected = `Bearer ${this.adminToken}`;
+        if (!safeCompare(got, expected)) {
+          res.json(401, { __type: 'AccessDeniedException', message: 'Unauthorized' }, { 'Content-Type': DDB_CT });
+          return;
+        }
+      }
       return this.handleSnapshotReplicate(req, res);
     }
 
@@ -561,6 +602,14 @@ export class RaftClusterServer {
     // the push (e.g. was offline during CreateBackup).
     const fetchMatch = req.method === 'GET' && req.url?.match(/^\/backup\/snapshot\/([^/]+)$/);
     if (fetchMatch) {
+      if (this.adminToken) {
+        const got = (req.headers['authorization'] || '').toString();
+        const expected = `Bearer ${this.adminToken}`;
+        if (!safeCompare(got, expected)) {
+          res.json(401, { __type: 'AccessDeniedException', message: 'Unauthorized' }, { 'Content-Type': DDB_CT });
+          return;
+        }
+      }
       return this.handleSnapshotFetch(fetchMatch[1], res);
     }
 
@@ -1524,6 +1573,9 @@ export class RaftClusterServer {
   ): Promise<{ status: number; body: string }> {
     return new Promise((resolve, reject) => {
       const url = new URL(path, baseUrl);
+      const extraHeaders: Record<string, string> = this.adminToken
+        ? { Authorization: `Bearer ${this.adminToken}` }
+        : {};
       const opts: http.RequestOptions = {
         hostname: url.hostname,
         port: url.port ? Number(url.port) : 80,
@@ -1532,6 +1584,7 @@ export class RaftClusterServer {
         headers: {
           'Content-Type': 'application/json',
           'Content-Length': Buffer.byteLength(body),
+          ...extraHeaders,
         },
       };
       const req = http.request(opts, rsp => {
@@ -1559,11 +1612,15 @@ export class RaftClusterServer {
   ): Promise<{ status: number; body: string }> {
     return new Promise((resolve, reject) => {
       const url = new URL(path, baseUrl);
+      const extraHeaders: Record<string, string> = this.adminToken
+        ? { Authorization: `Bearer ${this.adminToken}` }
+        : {};
       const opts: http.RequestOptions = {
         hostname: url.hostname,
         port: url.port ? Number(url.port) : 80,
         path: url.pathname,
         method: 'GET',
+        headers: Object.keys(extraHeaders).length ? extraHeaders : undefined,
       };
       const req = http.request(opts, rsp => {
         let raw = '';

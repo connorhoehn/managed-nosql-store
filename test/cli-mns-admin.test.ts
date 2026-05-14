@@ -16,12 +16,13 @@ let testCounter = 7000;
 
 // ─── Cluster helpers ──────────────────────────────────────────────────────────
 
-function createCluster(count = 3): RaftClusterServer[] {
+function createCluster(count = 3, adminToken?: string): RaftClusterServer[] {
   const prefix = `cli-t${testCounter++}`;
   const nodeIds = Array.from({ length: count }, (_, i) => `${prefix}-${i}`);
   return nodeIds.map(nodeId => new RaftClusterServer({
     httpPort: 0,
     httpHost: '127.0.0.1',
+    ...(adminToken ? { adminToken } : {}),
     raft: {
       nodeId,
       peers: nodeIds.filter(id => id !== nodeId),
@@ -234,4 +235,26 @@ describe('mns-admin CLI', () => {
     // No stack trace in stderr
     expect(result.stderr).not.toContain('at Object.<anonymous>');
   }, 10_000);
+
+  // ── Test 8: admin-token auth — 401 without token; success with token ──────
+  it('add-node without --admin-token exits 1 with auth error; with correct token succeeds', async () => {
+    servers = createCluster(3, 'cli-test-token');
+    await Promise.all(servers.map(s => s.start()));
+    const leader = await findLeader(servers);
+    const port = getPort(leader);
+
+    // Without the token: must exit 1 with auth error message.
+    const noToken = await runCli([`--endpoint=http://127.0.0.1:${port}`, 'add-node', 'bogus-cli-node']);
+    expect(noToken.exitCode).toBe(1);
+    expect(noToken.stderr).toMatch(/admin endpoint rejected the token/i);
+
+    // With the correct token: must succeed or return a clean membership error
+    // (no auth rejection — addServer may still fail if the node isn't reachable).
+    const withToken = await runCli(
+      [`--endpoint=http://127.0.0.1:${port}`, `--admin-token=cli-test-token`, 'add-node', 'bogus-cli-node'],
+    );
+    // If it passes auth, we get either success (0) or a membership/timeout
+    // error (1) — but NOT the auth-specific rejection message.
+    expect(withToken.stderr).not.toMatch(/admin endpoint rejected the token/i);
+  }, TIMEOUT_MS);
 });

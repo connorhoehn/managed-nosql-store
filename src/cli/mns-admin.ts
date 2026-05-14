@@ -26,6 +26,7 @@ import { URL } from 'url';
 interface ParsedArgs {
   endpoint: string;
   json: boolean;
+  adminToken: string;
   command: string[];
 }
 
@@ -33,6 +34,8 @@ function parseArgs(argv: string[]): ParsedArgs {
   const raw = argv.slice(2); // drop 'node' and script path
   let endpoint = process.env['DDB_ENDPOINT'] ?? 'http://localhost:8000';
   let json = false;
+  // Falls back to MNS_ADMIN_TOKEN env so operators can set it once per shell.
+  let adminToken = process.env['MNS_ADMIN_TOKEN'] ?? '';
   const command: string[] = [];
 
   for (const arg of raw) {
@@ -40,12 +43,14 @@ function parseArgs(argv: string[]): ParsedArgs {
       endpoint = arg.slice('--endpoint='.length);
     } else if (arg === '--json') {
       json = true;
+    } else if (arg.startsWith('--admin-token=')) {
+      adminToken = arg.slice('--admin-token='.length);
     } else {
       command.push(arg);
     }
   }
 
-  return { endpoint, json, command };
+  return { endpoint, json, adminToken, command };
 }
 
 // ─── HTTP helpers ─────────────────────────────────────────────────────────────
@@ -119,9 +124,21 @@ function getRequest(endpoint: string, path: string): Promise<HttpResponse> {
   return httpRequest(endpoint, 'GET', path, {});
 }
 
-function postJson(endpoint: string, path: string, body: unknown): Promise<HttpResponse> {
+function postJson(endpoint: string, path: string, body: unknown, extraHeaders?: Record<string, string>): Promise<HttpResponse> {
   const data = JSON.stringify(body);
-  return httpRequest(endpoint, 'POST', path, { 'Content-Type': 'application/json' }, data);
+  return httpRequest(endpoint, 'POST', path, { 'Content-Type': 'application/json', ...(extraHeaders ?? {}) }, data);
+}
+
+/** Build the Authorization header when a token is provided. */
+function authHeader(adminToken: string): Record<string, string> {
+  return adminToken ? { Authorization: `Bearer ${adminToken}` } : {};
+}
+
+/** Handle a 401 response from an admin endpoint with a clear error message. */
+function check401(res: HttpResponse): void {
+  if (res.status === 401) {
+    die('admin endpoint rejected the token (check --admin-token or $MNS_ADMIN_TOKEN)');
+  }
 }
 
 function ddbRequest(endpoint: string, target: string, body: unknown): Promise<HttpResponse> {
@@ -207,8 +224,9 @@ async function cmdStatus(endpoint: string, jsonMode: boolean): Promise<void> {
   );
 }
 
-async function cmdAddNode(endpoint: string, nodeId: string, jsonMode: boolean): Promise<void> {
-  const res = await postJson(endpoint, '/cluster/membership/add', { nodeId });
+async function cmdAddNode(endpoint: string, nodeId: string, jsonMode: boolean, adminToken = ''): Promise<void> {
+  const res = await postJson(endpoint, '/cluster/membership/add', { nodeId }, authHeader(adminToken));
+  check401(res);
   if (res.status !== 200) {
     die(`add-node failed (HTTP ${res.status}): ${extractErrorMessage(res.body)}`);
   }
@@ -226,8 +244,9 @@ async function cmdAddNode(endpoint: string, nodeId: string, jsonMode: boolean): 
   }
 }
 
-async function cmdRemoveNode(endpoint: string, nodeId: string, jsonMode: boolean): Promise<void> {
-  const res = await postJson(endpoint, '/cluster/membership/remove', { nodeId });
+async function cmdRemoveNode(endpoint: string, nodeId: string, jsonMode: boolean, adminToken = ''): Promise<void> {
+  const res = await postJson(endpoint, '/cluster/membership/remove', { nodeId }, authHeader(adminToken));
+  check401(res);
   if (res.status !== 200) {
     die(`remove-node failed (HTTP ${res.status}): ${extractErrorMessage(res.body)}`);
   }
@@ -368,7 +387,7 @@ async function cmdBackupsRestore(
 
 function usage(): never {
   process.stderr.write(
-    'Usage: mns-admin [--endpoint=<url>] [--json] <command> [args]\n' +
+    'Usage: mns-admin [--endpoint=<url>] [--json] [--admin-token=<token>] <command> [args]\n' +
     '\n' +
     'Commands:\n' +
     '  status                                     show node role, leader, term\n' +
@@ -379,8 +398,9 @@ function usage(): never {
     '  backups restore <backup-arn> --target=<t>  restore a backup to new table\n' +
     '\n' +
     'Flags:\n' +
-    '  --endpoint=<url>  API base URL (default: $DDB_ENDPOINT or http://localhost:8000)\n' +
-    '  --json            emit raw JSON output\n'
+    '  --endpoint=<url>      API base URL (default: $DDB_ENDPOINT or http://localhost:8000)\n' +
+    '  --json                emit raw JSON output\n' +
+    '  --admin-token=<token> Bearer token for admin endpoints (default: $MNS_ADMIN_TOKEN)\n'
   );
   process.exit(1);
 }
@@ -388,7 +408,7 @@ function usage(): never {
 // ─── Main ─────────────────────────────────────────────────────────────────────
 
 async function main(): Promise<void> {
-  const { endpoint, json, command } = parseArgs(process.argv);
+  const { endpoint, json, adminToken, command } = parseArgs(process.argv);
 
   if (command.length === 0) usage();
 
@@ -402,14 +422,14 @@ async function main(): Promise<void> {
   if (cmd === 'add-node') {
     const nodeId = command[1];
     if (!nodeId) die('add-node requires a <node-id> argument');
-    await cmdAddNode(endpoint, nodeId, json);
+    await cmdAddNode(endpoint, nodeId, json, adminToken);
     return;
   }
 
   if (cmd === 'remove-node') {
     const nodeId = command[1];
     if (!nodeId) die('remove-node requires a <node-id> argument');
-    await cmdRemoveNode(endpoint, nodeId, json);
+    await cmdRemoveNode(endpoint, nodeId, json, adminToken);
     return;
   }
 
