@@ -19,7 +19,7 @@
 
 import { HttpServer } from './server/HttpServer';
 import { initTracing } from './observability/tracing';
-import { createEncryptionProvider } from 'distributed-core';
+import { createEncryptionProvider, parseEnvNumber } from 'distributed-core';
 import type { EncryptionProvider } from 'distributed-core';
 
 // ─── Process-level resilience guards ──────────────────────────────────────
@@ -57,7 +57,7 @@ process.on('uncaughtException', (err: Error) => {
   // unblocks) than from a hard exit that takes the node out of quorum.
 });
 
-const port = parseInt(process.env['PORT'] ?? '8000', 10);
+const port = parseEnvNumber('PORT', 8000);
 const host = process.env['HOST'] ?? '0.0.0.0';
 const nodeId = process.env['NODE_ID'];
 
@@ -100,7 +100,7 @@ async function main() {
 
     const peersRaw = process.env['CLUSTER_NODES'] ?? '';
     const peers = peersRaw.split(',').map(s => s.trim()).filter(Boolean);
-    const clusterPort = parseInt(process.env['CLUSTER_PORT'] ?? '9000', 10);
+    const clusterPort = parseEnvNumber('CLUSTER_PORT', 9000);
     const seedsRaw = process.env['CLUSTER_SEEDS'] ?? '';
     const seedNodes = seedsRaw.split(',').map(s => s.trim()).filter(Boolean);
     const dataDir = process.env['DATA_DIR'] ?? './data/raft';

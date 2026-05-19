@@ -10,6 +10,7 @@
  *   BENCH_JSON              set to "1" for machine-readable JSON output
  */
 
+import { parseEnvNumber } from 'distributed-core';
 import { runBench } from './harness';
 import { formatText, formatJson } from './summary';
 
@@ -21,10 +22,10 @@ import { formatText, formatJson } from './summary';
 const pkg: { version: string } = require('../../package.json');
 
 const workload = process.env['BENCH_WORKLOAD'] ?? 'mixed';
-const durationSeconds = parseInt(process.env['BENCH_DURATION_SECONDS'] ?? '30', 10);
-const concurrency = parseInt(process.env['BENCH_CONCURRENCY'] ?? '32', 10);
-const warmupSeconds = parseInt(process.env['BENCH_WARMUP_SECONDS'] ?? '5', 10);
-const tableSize = parseInt(process.env['BENCH_TABLE_SIZE'] ?? '100000', 10);
+const durationSeconds = parseEnvNumber('BENCH_DURATION_SECONDS', 30);
+const concurrency = parseEnvNumber('BENCH_CONCURRENCY', 32);
+const warmupSeconds = parseEnvNumber('BENCH_WARMUP_SECONDS', 5);
+const tableSize = parseEnvNumber('BENCH_TABLE_SIZE', 100000);
 const emitJson = process.env['BENCH_JSON'] === '1';
 
 async function main(): Promise<void> {

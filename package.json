@@ -38,7 +38,7 @@
     "@opentelemetry/resources": "^2.7.1",
     "@opentelemetry/sdk-trace-node": "^2.7.1",
     "@opentelemetry/semantic-conventions": "^1.41.1",
-    "distributed-core": "github:connorhoehn/distributed-core#v0.22.0"
+    "distributed-core": "github:connorhoehn/distributed-core#v0.23.0"
   },
   "devDependencies": {
     "@aws-sdk/client-dynamodb": "^3.1043.0",

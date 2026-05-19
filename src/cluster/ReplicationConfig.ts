@@ -12,6 +12,8 @@
  * (mixed-mode clusters are not supported).
  */
 
+import { parseEnvNumber } from 'distributed-core';
+
 export type ReplicationMode = 'raft' | 'quorum';
 
 export interface QuorumReplicationOptions {
@@ -124,12 +126,12 @@ export function replicationConfigFromEnv(): ReplicationConfig {
   return resolveReplicationConfig({
     mode,
     quorum: {
-      replicationFactor: parseInt(process.env['QUORUM_RF'] ?? '3', 10),
-      writeQuorum: parseInt(process.env['QUORUM_W'] ?? '2', 10),
-      readQuorum: parseInt(process.env['QUORUM_R'] ?? '1', 10),
-      replicaTimeoutMs: parseInt(process.env['QUORUM_TIMEOUT_MS'] ?? '5000', 10),
-      hintRetentionMs: parseInt(process.env['QUORUM_HINT_RETENTION_MS'] ?? '14400000', 10),
-      maxHintsPerTarget: parseInt(process.env['QUORUM_MAX_HINTS'] ?? '10000', 10),
+      replicationFactor: parseEnvNumber('QUORUM_RF', 3),
+      writeQuorum: parseEnvNumber('QUORUM_W', 2),
+      readQuorum: parseEnvNumber('QUORUM_R', 1),
+      replicaTimeoutMs: parseEnvNumber('QUORUM_TIMEOUT_MS', 5000),
+      hintRetentionMs: parseEnvNumber('QUORUM_HINT_RETENTION_MS', 14400000),
+      maxHintsPerTarget: parseEnvNumber('QUORUM_MAX_HINTS', 10000),
     },
   });
 }

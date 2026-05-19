@@ -22,6 +22,7 @@
 import {
   Cluster,
   NotLeaderError,
+  parseEnvNumber,
 } from 'distributed-core';
 import type {
   ClusterConfig,
@@ -660,7 +661,7 @@ export function createRaftNodeFromEnv(): DistributedRaftNode {
   const peersRaw = process.env['CLUSTER_NODES'] ?? '';
   const peers = peersRaw.split(',').map(s => s.trim()).filter(Boolean);
 
-  const clusterPort = parseInt(process.env['CLUSTER_PORT'] ?? '9000', 10);
+  const clusterPort = parseEnvNumber('CLUSTER_PORT', 9000);
   const seedsRaw = process.env['CLUSTER_SEEDS'] ?? '';
   const seedNodes = seedsRaw.split(',').map(s => s.trim()).filter(Boolean);
 
