@@ -1,7 +1,8 @@
 import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from 'vitest';
 import http from 'http';
 import { HttpServer } from '../src/server/HttpServer';
-import { dispatch, OperationTimeoutError, withOperationTimeout } from '../src/server/handlers';
+import { dispatch } from '../src/server/handlers';
+import { withTimeout, OperationTimeoutError } from 'distributed-core';
 import { ItemStore } from '../src/store/ItemStore';
 
 let server: HttpServer;
@@ -504,18 +505,20 @@ describe('Graceful shutdown / drain', () => {
 });
 
 describe('Operation timeout enforcement', () => {
-  it('withOperationTimeout rejects when operation exceeds timeout', async () => {
+  it('withTimeout rejects when operation exceeds timeout', async () => {
     const slowPromise = new Promise<string>((resolve) => {
       setTimeout(() => resolve('done'), 200);
     });
-    await expect(withOperationTimeout(slowPromise, 50)).rejects.toThrow(OperationTimeoutError);
+    await expect(withTimeout(slowPromise, 50, 'Request timed out')).rejects.toThrow(
+      OperationTimeoutError,
+    );
   });
 
-  it('withOperationTimeout resolves when operation completes within timeout', async () => {
+  it('withTimeout resolves when operation completes within timeout', async () => {
     const fastPromise = new Promise<string>((resolve) => {
       setTimeout(() => resolve('done'), 10);
     });
-    const result = await withOperationTimeout(fastPromise, 500);
+    const result = await withTimeout(fastPromise, 500, 'Request timed out');
     expect(result).toBe('done');
   });
 
@@ -532,13 +535,13 @@ describe('Operation timeout enforcement', () => {
     // internal timeout — we'll use vi.useFakeTimers to advance time.
     // Simpler approach: test the dispatch function with a fake handler by
     // calling dispatch with a target that triggers a real handler on a store
-    // that delays. But the simplest is to test withOperationTimeout directly
+    // that delays. But the simplest is to test withTimeout directly
     // and then verify the integration at the dispatch level.
 
-    // Test via withOperationTimeout with a very short timeout
+    // Test via withTimeout with a very short timeout
     const neverResolves = new Promise<object>(() => {});
     const result = await Promise.race([
-      withOperationTimeout(neverResolves, 50).then(
+      withTimeout(neverResolves, 50, 'Request timed out').then(
         (body) => ({ status: 200, body }),
         (err) => {
           if (err instanceof OperationTimeoutError) {
@@ -574,10 +577,14 @@ describe('Operation timeout enforcement', () => {
   });
 
   it('OperationTimeoutError has correct properties', () => {
-    const err = new OperationTimeoutError(30000);
+    // DC v0.24's `OperationTimeoutError` accepts either a number (legacy:
+    // "Operation timed out after Xms") or a pre-built message string. MNS
+    // call sites pass the string form ('Request timed out') so wire-level
+    // bodies stay byte-identical. The `.timeoutMs` field on the old local
+    // class was removed; nothing reads it.
+    const err = new OperationTimeoutError('Request timed out');
     expect(err.name).toBe('OperationTimeoutError');
     expect(err.message).toBe('Request timed out');
-    expect(err.timeoutMs).toBe(30000);
     expect(err).toBeInstanceOf(Error);
   });
 });

@@ -42,7 +42,7 @@ import { executeStatement, batchExecuteStatement, executeTransaction } from '../
 import { CrossPartitionTransactionCoordinator } from '../cluster/CrossPartitionTransaction';
 import { currentTraceId } from './trace';
 import { SpanStatusCode } from '@opentelemetry/api';
-import { withSpan } from 'distributed-core';
+import { withSpan, withTimeout, OperationTimeoutError } from 'distributed-core';
 import { SEMATTRS_DB_SYSTEM, SEMATTRS_HTTP_STATUS_CODE, ATTR_DB_OPERATION_BATCH_SIZE } from '@opentelemetry/semantic-conventions';
 
 // Tracer name used for all dispatch-level DDB spans. Surfaces this service
@@ -53,29 +53,12 @@ const TRACER_NAME = 'managed-nosql-store';
 import type { AuditLog } from '../audit/AuditLog';
 
 // ─── Operation Timeout ─────────────────────────────────────────────────────────
-
-export class OperationTimeoutError extends Error {
-  constructor(public readonly timeoutMs: number) {
-    super('Request timed out');
-    this.name = 'OperationTimeoutError';
-  }
-}
-
-/**
- * Race a promise against a timeout. If the timeout fires first,
- * an OperationTimeoutError is thrown.
- */
-export function withOperationTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      reject(new OperationTimeoutError(timeoutMs));
-    }, timeoutMs);
-    promise.then(
-      (val) => { clearTimeout(timer); resolve(val); },
-      (err) => { clearTimeout(timer); reject(err); },
-    );
-  });
-}
+//
+// The local hand-rolled `withOperationTimeout(promise, ms)` + the duplicate
+// `OperationTimeoutError` class were retired in favor of DC v0.24's
+// `withTimeout(promise, ms, msg?)` and shared `OperationTimeoutError`. Pass
+// `'Request timed out'` as `msg` at the call site so the wire-level
+// `RequestTimeoutException` response body remains byte-identical.
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 const TRANSACTION_TIMEOUT_MS = 10_000;
@@ -1901,9 +1884,10 @@ export async function dispatch(store: ItemStore, target: string, body: Record<st
     },
     async (span) => {
       try {
-        const result = await withOperationTimeout(
+        const result = await withTimeout(
           handler(store, body, capacityManager, ctx),
           timeoutMs,
+          'Request timed out',
         );
         span.setAttribute(SEMATTRS_HTTP_STATUS_CODE, 200);
         return { status: 200, body: result };
