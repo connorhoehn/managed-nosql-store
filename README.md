@@ -128,6 +128,10 @@ npx mns-admin --endpoint=http://localhost:8000 status
 
 Client code does not change.
 
+For a full migration guide covering docker-compose, Tiltfile, Kubernetes,
+feature comparison, and known differences, see
+[docs/MNS_AS_DYNAMODB_LOCAL.md](docs/MNS_AS_DYNAMODB_LOCAL.md).
+
 ### Building the image
 
 This project does not ship a CI pipeline — there is no auto-published
@@ -571,6 +575,7 @@ macOS: the project uses Colima (`brew install colima docker && colima start`).
 
 | Doc | Description |
 |-----|-------------|
+| [Migration from dynamodb-local](docs/MNS_AS_DYNAMODB_LOCAL.md) | Paste-ready recipe: compose, Tilt, k8s, feature comparison, checklist |
 | [API Reference](docs/api-reference.md) | All operations with request/response shapes |
 | [Streams Consumer Guide](docs/streams-consumer-guide.md) | At-least-once delivery, checkpointing |
 | [Dashboard Guide](docs/dashboard-guide.md) | Metrics + Grafana board |
