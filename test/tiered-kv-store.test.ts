@@ -7,7 +7,7 @@
  * touch disk.
  */
 import { describe, it, expect } from 'vitest';
-import { MemoryKVStore } from 'distributed-core';
+import { MemoryKVStore } from 'distributed-core/persistence';
 import {
   TieredKVStore,
   LRUBytesPolicy,

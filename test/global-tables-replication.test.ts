@@ -11,10 +11,9 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { InMemoryChangeFeed } from 'distributed-core/dist/cluster/changefeed/InMemoryChangeFeed';
-import { HybridLogicalClock } from 'distributed-core/dist/crdt/HybridLogicalClock';
-import { InMemoryCrossDCCursorStore } from 'distributed-core/dist/cluster/replication/CrossDCCursorStore';
-import type { Mutation, ChangeFeed } from 'distributed-core/dist/cluster/changefeed/ChangeFeed';
+import { InMemoryChangeFeed, InMemoryCrossDCCursorStore } from 'distributed-core/cluster';
+import { HybridLogicalClock } from 'distributed-core/crdt';
+import type { Mutation, ChangeFeed } from 'distributed-core/cluster';
 import {
   GlobalTableReplicator,
   GlobalTableConfig,

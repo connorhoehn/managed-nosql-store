@@ -1,8 +1,10 @@
 import { AttributeValue, Item, Key, TableSchema, KeyDefinition, ProjectionType } from '../types';
 import { ResourceNotFoundException, ResourceInUseException, ValidationException } from '../errors';
-import { MemoryKVStore, WALWriterImpl } from 'distributed-core';
+import { MemoryKVStore } from 'distributed-core/persistence';
+import { WALWriterImpl } from 'distributed-core';
 import { InMemoryChangeFeed } from 'distributed-core/cluster';
-import type { KVStore, EntityUpdate } from 'distributed-core';
+import type { KVStore } from 'distributed-core/persistence';
+import type { EntityUpdate } from 'distributed-core';
 import type { ChangeFeed, Mutation } from 'distributed-core/cluster';
 
 /**

@@ -4,6 +4,10 @@ import { MetricsRegistry } from 'distributed-core';
 type Counter = ReturnType<MetricsRegistry['counter']>;
 type Gauge = ReturnType<MetricsRegistry['gauge']>;
 type Histogram = ReturnType<MetricsRegistry['histogram']>;
+// `RegistrySnapshot` was demoted from the root barrel in distributed-core
+// v0.39.0; reach into the implementation via `MetricsRegistry['getSnapshot']`
+// so the inferred type stays portable without a deep import.
+type RegistrySnapshot = ReturnType<MetricsRegistry['getSnapshot']>;
 
 /**
  * Operation names tracked by the store. Mirrors the X-Amz-Target action names
@@ -852,7 +856,7 @@ export class StoreMetrics {
   }
 
   /** Raw Prometheus-shaped registry snapshot. Used by `MetricsServer`. */
-  snapshot() {
+  snapshot(): RegistrySnapshot {
     return this.registry.getSnapshot();
   }
 

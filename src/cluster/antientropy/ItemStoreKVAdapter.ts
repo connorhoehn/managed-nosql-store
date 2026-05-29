@@ -16,7 +16,7 @@ import type {
   KVSnapshot,
   KVStore,
   ScanOptions,
-} from 'distributed-core';
+} from 'distributed-core/persistence';
 import type { ItemStore } from '../../store/ItemStore';
 import type { AttributeValue, Item, Key, TableSchema } from '../../types';
 import { ValidationException } from '../../errors';

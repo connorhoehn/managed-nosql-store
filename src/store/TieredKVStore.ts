@@ -25,7 +25,7 @@
  *     cleanly without us double-writing.
  */
 
-import type { KVStore, KVEntry, KVSnapshot, ScanOptions } from 'distributed-core';
+import type { KVStore, KVEntry, KVSnapshot, ScanOptions } from 'distributed-core/persistence';
 
 /**
  * Strategy interface for eviction decisions. The store calls into the

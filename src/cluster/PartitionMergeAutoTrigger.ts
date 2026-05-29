@@ -17,7 +17,8 @@
  */
 
 import { InMemoryPartitionMap, makePartition } from 'distributed-core';
-import type { Partition, PartitionId } from 'distributed-core';
+import type { Partition } from 'distributed-core';
+import type { PartitionId } from 'distributed-core/persistence';
 import { CapacityManager } from '../capacity/CapacityManager';
 
 // ─── Types ──────────────────────────────────────────────────────────────────

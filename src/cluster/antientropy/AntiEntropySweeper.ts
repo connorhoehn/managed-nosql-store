@@ -44,11 +44,11 @@ import type {
   MerkleTransport,
 } from 'distributed-core/cluster';
 import {
-  type KVEntry,
   type KeyRange,
   type Partition,
   makePartition,
 } from 'distributed-core';
+import { type KVEntry } from 'distributed-core/persistence';
 import type { Item } from '../../types';
 import type { ReplicaNode } from '../MultiNodeCluster';
 import { ItemStoreKVAdapter, itemKeyString } from './ItemStoreKVAdapter';

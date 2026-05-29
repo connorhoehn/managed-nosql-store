@@ -39,8 +39,8 @@ import type {
   PagedScanOptions,
   PagedScanResult,
   ScanCursor,
-  EntityUpdate,
-} from 'distributed-core';
+} from 'distributed-core/persistence';
+import type { EntityUpdate } from 'distributed-core';
 import type {
   CompactionState,
   CompactionTask,

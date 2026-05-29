@@ -1,5 +1,5 @@
 import { randomUUID } from 'crypto';
-import { MemoryKVStore } from 'distributed-core';
+import { MemoryKVStore } from 'distributed-core/persistence';
 import { AttributeValue, Item, Key, TableSchema, GSISchema, BillingMode, ProvisionedThroughput } from '../types';
 import { ResourceNotFoundException, ResourceInUseException, ValidationException, TableAlreadyExistsException } from '../errors';
 import { StreamManager } from '../streams/StreamManager';
