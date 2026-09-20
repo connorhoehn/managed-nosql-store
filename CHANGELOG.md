@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Start the Raft server before obtaining its state-machine store for backups;
+  clustered container startup previously threw `DistributedRaftNode not started`.
+- Build containers with clean Linux dependencies and strict TypeScript checks;
+  exclude host `node_modules` from the build context.
+- Add an isolated single-voter container recovery gate covering acknowledged
+  writes, conditional updates, SIGKILL, replacement and durable deletes.
+
 - Container defaults now place data/backups under the non-root user's writable
   `/var/lib/ddb` directory; standalone startup previously failed creating
   `/app/data/backups`. This does not enable item persistence by itself.

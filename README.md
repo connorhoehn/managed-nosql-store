@@ -28,6 +28,39 @@ Server listens on `http://0.0.0.0:8000` by default.
 docker run --rm -p 8000:8000 ghcr.io/connorhoehn/managed-nosql-store:latest
 ```
 
+### Persistent single-voter container
+
+The default standalone mode keeps item data in memory. Mounting `DATA_DIR`
+alone does **not** make its items durable. For a local persistent backend,
+use the existing Raft mode with one voter and a stable node identity:
+
+```bash
+docker build --ssh default -t managed-nosql-store:local .
+docker volume create mns-data
+docker run --rm -p 127.0.0.1:8000:8000 \
+  -v mns-data:/var/lib/ddb \
+  -e NODE_ID=local-store -e CLUSTER_NODES= \
+  -e ANNOUNCE_ADDRESS=127.0.0.1 managed-nosql-store:local
+```
+
+Wait for `/cluster/status` to report `role: leader` before writing. Keep
+`NODE_ID` and the volume together when replacing the container: the Raft
+state lives beneath `DATA_DIR/<NODE_ID>`. This mode is one failure domain,
+not a highly available cluster. The API has no credential validation; keep
+it on a private network.
+
+The image installs Linux dependencies from its lockfile using BuildKit SSH
+forwarding; host `node_modules` is excluded. To verify acknowledged writes,
+conditional updates and deletes across SIGKILL and container replacement:
+
+```bash
+python3 scripts/test-container-durability.py managed-nosql-store:local
+```
+
+The gate creates and removes only its own isolated containers and volume,
+uses no host ports, and exits nonzero on data loss. It verifies process and
+container recovery, not host power-loss or multi-voter failover.
+
 ### Talk to it with any AWS SDK
 
 ```bash

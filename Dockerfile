@@ -1,43 +1,22 @@
-# Stage 1: Production dependencies.
-#
-# Why not `npm prune --omit=dev`: the host's `package-lock.json` may
-# have resolved `distributed-core` to a `git+ssh://...` URL (npm picks
-# up the host git's SSH form when present). Inside this minimal Alpine
-# image there's no ssh client, so prune tries to re-validate the lock
-# and fails. Manual cleanup of the known devDeps + their transitive-
-# only siblings is simpler and dep-graph-stable.
-#
-# devDeps (per package.json): @aws-sdk/client-dynamodb, @types/node,
-# typescript, vitest. Their transitive-only deps live exclusively under
-# those subtrees, so removing the four roots is enough.
-FROM node:22-alpine AS deps
+# syntax=docker/dockerfile:1
+# Build with --ssh default for the locked private distributed-core dependency.
+# Install Linux dependencies inside the image; never copy host node_modules.
+FROM node:22-alpine AS dependencies
+RUN apk add --no-cache git openssh-client python3 make g++ \
+    && mkdir -p -m 0700 /root/.ssh \
+    && ssh-keyscan github.com >> /root/.ssh/known_hosts
+ENV GIT_SSH_COMMAND="ssh -o ControlMaster=auto -o ControlPath=/tmp/gh-%r@%h:%p -o ControlPersist=600"
 WORKDIR /app
 COPY package.json package-lock.json ./
-COPY node_modules/ ./node_modules/
-RUN rm -rf \
-    node_modules/@aws-sdk \
-    node_modules/@types \
-    node_modules/typescript \
-    node_modules/vitest \
-    node_modules/@vitest \
-    node_modules/vite \
-    node_modules/vite-node \
-    node_modules/.bin/vitest \
-    node_modules/.bin/tsc \
-    node_modules/.bin/vite \
-    node_modules/.bin/vite-node \
-    2>/dev/null || true
+RUN --mount=type=ssh npm ci --no-audit --no-fund
 
-# Stage 2: Build TypeScript (needs devDeps for tsc)
-FROM node:22-alpine AS builder
-WORKDIR /app
-COPY package.json package-lock.json ./
-COPY node_modules/ ./node_modules/
+FROM dependencies AS builder
 COPY tsconfig.json ./
 COPY src/ ./src/
-# Tolerate pre-existing TS type-check errors: tsc still emits JS output to dist/
-# (we rely on `npm run typecheck` in CI for strict type-checking).
-RUN npx tsc || test -f dist/main.js
+RUN npm run build
+
+FROM dependencies AS production-dependencies
+RUN --mount=type=ssh npm prune --omit=dev --ignore-scripts --no-audit --no-fund
 
 # Stage 3: Minimal production runtime
 FROM node:22-alpine
@@ -46,7 +25,7 @@ ENV NODE_ENV=production
 
 RUN addgroup -S app && adduser -S app -G app
 
-COPY --from=deps /app/node_modules ./node_modules
+COPY --from=production-dependencies /app/node_modules ./node_modules
 COPY --from=builder /app/dist ./dist
 COPY package.json ./
 

@@ -120,6 +120,9 @@ async function main() {
       },
     });
 
+    // The state machine/store is created during start, not construction.
+    await server.start();
+
     // Wire BackupsRegistry with encryption provider so snapshot files on disk
     // are encrypted when MNS_ENCRYPTION_KEY is set. All crypto goes through
     // distributed-core's EncryptionProvider — no node:crypto calls here.
@@ -129,7 +132,6 @@ async function main() {
     // Expose for replication endpoint (mirrors test-harness _snapMgr pattern).
     (server as any)._snapMgr = snapMgr;
 
-    await server.start();
     process.stdout.write(
       `managed-nosql-store (clustered) listening on ${host}:${port} ` +
       `[node=${nodeId}, peers=${peers.join(',')}]\n`

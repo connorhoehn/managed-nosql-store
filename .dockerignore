@@ -9,3 +9,5 @@ test-data
 dist
 .env*
 .gitignore
+
+node_modules
