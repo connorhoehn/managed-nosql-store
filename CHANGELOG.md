@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Container defaults now place data/backups under the non-root user's writable
+  `/var/lib/ddb` directory; standalone startup previously failed creating
+  `/app/data/backups`. This does not enable item persistence by itself.
+- Container health checks use the DynamoDB `ListTables` operation with a timeout;
+  the previous `GET /` probe always received 404 from the API router.
+
 ---
 
 ## [0.5.0] - 2026-05-14

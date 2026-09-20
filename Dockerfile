@@ -57,10 +57,15 @@ COPY package.json ./
 # fails with EACCES. Discovered via the 3-node Colima stress test.
 RUN mkdir -p /var/lib/ddb && chown -R app:app /var/lib/ddb
 
+# Relative defaults resolve under root-owned /app; the non-root server
+# must keep both standalone backups and clustered logs in its writable dir.
+ENV DATA_DIR=/var/lib/ddb/raft \
+    BACKUP_DIR=/var/lib/ddb/backups
+
 USER app
 
 HEALTHCHECK --interval=5s --timeout=3s --retries=5 \
-  CMD node -e "fetch('http://localhost:8000').then(r => { if (!r.ok) process.exit(1) }).catch(() => process.exit(1))"
+  CMD node -e "fetch('http://127.0.0.1:'+(process.env.PORT||8000),{method:'POST',headers:{'content-type':'application/x-amz-json-1.0','x-amz-target':'DynamoDB_20120810.ListTables'},body:JSON.stringify({Limit:1}),signal:AbortSignal.timeout(2000)}).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
 
 EXPOSE 8000
 ENTRYPOINT ["node", "dist/main.js"]
