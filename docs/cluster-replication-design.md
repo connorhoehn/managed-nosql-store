@@ -316,21 +316,3 @@ Pass `antiEntropy: false` to skip construction entirely.
   consensus. Repairs are direct writes to the local `ItemStore`.
 - Default behaviour logs every divergence (`alertOnDivergence: true`) so
   operators get a signal *before* convergence happens silently.
-
-## Phase 8 Roadmap
-
-1. ✅ Phase 6 complete (benchmarks, stress tests, metrics, dashboard)
-2. ✅ Phase 7 complete (backup + PITR design)
-3. ✅ **Phase 8.1**: Raft integration — `ClusterManager`, `MultiNodeCluster`, `RaftClusterServer`, `DynamoStateMachine` are wired to distributed-core's `RaftStateMachineBase` (see `src/cluster/`).
-4. ✅ **Phase 8.2**: Leader election + heartbeats
-5. ✅ **Phase 8.3**: Log replication for writes
-6. ✅ **Phase 8.4**: ConsistentRead routing
-7. ✅ **Phase 8.5**: Kill-leader test (see cluster integration tests)
-8. ✅ **Phase 8.7**: Anti-entropy sweeper (`src/cluster/antientropy/`)
-9. **Phase 8.6**: Performance tuning (batching, pipelining) — partial
-
-## Current Status
-
-**Design**: Complete
-**Implementation**: In-process `MultiNodeCluster` + production `RaftClusterServer` are landed; anti-entropy sweeper is wired but disabled-by-default (call `startAntiEntropy()` to enable).
-**Next Step**: Pipelining/batching tuning under `RaftClusterServer`.

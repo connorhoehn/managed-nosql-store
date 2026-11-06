@@ -86,7 +86,7 @@ Each test produces:
 ```
 # Shadow Test Summary
 
-Date: 2026-05-06T15:30:00.000Z
+Date: <ISO timestamp>
 Total operations: 6000
 Divergences: 0 (0.0000%)
 Shadow errors: 0

@@ -114,11 +114,3 @@ Dashboard refreshes every 5 seconds. Last update timestamp shown at bottom.
 ### Dashboard View
 
 ![Operational Dashboard](dashboard-screenshot.png)
-
-## Acceptance Criteria
-
-✅ Embedded dashboard (HTML + vanilla JS, no build step)  
-✅ Displays per-table size, ops/sec, p50/p95/p99 latency (approx), GSI lag  
-✅ Auto-refresh every 5 seconds  
-✅ Dashboard renders live data from Prometheus `/metrics` endpoint  
-✅ Example integration at `examples/dashboard-demo.ts`

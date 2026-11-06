@@ -105,7 +105,7 @@ spec:
 ```
 
 For a production 3-node Raft cluster, see the StatefulSet example in
-the main `README.md`.
+`operations.md`.
 
 ### Application code — no changes needed
 
@@ -192,7 +192,7 @@ See the cluster example files and `docs/cluster-replication-design.md` for:
 - Adding/removing nodes at runtime (joint-consensus transitions, zero downtime)
 - TLS between Raft peers (`CLUSTER_TLS_CERT` / `CLUSTER_TLS_KEY` / `CLUSTER_TLS_CA`)
 - Backup + PITR (`CreateBackup`, `UpdateContinuousBackups`, `RestoreTableFromBackup`)
-- Kubernetes StatefulSet pattern (in `README.md`)
+- Kubernetes StatefulSet pattern (in `operations.md`)
 
 ### Backup and restore
 
@@ -271,4 +271,4 @@ npx mns-admin --endpoint=http://localhost:8000 backups restore <backup-arn> --ta
   ```bash
   docker build -t managed-nosql-store:local .
   ```
-  See `README.md → Building the image` for multi-arch and registry push steps.
+  See `operations.md`, "Building the image", for multi-arch and registry push steps.

@@ -169,11 +169,3 @@ All metrics are prefixed with `ddb_` namespace and include a default label `serv
 const metrics = new StoreMetrics('my-node-id');
 // Metrics will be prefixed with ddb_ and labeled with service=managed-nosql-store
 ```
-
-## Acceptance Criteria
-
-✅ Metrics emitted via distributed-core's MetricsRegistry  
-✅ Prometheus HTTP exporter at `/metrics`  
-✅ Grafana dashboard shipped in `ops/grafana-dashboard.json`  
-✅ Documentation with integration examples  
-✅ 6 dashboard panels (operations rate, latency, table size, GSI lag, errors)

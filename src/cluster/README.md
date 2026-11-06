@@ -21,4 +21,4 @@ programmatic primitives for operators wiring their own cross-DC transport
 admin wire surface** for Global Tables — the `CreateGlobalTable` /
 `UpdateGlobalTable` / `DescribeGlobalTable` / `ListGlobalTables` operations
 return `UnknownOperationException`. Global Tables admin v2 is out of scope
-per ROADMAP.
+for now.
