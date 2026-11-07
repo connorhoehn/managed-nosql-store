@@ -13,6 +13,10 @@
  *   CLUSTER_SEEDS   — comma-separated seed addresses (host:port)
  *   ANNOUNCE_ADDRESS — address advertised to peers (default: 127.0.0.1)
  *   DATA_DIR        — Raft log/snapshot directory (default: ./data/raft)
+ *   MNS_ADMIN_TOKEN — shared admin/replication secret; required, start fails without it
+ *   CLUSTER_TLS_CERT / CLUSTER_TLS_KEY / CLUSTER_TLS_CA — Raft mutual TLS; required
+ *                     when the node has peers or seeds, unless
+ *   MNS_INSECURE_CLUSTER=true — plaintext Raft for a dev cluster on a trusted network
  *   PORT            — HTTP API port (default: 8000)
  *   HOST            — HTTP bind address (default: 127.0.0.1). Containers set
  *                     0.0.0.0 and control exposure where the port is published.

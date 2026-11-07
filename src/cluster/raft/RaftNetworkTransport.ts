@@ -34,6 +34,11 @@
  *   CLUSTER_SEEDS=10.0.0.1:9000,10.0.0.2:9000
  *   CLUSTER_PORT=9000
  *   ANNOUNCE_ADDRESS=10.0.0.3
+ *
+ * Every node also sets the same MNS_ADMIN_TOKEN and its own
+ * CLUSTER_TLS_CERT / CLUSTER_TLS_KEY plus the shared CLUSTER_TLS_CA. A dev
+ * cluster on a trusted network can set MNS_INSECURE_CLUSTER=true instead
+ * of the TLS variables.
  */
 
 import { readFileSync } from 'fs';
@@ -55,7 +60,7 @@ export interface ClusterTlsOptions {
   /**
    * Reject peers presenting no/invalid certs. Default: true. Map env var
    * `CLUSTER_TLS_REQUIRE_CLIENT_AUTH=false` here to allow non-mTLS peers
-   * during incremental rollout.
+   * during incremental rollout (only accepted with MNS_INSECURE_CLUSTER=true).
    */
   rejectUnauthorized?: boolean;
 }
@@ -63,18 +68,39 @@ export interface ClusterTlsOptions {
 export interface NetworkTransportOptions {
   /** TCP port to listen on for cluster communication. */
   port: number;
-  /** Local bind address. Default: '0.0.0.0'. */
+  /**
+   * Local bind address. Default: '0.0.0.0' when there are peers to talk to,
+   * '127.0.0.1' for a single voter with no seeds (nothing needs to reach it).
+   */
   bindAddress?: string;
   /** Address advertised to peers (routable IP/hostname). */
   announceAddress: string;
   /** Seed node addresses for initial cluster formation. Format: host:port */
   seedNodes: string[];
   /**
-   * Optional TLS material. When omitted the transport runs in plaintext —
-   * preserving the prior behaviour. When set, distributed-core forwards the
-   * config to the underlying adapter (closes audit C-2).
+   * TLS material for Raft and gossip traffic. Required whenever `seedNodes`
+   * is non-empty, with a `ca` so each side verifies the other's certificate
+   * (mutual TLS is how a node proves it belongs to the cluster), unless
+   * `insecure` is set.
    */
   tls?: ClusterTlsOptions;
+  /**
+   * Allow plaintext, unauthenticated Raft traffic between nodes. For dev
+   * clusters on a trusted network only. Maps from `MNS_INSECURE_CLUSTER=true`.
+   */
+  insecure?: boolean;
+}
+
+/** Error text shared by main.ts startup and the tests. */
+export const INSECURE_CLUSTER_HINT =
+  'Set CLUSTER_TLS_CERT, CLUSTER_TLS_KEY and CLUSTER_TLS_CA (PEM paths; every node\'s ' +
+  'certificate signed by that CA, with the node\'s announce address in its SAN), or set ' +
+  'MNS_INSECURE_CLUSTER=true for a plaintext dev cluster on a trusted network.';
+
+/** True when `MNS_INSECURE_CLUSTER` opts into plaintext Raft traffic. */
+export function insecureClusterFromEnv(env: NodeJS.ProcessEnv = process.env): boolean {
+  const v = (env.MNS_INSECURE_CLUSTER ?? '').trim().toLowerCase();
+  return v === 'true' || v === '1';
 }
 
 /**
@@ -84,14 +110,35 @@ export interface NetworkTransportOptions {
  * nodes for Raft RPCs (AppendEntries, RequestVote, InstallSnapshot) and cluster
  * membership gossip (JOIN, PING, PONG, FAILURE_DETECTION).
  *
- * Pass `opts.tls` (or set the `CLUSTER_TLS_*` env vars and call
- * `loadTlsOptionsFromEnv()`) to enable in-flight encryption / mTLS.
+ * Secure by default: with any seed nodes it throws unless `opts.tls` carries
+ * a CA and peer verification is on, or `opts.insecure` is set. A node with
+ * no seeds (a single voter) binds loopback and needs no TLS.
+ *
+ * distributed-core's Cluster facade has no hook for a shared token on Raft
+ * frames, so peer authentication is the mutual-TLS certificate check.
  */
 export function buildTcpTransportConfig(opts: NetworkTransportOptions): ClusterTransportConfig {
+  const networked = opts.seedNodes.length > 0;
+  if (networked && !opts.insecure) {
+    if (!opts.tls) {
+      throw new Error(`Raft traffic between nodes must use TLS. ${INSECURE_CLUSTER_HINT}`);
+    }
+    if (!opts.tls.ca) {
+      throw new Error(
+        `Raft TLS needs a CA bundle so nodes can verify each other (CLUSTER_TLS_CA). ${INSECURE_CLUSTER_HINT}`,
+      );
+    }
+    if (opts.tls.rejectUnauthorized === false) {
+      throw new Error(
+        'CLUSTER_TLS_REQUIRE_CLIENT_AUTH=false turns off peer verification, which leaves Raft ' +
+        'traffic unauthenticated; it is only allowed together with MNS_INSECURE_CLUSTER=true.',
+      );
+    }
+  }
   const cfg: ClusterTransportConfig = {
     type: 'tcp',
     port: opts.port,
-    address: opts.bindAddress ?? '0.0.0.0',
+    address: opts.bindAddress ?? (networked ? '0.0.0.0' : '127.0.0.1'),
     announceAddress: opts.announceAddress,
     seedNodes: opts.seedNodes,
   };
@@ -101,8 +148,8 @@ export function buildTcpTransportConfig(opts: NetworkTransportOptions): ClusterT
 
 /**
  * Build a `ClusterTlsOptions` from the `CLUSTER_TLS_*` environment variables.
- * Returns `undefined` when no TLS env vars are set (plaintext fallback —
- * default, no behaviour change).
+ * Returns `undefined` when no TLS env vars are set; `buildTcpTransportConfig`
+ * then refuses a multi-node cluster unless MNS_INSECURE_CLUSTER=true.
  *
  * Recognized env vars:
  *   - `CLUSTER_TLS_CERT` — path to server/client cert (PEM)

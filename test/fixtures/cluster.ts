@@ -225,6 +225,7 @@ export function createComposeYaml(cfg: ClusterConfig): string {
       HOST: "0.0.0.0"
       NODE_ID: "${name}"
       MNS_ADMIN_TOKEN: "\${MNS_ADMIN_TOKEN:-stress-test-admin-token}"
+      MNS_INSECURE_CLUSTER: "true"
       ANNOUNCE_ADDRESS: "${name}"
       CLUSTER_NODES: "${clusterNodes}"
       CLUSTER_PORT: "${raftPort}"

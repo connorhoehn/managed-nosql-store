@@ -16,8 +16,10 @@ import * as os from 'os';
 import * as path from 'path';
 import {
   buildTcpTransportConfig,
+  insecureClusterFromEnv,
   loadTlsOptionsFromEnv,
 } from '../src/cluster/raft/RaftNetworkTransport';
+import { RaftClusterServer } from '../src/cluster/raft/RaftClusterServer';
 
 // Self-signed PEMs (valid PEM structure; not a real cert chain — the env
 // loader only reads file contents and forwards them to distributed-core,
@@ -55,7 +57,7 @@ afterAll(() => {
 });
 
 describe('cluster TLS env wiring', () => {
-  it('returns undefined when no CLUSTER_TLS_* env vars are set (plaintext default)', () => {
+  it('returns undefined when no CLUSTER_TLS_* env vars are set', () => {
     const tls = loadTlsOptionsFromEnv({});
     expect(tls).toBeUndefined();
   });
@@ -114,14 +116,74 @@ describe('cluster TLS env wiring', () => {
 });
 
 describe('buildTcpTransportConfig TLS forwarding', () => {
-  it('omits tls field by default (no behaviour change)', () => {
+  it('refuses plaintext between nodes unless insecure is set', () => {
+    expect(() => buildTcpTransportConfig({
+      port: 9000,
+      announceAddress: '10.0.0.1',
+      seedNodes: ['10.0.0.2:9000'],
+    })).toThrow(/must use TLS.*MNS_INSECURE_CLUSTER=true/);
+
     const cfg = buildTcpTransportConfig({
       port: 9000,
       announceAddress: '10.0.0.1',
       seedNodes: ['10.0.0.2:9000'],
+      insecure: true,
     });
     expect(cfg.type).toBe('tcp');
     expect(cfg.tls).toBeUndefined();
+    expect(cfg.address).toBe('0.0.0.0');
+  });
+
+  it('requires a CA and peer verification for TLS between nodes', () => {
+    const base = { port: 9000, announceAddress: '10.0.0.1', seedNodes: ['10.0.0.2:9000'] };
+    expect(() => buildTcpTransportConfig({ ...base, tls: { cert: FAKE_CERT, key: FAKE_KEY } }))
+      .toThrow(/CLUSTER_TLS_CA/);
+    expect(() => buildTcpTransportConfig({
+      ...base,
+      tls: { cert: FAKE_CERT, key: FAKE_KEY, ca: FAKE_CA, rejectUnauthorized: false },
+    })).toThrow(/only allowed together with MNS_INSECURE_CLUSTER=true/);
+    // The insecure flag permits the relaxed forms.
+    expect(buildTcpTransportConfig({
+      ...base,
+      insecure: true,
+      tls: { cert: FAKE_CERT, key: FAKE_KEY, rejectUnauthorized: false },
+    }).tls).toBeDefined();
+  });
+
+  it('a single voter with no seeds needs no TLS and binds loopback', () => {
+    const cfg = buildTcpTransportConfig({ port: 9000, announceAddress: '127.0.0.1', seedNodes: [] });
+    expect(cfg.tls).toBeUndefined();
+    expect(cfg.address).toBe('127.0.0.1');
+  });
+
+  it('reads MNS_INSECURE_CLUSTER as an explicit opt-in', () => {
+    expect(insecureClusterFromEnv({})).toBe(false);
+    expect(insecureClusterFromEnv({ MNS_INSECURE_CLUSTER: 'false' })).toBe(false);
+    expect(insecureClusterFromEnv({ MNS_INSECURE_CLUSTER: 'true' })).toBe(true);
+    expect(insecureClusterFromEnv({ MNS_INSECURE_CLUSTER: '1' })).toBe(true);
+  });
+
+  it('a cluster node with peers and no TLS refuses to start before binding', async () => {
+    const saved = process.env['MNS_INSECURE_CLUSTER'];
+    delete process.env['MNS_INSECURE_CLUSTER'];
+    try {
+      const server = new RaftClusterServer({
+        httpPort: 0,
+        httpHost: '127.0.0.1',
+        adminToken: 'tok',
+        raft: {
+          nodeId: 'tls-0',
+          peers: ['tls-1', 'tls-2'],
+          seedNodes: ['127.0.0.1:1', '127.0.0.1:2'],
+          clusterPort: 0,
+          dataDir: path.join(tmpDir, 'never-used'),
+        },
+      });
+      await expect(server.start()).rejects.toThrow(/Raft traffic between nodes must use TLS/);
+      expect(server.httpServer).toBeFalsy();
+    } finally {
+      if (saved !== undefined) process.env['MNS_INSECURE_CLUSTER'] = saved;
+    }
   });
 
   it('forwards opts.tls into the ClusterTransportConfig.tls field', () => {

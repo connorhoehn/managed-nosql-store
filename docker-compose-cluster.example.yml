@@ -30,6 +30,12 @@
 # reach the API (it has no authentication). To expose a port to your network,
 # drop the `127.0.0.1:` prefix (e.g. "8000:8000") and put the store behind a
 # firewall or private network.
+#
+# MNS_INSECURE_CLUSTER=true lets the nodes talk Raft in plaintext without
+# certificates, which is fine on this private compose network and nowhere
+# else. For TLS, mount a CA and per-node certs and set CLUSTER_TLS_CERT,
+# CLUSTER_TLS_KEY and CLUSTER_TLS_CA on each node instead (see
+# docs/operations.md, "TLS between Raft peers").
 
 services:
   ddb-0:
@@ -43,6 +49,7 @@ services:
       HOST: "0.0.0.0"
       NODE_ID: "ddb-0"
       MNS_ADMIN_TOKEN: "${MNS_ADMIN_TOKEN:?set MNS_ADMIN_TOKEN to a shared secret}"
+      MNS_INSECURE_CLUSTER: "true"
       ANNOUNCE_ADDRESS: "ddb-0"
       CLUSTER_NODES: "ddb-0,ddb-1,ddb-2"
       CLUSTER_PORT: "9000"
@@ -69,6 +76,7 @@ services:
       HOST: "0.0.0.0"
       NODE_ID: "ddb-1"
       MNS_ADMIN_TOKEN: "${MNS_ADMIN_TOKEN:?set MNS_ADMIN_TOKEN to a shared secret}"
+      MNS_INSECURE_CLUSTER: "true"
       ANNOUNCE_ADDRESS: "ddb-1"
       CLUSTER_NODES: "ddb-0,ddb-1,ddb-2"
       CLUSTER_PORT: "9000"
@@ -95,6 +103,7 @@ services:
       HOST: "0.0.0.0"
       NODE_ID: "ddb-2"
       MNS_ADMIN_TOKEN: "${MNS_ADMIN_TOKEN:?set MNS_ADMIN_TOKEN to a shared secret}"
+      MNS_INSECURE_CLUSTER: "true"
       ANNOUNCE_ADDRESS: "ddb-2"
       CLUSTER_NODES: "ddb-0,ddb-1,ddb-2"
       CLUSTER_PORT: "9000"

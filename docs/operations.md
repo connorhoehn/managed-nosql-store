@@ -283,6 +283,11 @@ spec:
             - { name: HOST,             value: "0.0.0.0" }
             - { name: CLUSTER_PORT,     value: "9000" }
             - { name: DATA_DIR,         value: "/var/lib/ddb/raft" }
+            - { name: CLUSTER_TLS_CERT, value: "/etc/ddb-tls/tls.crt" }
+            - { name: CLUSTER_TLS_KEY,  value: "/etc/ddb-tls/tls.key" }
+            - { name: CLUSTER_TLS_CA,   value: "/etc/ddb-tls/ca.crt" }
+            - name: MNS_ADMIN_TOKEN
+              valueFrom: { secretKeyRef: { name: ddb-admin, key: token } }
             - name: NODE_ID
               valueFrom: { fieldRef: { fieldPath: metadata.name } }
             - name: ANNOUNCE_ADDRESS
@@ -296,9 +301,13 @@ spec:
             periodSeconds: 5
           volumeMounts:
             - { name: data, mountPath: /var/lib/ddb }
+            - { name: tls,  mountPath: /etc/ddb-tls, readOnly: true }
           resources:
             requests: { cpu: 500m, memory: 1Gi }
             limits:   { cpu: "2",  memory: 4Gi }
+      volumes:
+        - name: tls
+          secret: { secretName: ddb-raft-tls }   # tls.crt, tls.key, ca.crt
   volumeClaimTemplates:
     - metadata: { name: data }
       spec:
@@ -316,10 +325,21 @@ Notes:
 - All data lives in memory at runtime — size memory for your working set. The
   WAL + snapshots protect against process restart, not OOM.
 
-### TLS between Raft peers (optional)
+### TLS between Raft peers (required)
 
-Set `CLUSTER_TLS_CERT`, `CLUSTER_TLS_KEY`, and (for mTLS) `CLUSTER_TLS_CA`
-to PEM paths inside the pod. Mount the certs via a `Secret`.
+A node with peers or seeds refuses to start unless Raft traffic is TLS with
+peer verification: set `CLUSTER_TLS_CERT`, `CLUSTER_TLS_KEY` and
+`CLUSTER_TLS_CA` to PEM paths inside the pod (mount them from a `Secret`).
+Sign every node's certificate with that CA and put the node's announce
+address (for example `ddb-0.ddb-peers`) in its subject alternative names;
+each side checks the other's certificate, which is how a node proves it
+belongs to the cluster. distributed-core has no hook for a shared token on
+Raft frames, so mutual TLS is the peer authentication.
+
+For a dev cluster on a trusted network, `MNS_INSECURE_CLUSTER=true` allows
+plaintext, unauthenticated Raft traffic and logs a warning at startup. A
+single voter with no peers or seeds needs neither; its Raft listener binds
+`127.0.0.1`.
 
 ---
 
@@ -345,10 +365,11 @@ All configuration is via environment variables.
 | `CLUSTER_SEEDS` | — | Comma-separated `host:port` peer seeds |
 | `ANNOUNCE_ADDRESS` | `127.0.0.1` | Address advertised to peers |
 | `DATA_DIR` | `./data/raft` | Raft log + snapshot directory |
-| `CLUSTER_TLS_CERT` | — | PEM cert for in-flight encryption |
+| `CLUSTER_TLS_CERT` | — | PEM cert for Raft TLS. Required with peers unless `MNS_INSECURE_CLUSTER=true` |
 | `CLUSTER_TLS_KEY` | — | PEM private key |
-| `CLUSTER_TLS_CA` | — | PEM CA bundle (enables mTLS) |
-| `CLUSTER_TLS_REQUIRE_CLIENT_AUTH` | `true` | Set `false` to allow non-mTLS peers |
+| `CLUSTER_TLS_CA` | — | PEM CA bundle that signs every node's cert (mutual TLS). Required with peers |
+| `CLUSTER_TLS_REQUIRE_CLIENT_AUTH` | `true` | `false` turns off peer verification; only accepted with `MNS_INSECURE_CLUSTER=true` |
+| `MNS_INSECURE_CLUSTER` | `false` | `true` allows plaintext, unauthenticated Raft traffic. Dev clusters on a trusted network only |
 
 ### Admission control and limits
 

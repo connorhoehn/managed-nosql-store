@@ -36,6 +36,8 @@ import type { Item, Key, AttributeValue } from '../../types';
 import type { CreateTableInput } from '../../operations/create-table';
 import type { UpdateItemOutput } from '../../operations/update-item';
 import type { TransactWriteRequest } from '../../operations/transact';
+import { buildTcpTransportConfig, insecureClusterFromEnv, loadTlsOptionsFromEnv } from './RaftNetworkTransport';
+import type { ClusterTlsOptions } from './RaftNetworkTransport';
 
 export interface DistributedRaftNodeConfig {
   /** Unique node identifier (e.g., 'node-0'). */
@@ -44,7 +46,10 @@ export interface DistributedRaftNodeConfig {
   peers: string[];
   /** TCP port for inter-node communication. Default: 9000. */
   clusterPort?: number;
-  /** Local bind address. Default: '0.0.0.0'. */
+  /**
+   * Local bind address. Default: '0.0.0.0' when the node has peers or seeds,
+   * '127.0.0.1' for a single voter (see buildTcpTransportConfig).
+   */
   bindAddress?: string;
   /** Address advertised to peers (e.g., pod IP). Default: '127.0.0.1'. */
   announceAddress?: string;
@@ -60,6 +65,13 @@ export interface DistributedRaftNodeConfig {
   heartbeatIntervalMs?: number;
   /** Use in-memory transport (for integration tests). Default: false. */
   useInMemoryTransport?: boolean;
+  /** Raft TLS material. Default: read from CLUSTER_TLS_* env at start(). */
+  tls?: ClusterTlsOptions;
+  /**
+   * Allow plaintext Raft traffic between nodes. Default: MNS_INSECURE_CLUSTER
+   * env at start(). Without TLS or this flag a multi-node TCP start throws.
+   */
+  insecureTransport?: boolean;
 }
 
 export type { RaftNodeRole };
@@ -71,7 +83,8 @@ export type { RaftNodeRole };
  * for proposing DynamoDB operations through consensus.
  */
 export class DistributedRaftNode {
-  readonly config: Required<DistributedRaftNodeConfig>;
+  readonly config: Required<Omit<DistributedRaftNodeConfig, 'bindAddress' | 'tls' | 'insecureTransport'>> &
+    Pick<DistributedRaftNodeConfig, 'bindAddress' | 'tls' | 'insecureTransport'>;
   private cluster: Cluster | null = null;
   private stateMachine: DynamoStateMachine | null = null;
   private started = false;
@@ -85,7 +98,9 @@ export class DistributedRaftNode {
       nodeId: config.nodeId,
       peers: config.peers,
       clusterPort: config.clusterPort ?? 9000,
-      bindAddress: config.bindAddress ?? '0.0.0.0',
+      bindAddress: config.bindAddress,
+      tls: config.tls,
+      insecureTransport: config.insecureTransport,
       announceAddress: config.announceAddress ?? '127.0.0.1',
       seedNodes: config.seedNodes ?? [],
       dataDir: config.dataDir ?? './data/raft',
@@ -124,17 +139,35 @@ export class DistributedRaftNode {
     // Build cluster transport config
     // For in-memory transport, seedNodes = peer node IDs (InMemoryAdapter uses IDs as addresses)
     // For TCP transport, seedNodes = peer host:port addresses
-    const transportConfig: ClusterConfig['transport'] = this.config.useInMemoryTransport
-      ? { type: 'in-memory', seedNodes: this.config.peers }
-      : {
-          type: 'tcp',
-          port: this.config.clusterPort,
-          address: this.config.bindAddress,
-          announceAddress: this.config.announceAddress,
-          seedNodes: this.config.seedNodes.length > 0
-            ? this.config.seedNodes
-            : this.config.peers.map(p => `${this.config.announceAddress}:${this.config.clusterPort}`),
-        };
+    //
+    // TCP goes through buildTcpTransportConfig, which refuses plaintext Raft
+    // traffic between nodes unless TLS (with a CA) is configured or the
+    // operator set MNS_INSECURE_CLUSTER=true. This runs before anything
+    // binds, so a misconfigured node fails at startup.
+    let transportConfig: ClusterConfig['transport'];
+    if (this.config.useInMemoryTransport) {
+      transportConfig = { type: 'in-memory', seedNodes: this.config.peers };
+    } else {
+      const seedNodes = this.config.seedNodes.length > 0
+        ? this.config.seedNodes
+        : this.config.peers.map(p => `${this.config.announceAddress}:${this.config.clusterPort}`);
+      const insecure = this.config.insecureTransport ?? insecureClusterFromEnv();
+      const tls = this.config.tls ?? loadTlsOptionsFromEnv();
+      transportConfig = buildTcpTransportConfig({
+        port: this.config.clusterPort,
+        bindAddress: this.config.bindAddress,
+        announceAddress: this.config.announceAddress,
+        seedNodes,
+        tls,
+        insecure,
+      });
+      if (seedNodes.length > 0 && insecure && !tls) {
+        process.stderr.write(
+          '[RaftCluster] WARNING: MNS_INSECURE_CLUSTER=true — Raft traffic between nodes is ' +
+          'plaintext and unauthenticated. Use only on a trusted dev network.\n',
+        );
+      }
+    }
 
     // Create our custom DynamoDB state machine
     const clusterConfig: RaftClusterConfig = { members: allMembers };
