@@ -24,6 +24,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.13.0] - 2026-11-07
+
+Security fixes from the 7 November 2026 review (fix package 18). Several
+defaults now fail closed, so existing deployments may need new settings.
+
+### Changed (breaking for some deployments)
+
+- **`HOST` defaults to `127.0.0.1`.** The container image sets `HOST=0.0.0.0`,
+  and the server warns at startup when it binds every interface without
+  `MNS_ADMIN_TOKEN`. The compose examples publish ports on `127.0.0.1`.
+- **Cluster mode requires `MNS_ADMIN_TOKEN`.** A node with `NODE_ID` set exits
+  with `MNS_ADMIN_TOKEN is required in cluster mode` when it is missing (only
+  the in-memory test transport may run without it). The cluster compose files
+  read it from the environment.
+- **Raft traffic between nodes must be TLS.** A node with peers or seeds needs
+  `CLUSTER_TLS_CERT`, `CLUSTER_TLS_KEY` and `CLUSTER_TLS_CA` with peer
+  verification on, or `MNS_INSECURE_CLUSTER=true` for a plaintext dev cluster.
+  `buildTcpTransportConfig` enforces the same rule and takes an `insecure`
+  option. A single voter with no seeds binds its Raft listener to `127.0.0.1`.
+- **`DurableItemStore` fsyncs before acknowledging** (`syncOnCommit`, default
+  on). With it off, an OS crash or power loss can lose up to `syncIntervalMs`
+  (1000 ms) of acknowledged writes.
+
+### Security
+
+- `/replication/inbound` checks the admin token (401 without it) in cluster
+  mode, and in standalone mode when the token is set. `HttpReplicationTransport`
+  sends `MNS_ADMIN_TOKEN` (or its `authToken` option).
+- `/backup/prune` now checks the admin token; `mns-admin backups prune` sends it.
+- `safeCompare` hashes both sides before `timingSafeEqual`; the old zero
+  padding treated `x` and `x\0` as equal. The standalone `/audit/tail` check
+  uses it instead of `!==`.
+
+---
+
 ## [0.5.0] - 2026-05-14
 
 Wave 2 parallel release: four agents shipped in the same commit window.
