@@ -14,7 +14,8 @@
  *   ANNOUNCE_ADDRESS — address advertised to peers (default: 127.0.0.1)
  *   DATA_DIR        — Raft log/snapshot directory (default: ./data/raft)
  *   PORT            — HTTP API port (default: 8000)
- *   HOST            — HTTP bind address (default: 0.0.0.0)
+ *   HOST            — HTTP bind address (default: 127.0.0.1). Containers set
+ *                     0.0.0.0 and control exposure where the port is published.
  */
 
 import { HttpServer } from './server/HttpServer';
@@ -58,16 +59,19 @@ process.on('uncaughtException', (err: Error) => {
 });
 
 const port = parseEnvNumber('PORT', 8000);
-const host = process.env['HOST'] ?? '0.0.0.0';
+const host = process.env['HOST'] ?? '127.0.0.1';
 const nodeId = process.env['NODE_ID'];
 
-// L-4: surface when we're binding publicly. The default is 0.0.0.0 because
-// containers need to be reachable from outside — but in dev, an operator
-// running `npm start` on a laptop probably doesn't want that.
-if (host === '0.0.0.0') {
-  process.stdout.write(
-    `WARN: HTTP API binding on 0.0.0.0 (all interfaces) without authentication. ` +
-    `Set HOST=127.0.0.1 for local-only access.\n`
+// Loopback is the default so `npm start` on a laptop is not reachable from
+// the network. Binding every interface is an explicit opt-in (HOST=0.0.0.0,
+// which the Dockerfile sets because a container must listen on its own
+// interface for a published port to work). The data API never checks
+// credentials, so say so loudly when the admin token is missing as well.
+if ((host === '0.0.0.0' || host === '::') && !process.env['MNS_ADMIN_TOKEN']) {
+  process.stderr.write(
+    `WARN: HTTP API bound to all interfaces (HOST=${host}) and MNS_ADMIN_TOKEN is not set. ` +
+    `The DynamoDB API has no authentication and the admin and replication endpoints are open. ` +
+    `Keep the port on a private network, or set HOST=127.0.0.1 for local-only access.\n`
   );
 }
 

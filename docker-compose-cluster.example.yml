@@ -25,13 +25,18 @@
 # wipe Raft state too):
 #   docker compose -f docker-compose-cluster.example.yml down
 
+# Ports are published on 127.0.0.1 only, so nothing outside this machine can
+# reach the API (it has no authentication). To expose a port to your network,
+# drop the `127.0.0.1:` prefix (e.g. "8000:8000") and put the store behind a
+# firewall or private network.
+
 services:
   ddb-0:
     image: ${MNS_IMAGE:-ghcr.io/connorhoehn/managed-nosql-store:latest}
     container_name: ddb-0
     hostname: ddb-0
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     environment:
       PORT: "8000"
       HOST: "0.0.0.0"
@@ -56,7 +61,7 @@ services:
     container_name: ddb-1
     hostname: ddb-1
     ports:
-      - "8001:8000"
+      - "127.0.0.1:8001:8000"
     environment:
       PORT: "8000"
       HOST: "0.0.0.0"
@@ -81,7 +86,7 @@ services:
     container_name: ddb-2
     hostname: ddb-2
     ports:
-      - "8002:8000"
+      - "127.0.0.1:8002:8000"
     environment:
       PORT: "8000"
       HOST: "0.0.0.0"

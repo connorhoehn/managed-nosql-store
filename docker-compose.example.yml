@@ -6,12 +6,17 @@
 # Usage: set AWS_ENDPOINT_URL=http://localhost:8000 (or endpoint option in SDK)
 
 version: "3.9"
+# Ports are published on 127.0.0.1 only, so nothing outside this machine can
+# reach the API (it has no authentication). To expose a port to your network,
+# drop the `127.0.0.1:` prefix (e.g. "8000:8000") and put the store behind a
+# firewall or private network.
+
 services:
   dynamodb-local:
     image: ghcr.io/connorhoehn/managed-nosql-store:latest
     container_name: managed-nosql-store
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     environment:
       PORT: "8000"
       HOST: "0.0.0.0"

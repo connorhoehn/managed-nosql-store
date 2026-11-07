@@ -332,7 +332,7 @@ All configuration is via environment variables.
 | Var | Default | Notes |
 |-----|---------|-------|
 | `PORT` | `8000` | HTTP API port |
-| `HOST` | `0.0.0.0` | HTTP bind address. Set `127.0.0.1` for local-only access. |
+| `HOST` | `127.0.0.1` | HTTP bind address. The container image sets `0.0.0.0`; the server warns at startup when it binds every interface without `MNS_ADMIN_TOKEN`. |
 
 ### Clustered mode (set `NODE_ID` to enable Raft)
 

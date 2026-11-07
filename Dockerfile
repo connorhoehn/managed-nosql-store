@@ -41,6 +41,11 @@ RUN mkdir -p /var/lib/ddb && chown -R app:app /var/lib/ddb
 ENV DATA_DIR=/var/lib/ddb/raft \
     BACKUP_DIR=/var/lib/ddb/backups
 
+# The server defaults to 127.0.0.1, which a published container port cannot
+# reach. Inside the container bind every interface; decide who can reach it
+# where the port is published (the compose examples publish on 127.0.0.1).
+ENV HOST=0.0.0.0
+
 USER app
 
 HEALTHCHECK --interval=5s --timeout=3s --retries=5 \

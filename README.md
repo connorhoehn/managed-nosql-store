@@ -27,7 +27,7 @@ which is installed as a Git dependency. Docker is only needed for the container.
 ```bash
 npm install
 npm run build        # compile TypeScript to dist/
-npm start            # run the server from dist/ on http://0.0.0.0:8000
+npm start            # run the server from dist/ on http://127.0.0.1:8000
 npm run dev          # or run from source with tsx, no build step
 npm test             # run the test suite (vitest)
 npm run typecheck    # type-check without emitting
@@ -44,8 +44,12 @@ The image installs the Git dependency over SSH, so build it with SSH forwarding:
 
 ```bash
 docker build --ssh default -t managed-nosql-store:local .
-docker run --rm -p 8000:8000 managed-nosql-store:local
+docker run --rm -p 127.0.0.1:8000:8000 managed-nosql-store:local
 ```
+
+The server binds `127.0.0.1` unless `HOST` is set; the image sets `HOST=0.0.0.0`
+so a published port works, and the examples publish on `127.0.0.1` so only this
+machine can reach it. Drop the `127.0.0.1:` prefix to expose the port to your network.
 
 For multi-node setups use the compose examples:
 
