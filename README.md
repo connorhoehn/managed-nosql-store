@@ -36,7 +36,16 @@ npm run typecheck    # type-check without emitting
 There is no separate lint script; `npm run typecheck` is the static check.
 
 By default data is held in memory. To keep data across restarts, run the store as a
-Raft node (one voter is enough); see the operations guide.
+Raft node (one voter is enough); see the operations guide. A Raft node fsyncs its log
+before it acknowledges a write. The library's `DurableItemStore` does the same by
+default (`syncOnCommit: true`); with `syncOnCommit: false` it fsyncs once a second,
+so an OS crash or power loss can drop up to the last second of acknowledged writes
+(a process crash alone loses nothing). Details are in
+[the replication design](docs/cluster-replication-design.md#write-durability).
+
+Cluster mode refuses to start without `MNS_ADMIN_TOKEN`, and refuses plaintext Raft
+traffic between nodes unless `CLUSTER_TLS_*` is set or `MNS_INSECURE_CLUSTER=true`;
+see the operations guide's configuration reference.
 
 ### Run it in a container
 

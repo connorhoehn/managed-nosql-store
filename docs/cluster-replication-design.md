@@ -163,6 +163,33 @@ export class ClusterManager {
 }
 ```
 
+## Write Durability
+
+When a write is acknowledged, and what can still lose it:
+
+- **Raft mode (`NODE_ID` set).** distributed-core's `RaftLog` fsyncs every
+  append before the node answers the leader, and the leader acknowledges the
+  client only after a majority has the entry. An acknowledged write is on
+  stable storage on a majority of nodes, so losing it takes losing a
+  majority's disks. A one-voter cluster gives the same guarantee for its one
+  disk.
+- **`DurableItemStore` (the library's single-node WAL store).** It takes a
+  `syncOnCommit` option, **on by default**: each mutation (`put`, `delete`,
+  `createTable`, `updateTable`, `deleteTable`) fsyncs the WAL before its
+  promise resolves, so nothing acknowledged is lost to a process crash, an OS
+  crash or a power failure.
+  With `syncOnCommit: false` the WAL is fsynced on a timer instead
+  (`syncIntervalMs`, default 1000 ms). A process crash still loses nothing,
+  because each append has already been written to the kernel. An OS crash or
+  power failure loses every write acknowledged since the last completed
+  fsync: up to `syncIntervalMs` of acknowledged writes (1 s by default), plus
+  any acknowledged while that fsync was still running. Turn it off only when
+  another layer already makes the write durable.
+- **Standalone server (no `NODE_ID`).** Items live in memory, as with
+  DynamoDB Local's `-inMemory`; only table schemas are written to
+  `DATA_DIR`. A restart loses every item. Run a one-voter Raft node to keep
+  data.
+
 ## Failure Scenarios
 
 ### Leader Failure

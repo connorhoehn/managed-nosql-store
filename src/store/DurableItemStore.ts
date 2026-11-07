@@ -13,7 +13,8 @@ import type { ChangeFeed, Mutation } from 'distributed-core/cluster';
  * Architecture:
  * - Each table gets its own KVStore instance (per-table partitioning)
  * - Composite key format: `${tableName}:${hashKey}[#${sortKey}]` (string-serialized)
- * - WAL logs all mutations for crash recovery
+ * - WAL logs all mutations for crash recovery; by default each mutation is
+ *   fsynced before it resolves (`syncOnCommit`, see DurableItemStoreOptions)
  * - Maintains exact ItemStore interface for drop-in replacement
  */
 
@@ -53,18 +54,44 @@ interface WALEntry {
   timestamp: number;
 }
 
+export interface DurableItemStoreOptions {
+  /**
+   * fsync the WAL before a mutation resolves. Default: true.
+   *
+   * On: a write that has resolved is on stable storage, so neither a process
+   * crash nor an OS crash or power loss can lose it. Each mutation pays one
+   * fsync.
+   *
+   * Off: the WAL is fsynced every `syncIntervalMs` instead. A process crash
+   * still loses nothing (the bytes are already in the kernel's page cache),
+   * but an OS crash or power loss can lose every write acknowledged since
+   * the last completed fsync: up to `syncIntervalMs` (default 1000 ms) of
+   * acknowledged writes, plus any written while that fsync was running.
+   * Only turn it off when another layer (for example a Raft log replicated
+   * to a quorum) already makes the write durable.
+   */
+  syncOnCommit?: boolean;
+  /** Background fsync interval when `syncOnCommit` is false. Default: 1000 ms. */
+  syncIntervalMs?: number;
+}
+
 export class DurableItemStore {
   private tables = new Map<string, TableData>();
   private walWriter: WALWriterImpl;
   private dataDir: string;
   private started = false;
+  /** See DurableItemStoreOptions.syncOnCommit. */
+  readonly syncOnCommit: boolean;
 
-  constructor(dataDir: string = './data/managed-nosql-store') {
+  constructor(dataDir: string = './data/managed-nosql-store', options: DurableItemStoreOptions = {}) {
     this.dataDir = dataDir;
+    this.syncOnCommit = options.syncOnCommit ?? true;
     this.walWriter = new WALWriterImpl({
       filePath: `${dataDir}/mutations.wal`,
       maxFileSize: 100 * 1024 * 1024, // 100MB
-      syncInterval: 1000, // 1s
+      // With sync-on-commit every mutation fsyncs itself, so the timer is
+      // off (0 disables it). Otherwise the timer bounds the loss window.
+      syncInterval: this.syncOnCommit ? 0 : (options.syncIntervalMs ?? 1000),
       checksumEnabled: true,
     });
   }
@@ -73,6 +100,7 @@ export class DurableItemStore {
     if (this.started) return;
 
     await this.walWriter.initialize();
+    if (this.syncOnCommit) await this.syncDataDir();
     await this.replayWAL();
 
     this.started = true;
@@ -137,6 +165,27 @@ export class DurableItemStore {
       metadata: entry, // Store our WAL entry in metadata
     };
     await this.walWriter.append(update);
+    // The append has reached the kernel; fsync it before the caller is
+    // acknowledged. One fsync covers this entry and any appended before it.
+    if (this.syncOnCommit) await this.walWriter.sync();
+  }
+
+  /**
+   * fsync the data directory so a freshly created WAL file's directory entry
+   * survives an OS crash. Best-effort: some filesystems refuse to fsync a
+   * directory.
+   */
+  private async syncDataDir(): Promise<void> {
+    const { open } = await import('fs/promises');
+    const dir = await open(this.dataDir, 'r').catch(() => null);
+    if (!dir) return;
+    try {
+      await dir.sync();
+    } catch {
+      // advisory only
+    } finally {
+      await dir.close().catch(() => undefined);
+    }
   }
 
   private createTableInternal(schema: TableSchema): void {

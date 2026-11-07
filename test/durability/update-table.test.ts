@@ -22,7 +22,9 @@ describe('DurableItemStore UpdateTable (B3)', () => {
       rmSync(TEST_DATA_DIR, { recursive: true, force: true });
     } catch {}
 
-    store = new DurableItemStore(TEST_DATA_DIR);
+    // These tests time 10k-item index operations, not durability, so skip
+    // the per-write fsync (sync-on-commit is covered in sync-on-commit.test.ts).
+    store = new DurableItemStore(TEST_DATA_DIR, { syncOnCommit: false });
     await store.start();
   });
 

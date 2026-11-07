@@ -1,5 +1,6 @@
 import { AttributeValue, Item, Key, TableSchema } from '../types';
 import { DurableItemStore } from './DurableItemStore';
+import type { DurableItemStoreOptions } from './DurableItemStore';
 
 /**
  * Synchronous adapter for DurableItemStore.
@@ -17,8 +18,8 @@ export class ItemStoreAdapter {
   private durableStore: DurableItemStore;
   private operationQueue: Promise<unknown> = Promise.resolve();
 
-  constructor(dataDir?: string) {
-    this.durableStore = new DurableItemStore(dataDir);
+  constructor(dataDir?: string, options?: DurableItemStoreOptions) {
+    this.durableStore = new DurableItemStore(dataDir, options);
   }
 
   async start(): Promise<void> {
