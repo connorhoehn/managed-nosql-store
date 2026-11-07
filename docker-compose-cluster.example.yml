@@ -5,7 +5,8 @@
 # Each node gets a named volume for its Raft log + snapshots so data
 # survives `docker compose restart`.
 #
-# Usage:
+# Usage (every node must share one admin token):
+#   export MNS_ADMIN_TOKEN=$(openssl rand -hex 32)
 #   docker compose -f docker-compose-cluster.example.yml up -d
 #
 # All three nodes expose the DDB HTTP API. Point your client at any one
@@ -41,6 +42,7 @@ services:
       PORT: "8000"
       HOST: "0.0.0.0"
       NODE_ID: "ddb-0"
+      MNS_ADMIN_TOKEN: "${MNS_ADMIN_TOKEN:?set MNS_ADMIN_TOKEN to a shared secret}"
       ANNOUNCE_ADDRESS: "ddb-0"
       CLUSTER_NODES: "ddb-0,ddb-1,ddb-2"
       CLUSTER_PORT: "9000"
@@ -66,6 +68,7 @@ services:
       PORT: "8000"
       HOST: "0.0.0.0"
       NODE_ID: "ddb-1"
+      MNS_ADMIN_TOKEN: "${MNS_ADMIN_TOKEN:?set MNS_ADMIN_TOKEN to a shared secret}"
       ANNOUNCE_ADDRESS: "ddb-1"
       CLUSTER_NODES: "ddb-0,ddb-1,ddb-2"
       CLUSTER_PORT: "9000"
@@ -91,6 +94,7 @@ services:
       PORT: "8000"
       HOST: "0.0.0.0"
       NODE_ID: "ddb-2"
+      MNS_ADMIN_TOKEN: "${MNS_ADMIN_TOKEN:?set MNS_ADMIN_TOKEN to a shared secret}"
       ANNOUNCE_ADDRESS: "ddb-2"
       CLUSTER_NODES: "ddb-0,ddb-1,ddb-2"
       CLUSTER_PORT: "9000"

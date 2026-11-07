@@ -1,18 +1,15 @@
 import * as crypto from 'crypto';
 
 /**
- * Timing-safe string comparison. Pads both strings to the same length before
- * calling crypto.timingSafeEqual so a probing attacker cannot measure the
- * comparison length byte-by-byte. Returns false when either argument is empty.
+ * Timing-safe string comparison for shared secrets. Both sides are hashed
+ * with SHA-256 first, so the comparison always runs over 32 bytes whatever
+ * the input lengths and leaks neither the secret's length nor a matching
+ * prefix. (The previous version zero-padded the shorter string, which made
+ * "x" and "x\0" compare equal.) Returns false when either argument is empty.
  */
 export function safeCompare(a: string, b: string): boolean {
   if (!a || !b) return false;
-  const aBuf = Buffer.from(a, 'utf8');
-  const bBuf = Buffer.from(b, 'utf8');
-  // Pad the shorter buffer to the length of the longer so timingSafeEqual
-  // does not throw on mismatched lengths while still returning false.
-  const len = Math.max(aBuf.length, bBuf.length);
-  const aPad = Buffer.concat([aBuf, Buffer.alloc(len - aBuf.length)]);
-  const bPad = Buffer.concat([bBuf, Buffer.alloc(len - bBuf.length)]);
-  return crypto.timingSafeEqual(aPad, bPad);
+  const aHash = crypto.createHash('sha256').update(a, 'utf8').digest();
+  const bHash = crypto.createHash('sha256').update(b, 'utf8').digest();
+  return crypto.timingSafeEqual(aHash, bHash);
 }

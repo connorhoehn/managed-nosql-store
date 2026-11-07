@@ -200,10 +200,10 @@ export interface RaftClusterServerConfig {
    */
   retentionSweepIntervalMs?: number;
   /**
-   * Shared-secret token required on admin endpoints. Read from
-   * MNS_ADMIN_TOKEN env when not supplied via config. When unset,
-   * the admin endpoints are OPEN (legacy v0.5 behavior) — print a
-   * one-line stderr warning at start() so operators see it.
+   * Shared-secret token required on the admin routes (membership, snapshot,
+   * backup, audit) and on /replication/inbound. Read from MNS_ADMIN_TOKEN
+   * env when not supplied via config. Required: start() throws without it
+   * unless the Raft node uses the in-memory transport (tests).
    */
   adminToken?: string;
   /**
@@ -281,8 +281,8 @@ export class RaftClusterServer {
   /** Sweep interval in ms. Overridable in tests. */
   private readonly _retentionSweepIntervalMs: number;
   /**
-   * Resolved admin token. Empty string means the admin endpoints are open
-   * (legacy v0.5 behavior). Resolved from config.adminToken → env at start().
+   * Resolved admin token (config.adminToken → env at start()). Empty only
+   * with the in-memory transport, where the admin routes stay open.
    */
   private adminToken = '';
   /** Raw value from the config object — resolved at start() once env is ready. */
@@ -395,6 +395,24 @@ export class RaftClusterServer {
    */
   async start(): Promise<void> {
     if (this.started) return;
+
+    // Resolve the admin token before anything binds: config value first,
+    // then env. A networked cluster refuses to start without one, because
+    // the membership, snapshot, backup and /replication/inbound routes are
+    // reachable by anyone who can reach the HTTP port. Only the in-memory
+    // transport (single-process tests) may run without it.
+    this.adminToken = this._configAdminToken ?? process.env['MNS_ADMIN_TOKEN'] ?? '';
+    if (!this.adminToken) {
+      if (!this.raftNode.config.useInMemoryTransport) {
+        throw new Error(
+          'MNS_ADMIN_TOKEN is required in cluster mode (NODE_ID is set). Set it to a ' +
+          'shared secret, the same value on every node; peers and mns-admin send it as ' +
+          '"Authorization: Bearer <token>" on the membership, snapshot, backup and ' +
+          '/replication/inbound routes.',
+        );
+      }
+      process.stderr.write('[RaftCluster] WARNING: admin endpoints unauthenticated (in-memory transport, no MNS_ADMIN_TOKEN)\n');
+    }
 
     // Start Raft consensus first
     await this.raftNode.start();
@@ -512,13 +530,6 @@ export class RaftClusterServer {
     if (addr && typeof addr === 'object') {
       const host = addr.address === '::' || addr.address === '0.0.0.0' ? 'localhost' : addr.address;
       this.serverEndpoint = { address: host, port: addr.port };
-    }
-
-    // Resolve admin token: config value takes precedence over env, env over
-    // nothing. An empty resolved value means the legacy-open path.
-    this.adminToken = this._configAdminToken ?? process.env['MNS_ADMIN_TOKEN'] ?? '';
-    if (!this.adminToken) {
-      process.stderr.write('[RaftCluster] WARNING: admin endpoints unauthenticated (set MNS_ADMIN_TOKEN to enable)\n');
     }
 
     this.started = true;
@@ -658,7 +669,12 @@ export class RaftClusterServer {
     // already serialised the write through its own Raft log, so we don't need to
     // re-serialise on the receiving side. This also avoids a latency amplification
     // loop where replication would stall waiting for a remote Raft majority.
+    //
+    // Peers present the shared MNS_ADMIN_TOKEN (HttpReplicationTransport sends
+    // it). A missing or wrong token is 401: this is a node-to-node route, not
+    // part of the DynamoDB wire API, so it does not use the 400 envelope.
     if (req.method === 'POST' && req.url === '/replication/inbound') {
+      if (!this.authorizeAdmin(req, res, 401)) return;
       return this.handleReplicationInbound(req, res);
     }
 
@@ -670,34 +686,21 @@ export class RaftClusterServer {
     // Dynamic Raft membership — leader-only admin endpoints.
     // Joint-consensus protocol is handled by RaftMembershipManager (distributed-core).
     if (req.method === 'POST' && (req.url === '/cluster/membership/add' || req.url === '/cluster/membership/remove')) {
-      if (this.adminToken) {
-        const got = (req.headers['authorization'] || '').toString();
-        const expected = `Bearer ${this.adminToken}`;
-        if (!safeCompare(got, expected)) {
-          res.json(400, { __type: 'AccessDeniedException', message: 'Unauthorized' }, { 'Content-Type': DDB_CT });
-          return;
-        }
-      }
+      if (!this.authorizeAdmin(req, res)) return;
       return this.handleMembershipChange(req, res);
     }
 
     // Snapshot replication: receive snapshot bytes from the leader.
     // Bypasses the admission body-size cap — snapshots can be large.
     if (req.method === 'POST' && req.url === '/backup/snapshot-replicate') {
-      if (this.adminToken) {
-        const got = (req.headers['authorization'] || '').toString();
-        const expected = `Bearer ${this.adminToken}`;
-        if (!safeCompare(got, expected)) {
-          res.json(400, { __type: 'AccessDeniedException', message: 'Unauthorized' }, { 'Content-Type': DDB_CT });
-          return;
-        }
-      }
+      if (!this.authorizeAdmin(req, res)) return;
       return this.handleSnapshotReplicate(req, res);
     }
 
     // Manual retention prune trigger: leader-only. Returns the count of ARNs
     // scheduled for deletion. Used by `mns-admin backups prune`.
     if (req.method === 'POST' && req.url === '/backup/prune') {
+      if (!this.authorizeAdmin(req, res)) return;
       return this.handleBackupPrune(res);
     }
 
@@ -707,14 +710,7 @@ export class RaftClusterServer {
     // a Raft proposal so every node converges. Used in Path A DR procedure
     // when bootstrapping a fresh cluster from survived backup files.
     if (req.method === 'POST' && req.url === '/backup/import') {
-      if (this.adminToken) {
-        const got = (req.headers['authorization'] || '').toString();
-        const expected = `Bearer ${this.adminToken}`;
-        if (!safeCompare(got, expected)) {
-          res.json(400, { __type: 'AccessDeniedException', message: 'Unauthorized' }, { 'Content-Type': DDB_CT });
-          return;
-        }
-      }
+      if (!this.authorizeAdmin(req, res)) return;
       return this.handleBackupImport(req, res);
     }
 
@@ -722,14 +718,7 @@ export class RaftClusterServer {
     // the push (e.g. was offline during CreateBackup).
     const fetchMatch = req.method === 'GET' && req.url?.match(/^\/backup\/snapshot\/([^/]+)$/);
     if (fetchMatch) {
-      if (this.adminToken) {
-        const got = (req.headers['authorization'] || '').toString();
-        const expected = `Bearer ${this.adminToken}`;
-        if (!safeCompare(got, expected)) {
-          res.json(400, { __type: 'AccessDeniedException', message: 'Unauthorized' }, { 'Content-Type': DDB_CT });
-          return;
-        }
-      }
+      if (!this.authorizeAdmin(req, res)) return;
       return this.handleSnapshotFetch(fetchMatch[1], res);
     }
 
@@ -2235,18 +2224,30 @@ export class RaftClusterServer {
     }
   }
 
+  // ─── Admin auth ───────────────────────────────────────────────────────────
+
+  /**
+   * Check `Authorization: Bearer <MNS_ADMIN_TOKEN>` with a timing-safe
+   * comparison. Writes the rejection and returns false when it fails.
+   * Admin routes answer 400 AccessDeniedException (the DynamoDB envelope the
+   * CLI and SDK callers already parse); /replication/inbound passes 401.
+   * With no token configured (in-memory transport only — start() refuses a
+   * networked cluster without one) every request is let through.
+   */
+  private authorizeAdmin(req: AdmissionRequest, res: AdmissionResponse, status: 400 | 401 = 400): boolean {
+    if (!this.adminToken) return true;
+    const raw = req.headers['authorization'];
+    const got = (Array.isArray(raw) ? raw[0] : raw) ?? '';
+    if (safeCompare(got, `Bearer ${this.adminToken}`)) return true;
+    res.json(status, { __type: 'AccessDeniedException', message: 'Unauthorized' }, { 'Content-Type': DDB_CT });
+    return false;
+  }
+
   // ─── Audit tail ───────────────────────────────────────────────────────────
 
   /** GET /audit/tail?lines=N&since=<ms> — return recent audit events. */
   private handleAuditTail(req: AdmissionRequest, res: AdmissionResponse): void {
-    if (this.adminToken) {
-      const got = (req.headers['authorization'] || '').toString();
-      const expected = `Bearer ${this.adminToken}`;
-      if (!safeCompare(got, expected)) {
-        res.json(400, { __type: 'AccessDeniedException', message: 'Unauthorized' }, { 'Content-Type': DDB_CT });
-        return;
-      }
-    }
+    if (!this.authorizeAdmin(req, res)) return;
 
     const filePath = process.env['MNS_AUDIT_LOG_PATH'];
     if (!filePath) {

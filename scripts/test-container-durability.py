@@ -26,6 +26,7 @@ def start():
     return docker('run', '-d', '--network', 'none',
                   '-v', volume + ':/var/lib/ddb',
                   '-e', 'NODE_ID=durability-probe', '-e', 'CLUSTER_NODES=',
+                  '-e', 'MNS_ADMIN_TOKEN=durability-probe-token',
                   '-e', 'ANNOUNCE_ADDRESS=127.0.0.1', args.image)
 
 

@@ -67,6 +67,12 @@ import { CrossPartitionTransactionCoordinator } from '../cluster/CrossPartitionT
 import { AuditLog } from '../audit/AuditLog';
 import { readAuditTail } from '../audit/auditTail';
 import { SchemaPersistence } from '../store/SchemaPersistence';
+import { safeCompare } from '../cluster/raft/safeCompare';
+
+/** First value of a possibly-repeated header, or '' when absent. */
+function firstHeader(value: string | string[] | undefined): string {
+  return (Array.isArray(value) ? value[0] : value) ?? '';
+}
 
 export interface HttpServerOptions {
   port?: number;
@@ -587,7 +593,13 @@ export class HttpServer {
     // `ReplicationEvent` from `src/cluster/GlobalTables.ts`. We accept,
     // route to the GlobalTablesRegistry (which routes to the right
     // table's GlobalTableReplicator.applyRemoteMutation), and ack 200.
+    // Gated by MNS_ADMIN_TOKEN when set (401, as in cluster mode).
     if (req.method === 'POST' && req.url === '/replication/inbound') {
+      const inboundToken = process.env['MNS_ADMIN_TOKEN'] ?? '';
+      if (inboundToken && !safeCompare(firstHeader(req.headers['authorization']), `Bearer ${inboundToken}`)) {
+        res.json(401, { __type: 'AccessDeniedException', message: 'Unauthorized' });
+        return;
+      }
       if (!this.dispatchCtx.globalTablesRegistry) {
         res.json(404, { error: 'global-tables-not-enabled' });
         return;
@@ -779,9 +791,7 @@ export class HttpServer {
     // Gate with admin token when configured (mirrors cluster server auth pattern).
     const adminToken = process.env['MNS_ADMIN_TOKEN'] ?? '';
     if (adminToken) {
-      const got = (req.headers['authorization'] || '').toString();
-      const expected = `Bearer ${adminToken}`;
-      if (got !== expected) {
+      if (!safeCompare(firstHeader(req.headers['authorization']), `Bearer ${adminToken}`)) {
         res.json(400, { __type: 'AccessDeniedException', message: 'Unauthorized' });
         return;
       }

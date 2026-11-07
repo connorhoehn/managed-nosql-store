@@ -339,6 +339,7 @@ All configuration is via environment variables.
 | Var | Default | Notes |
 |-----|---------|-------|
 | `NODE_ID` | — | Unique node identifier. **Setting this switches to cluster mode.** |
+| `MNS_ADMIN_TOKEN` | — | **Required in cluster mode**; the node refuses to start without it. Shared secret, the same on every node (and every Global Tables region). Checked with a timing-safe comparison as `Authorization: Bearer <token>` on `/cluster/membership/*`, `/backup/*`, `/audit/tail` (400 `AccessDeniedException`) and `/replication/inbound` (401). Peers and `mns-admin` send it. In standalone mode it gates `/audit/tail` and `/replication/inbound` when set. |
 | `CLUSTER_NODES` | — | Comma-separated peer node IDs (include self) |
 | `CLUSTER_PORT` | `9000` | TCP port for Raft transport |
 | `CLUSTER_SEEDS` | — | Comma-separated `host:port` peer seeds |

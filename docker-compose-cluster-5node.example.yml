@@ -4,7 +4,8 @@
 # user-defined network.  A 5-node cluster tolerates 2 simultaneous node
 # failures while still maintaining quorum (majority = 3 of 5).
 #
-# Usage:
+# Usage (every node must share one admin token):
+#   export MNS_ADMIN_TOKEN=$(openssl rand -hex 32)
 #   docker compose -f docker-compose-cluster-5node.example.yml up -d
 #
 # All five nodes expose the DDB HTTP API:
@@ -36,6 +37,7 @@ services:
       PORT: "8000"
       HOST: "0.0.0.0"
       NODE_ID: "ddb-0"
+      MNS_ADMIN_TOKEN: "${MNS_ADMIN_TOKEN:?set MNS_ADMIN_TOKEN to a shared secret}"
       ANNOUNCE_ADDRESS: "ddb-0"
       CLUSTER_NODES: "ddb-0,ddb-1,ddb-2,ddb-3,ddb-4"
       CLUSTER_PORT: "9000"
@@ -61,6 +63,7 @@ services:
       PORT: "8000"
       HOST: "0.0.0.0"
       NODE_ID: "ddb-1"
+      MNS_ADMIN_TOKEN: "${MNS_ADMIN_TOKEN:?set MNS_ADMIN_TOKEN to a shared secret}"
       ANNOUNCE_ADDRESS: "ddb-1"
       CLUSTER_NODES: "ddb-0,ddb-1,ddb-2,ddb-3,ddb-4"
       CLUSTER_PORT: "9000"
@@ -86,6 +89,7 @@ services:
       PORT: "8000"
       HOST: "0.0.0.0"
       NODE_ID: "ddb-2"
+      MNS_ADMIN_TOKEN: "${MNS_ADMIN_TOKEN:?set MNS_ADMIN_TOKEN to a shared secret}"
       ANNOUNCE_ADDRESS: "ddb-2"
       CLUSTER_NODES: "ddb-0,ddb-1,ddb-2,ddb-3,ddb-4"
       CLUSTER_PORT: "9000"
@@ -111,6 +115,7 @@ services:
       PORT: "8000"
       HOST: "0.0.0.0"
       NODE_ID: "ddb-3"
+      MNS_ADMIN_TOKEN: "${MNS_ADMIN_TOKEN:?set MNS_ADMIN_TOKEN to a shared secret}"
       ANNOUNCE_ADDRESS: "ddb-3"
       CLUSTER_NODES: "ddb-0,ddb-1,ddb-2,ddb-3,ddb-4"
       CLUSTER_PORT: "9000"
@@ -136,6 +141,7 @@ services:
       PORT: "8000"
       HOST: "0.0.0.0"
       NODE_ID: "ddb-4"
+      MNS_ADMIN_TOKEN: "${MNS_ADMIN_TOKEN:?set MNS_ADMIN_TOKEN to a shared secret}"
       ANNOUNCE_ADDRESS: "ddb-4"
       CLUSTER_NODES: "ddb-0,ddb-1,ddb-2,ddb-3,ddb-4"
       CLUSTER_PORT: "9000"

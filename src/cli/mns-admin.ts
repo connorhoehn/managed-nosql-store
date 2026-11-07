@@ -391,8 +391,9 @@ async function cmdBackupsRestore(
 async function cmdBackupsPrune(
   endpoint: string,
   jsonMode: boolean,
+  adminToken = '',
 ): Promise<void> {
-  const res = await postJson(endpoint, '/backup/prune', {});
+  const res = await postJson(endpoint, '/backup/prune', {}, authHeader(adminToken));
   if (res.status !== 200) {
     die(`backups prune failed (HTTP ${res.status}): ${extractErrorMessage(res.body)}`);
   }
@@ -561,7 +562,7 @@ async function main(): Promise<void> {
     }
 
     if (sub === 'prune') {
-      await cmdBackupsPrune(endpoint, json);
+      await cmdBackupsPrune(endpoint, json, adminToken);
       return;
     }
 
