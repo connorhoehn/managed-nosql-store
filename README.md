@@ -33,6 +33,8 @@ npm test             # run the test suite (vitest)
 npm run typecheck    # type-check without emitting
 ```
 
+CI: `.github/workflows/ci.yml` runs typecheck and tests on push; it has not run yet (no GitHub access from the machine that wrote it).
+
 There is no separate lint script; `npm run typecheck` is the static check.
 
 By default data is held in memory. To keep data across restarts, run the store as a
