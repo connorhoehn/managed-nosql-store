@@ -40,7 +40,9 @@ function isDockerAvailable(): boolean {
   }
 }
 
-const DOCKER_AVAILABLE = isDockerAvailable();
+// Opt-in: the image build needs the SSH key for the github: dependencies, which CI
+// runners and most laptops do not have. Set MNS_E2E_DOCKER=1 to run this suite.
+const DOCKER_AVAILABLE = process.env['MNS_E2E_DOCKER'] === '1' && isDockerAvailable();
 if (!DOCKER_AVAILABLE) {
   // eslint-disable-next-line no-console
   console.log('Colima/Docker not available — skipping e2e tests');
