@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Bump distributed-core to 0.51.2 (0.13.1) and `@opentelemetry/exporter-trace-otlp-http` to ^0.219.0. Fix the flaky follower-knows-leader assertion in `test/raft-cluster-server.test.ts` by waiting for the first heartbeat.
 - Start the Raft server before obtaining its state-machine store for backups;
   clustered container startup previously threw `DistributedRaftNode not started`.
 - Build containers with clean Linux dependencies and strict TypeScript checks;

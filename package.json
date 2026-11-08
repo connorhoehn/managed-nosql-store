@@ -1,6 +1,6 @@
 {
   "name": "managed-nosql-store",
-  "version": "0.13.0",
+  "version": "0.13.1",
   "engines": {
     "node": ">=20"
   },
@@ -34,11 +34,11 @@
   },
   "dependencies": {
     "@opentelemetry/api": "^1.9.1",
-    "@opentelemetry/exporter-trace-otlp-http": "^0.218.0",
+    "@opentelemetry/exporter-trace-otlp-http": "^0.219.0",
     "@opentelemetry/resources": "^2.7.1",
     "@opentelemetry/sdk-trace-node": "^2.7.1",
     "@opentelemetry/semantic-conventions": "^1.41.1",
-    "distributed-core": "github:connorhoehn/distributed-core#b6f38f57b781a8bf74ff9e31a35b6062f7193dc9"
+    "distributed-core": "github:connorhoehn/distributed-core#5ff83f5c77a9dd4da0d55437b128a847e1c77a79"
   },
   "devDependencies": {
     "@aws-sdk/client-dynamodb": "^3.1043.0",

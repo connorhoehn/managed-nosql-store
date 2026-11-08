@@ -244,6 +244,13 @@ describe('RaftClusterServer — HTTP Integration', () => {
       const follower = servers.find(s => s !== leader)!;
       const followerPort = getPort(follower);
 
+      // A follower learns the leader's id from its first heartbeat, which
+      // can land after findLeader() returns; wait for it before asserting.
+      await waitFor(
+        () => !!follower.getRaftNode().getLeaderId(),
+        5000, 50, 'follower learned the leader',
+      );
+
       const resp = await request(followerPort, 'PutItem', {
         TableName: 'Items',
         Item: { id: { S: 'item-1' } },
