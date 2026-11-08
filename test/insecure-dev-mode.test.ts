@@ -1,5 +1,5 @@
 /**
- * The one-flag dev convention: INSECURE_DEV_MODE=true (NODE_ENV set, not
+ * The one-flag dev convention: INSECURE_DEV_MODE=true (and NODE_ENV not
  * production) is the only env var that opens a security default, and only
  * src/main.ts reads it.
  */
@@ -23,10 +23,10 @@ import { ItemStore } from '../src/store/ItemStore';
 const REPO = path.resolve(__dirname, '..');
 
 describe('insecureDevMode helper', () => {
-  it('needs the flag AND a non-production NODE_ENV; unset NODE_ENV counts as production', () => {
+  it('needs the flag; NODE_ENV=production vetoes it; an unset NODE_ENV does not (same rule as service-runtime)', () => {
     expect(insecureDevMode({})).toBe(false);
     expect(insecureDevMode({ NODE_ENV: 'development' })).toBe(false);
-    expect(insecureDevMode({ INSECURE_DEV_MODE: 'true' })).toBe(false);
+    expect(insecureDevMode({ INSECURE_DEV_MODE: 'true' })).toBe(true);
     expect(insecureDevMode({ INSECURE_DEV_MODE: 'true', NODE_ENV: 'production' })).toBe(false);
     expect(insecureDevMode({ INSECURE_DEV_MODE: ' TRUE ', NODE_ENV: 'development' })).toBe(true);
     expect(insecureDevMode({ INSECURE_DEV_MODE: '1', NODE_ENV: 'development' })).toBe(false);
@@ -37,7 +37,7 @@ describe('insecureDevMode helper', () => {
     expect(() => assertDevShortcutAllowed('X', { X: 'false' })).not.toThrow();
     expect(() => assertDevShortcutAllowed('X', { X: 'true', NODE_ENV: 'development' })).toThrow(/requires INSECURE_DEV_MODE=true/);
     expect(() => assertDevShortcutAllowed('X', { X: 'true', INSECURE_DEV_MODE: 'true', NODE_ENV: 'production' })).toThrow(/production/);
-    expect(() => assertDevShortcutAllowed('X', { X: 'true', INSECURE_DEV_MODE: 'true' })).toThrow(/production/);
+    expect(() => assertDevShortcutAllowed('X', { X: 'true', INSECURE_DEV_MODE: 'true' })).not.toThrow();
     expect(() => assertDevShortcutAllowed('X', { X: 'true', INSECURE_DEV_MODE: 'true', NODE_ENV: 'development' })).not.toThrow();
   });
 

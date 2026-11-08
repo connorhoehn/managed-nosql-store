@@ -1,19 +1,18 @@
 // One explicit switch for every insecure local-development shortcut.
 //
-// The convention: a security default
-// may open only when INSECURE_DEV_MODE=true is set AND NODE_ENV is set to
-// something other than 'production'. Hosts read the flag through this helper once at start-up and
-// pass the answer down as plain options (`insecure: true`, `disabled: true`);
-// libraries never read the environment themselves. An unset NODE_ENV counts
-// as production for every security decision: the images that forgot to set it
-// are exactly the ones that used to run open.
+// The convention (same text as @connorhoehn/service-runtime's helper): a
+// security default may open only when INSECURE_DEV_MODE=true is set AND
+// NODE_ENV is not 'production'. Hosts read the flag through this helper once
+// at start-up and pass the answer down as plain options (`insecure: true`);
+// libraries never read the environment themselves. No default may open on a
+// bare NODE_ENV check: an unset NODE_ENV counts as production for every
+// decision that does not carry the explicit flag.
 
 export const INSECURE_DEV_FLAG = 'INSECURE_DEV_MODE';
 
-/** NODE_ENV is set and not 'production'; unset counts as production. */
+/** Not production. The explicit flag is the opt-in; NODE_ENV only vetoes it. */
 function isDevNodeEnv(env: NodeJS.ProcessEnv): boolean {
-  const n = (env['NODE_ENV'] ?? '').trim();
-  return n !== '' && n !== 'production';
+  return (env['NODE_ENV'] ?? '').trim() !== 'production';
 }
 
 /** The explicit dev flag is on (trimmed, case-insensitive `true`), and this is not production. */
@@ -30,7 +29,7 @@ export function assertDevShortcutAllowed(shortcut: string, env: NodeJS.ProcessEn
   const value = (env[shortcut] ?? '').trim().toLowerCase();
   if (value !== 'true' && value !== '1') return;
   if (!isDevNodeEnv(env)) {
-    throw new Error(`${shortcut}=${env[shortcut]} is not allowed in production (NODE_ENV unset or 'production')`);
+    throw new Error(`${shortcut}=${env[shortcut]} is not allowed in production`);
   }
   if (!insecureDevMode(env)) {
     throw new Error(`${shortcut}=${env[shortcut]} requires ${INSECURE_DEV_FLAG}=true (local development only)`);
@@ -73,7 +72,7 @@ export function assertRetiredInsecureClusterUnset(env: NodeJS.ProcessEnv = proce
   if (v === undefined || v.trim() === '') return;
   throw new Error(
     `MNS_INSECURE_CLUSTER is retired and no longer read (it is set to "${v}"). ` +
-    `Use ${INSECURE_DEV_FLAG}=true with NODE_ENV set to something other than production ` +
+    `Use ${INSECURE_DEV_FLAG}=true (never in production) ` +
     'for a plaintext dev cluster, or configure CLUSTER_TLS_CERT / CLUSTER_TLS_KEY / CLUSTER_TLS_CA.',
   );
 }
