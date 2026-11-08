@@ -42,6 +42,8 @@ import type {
   RaftFanOutOptions,
 } from 'distributed-core';
 import { ItemStore } from '../store/ItemStore';
+import { buildTcpTransportConfig } from './raft/RaftNetworkTransport';
+import type { ClusterTlsOptions } from './raft/RaftNetworkTransport';
 import type { Item, Key } from '../types';
 
 // ─── DynamoDB Commands for Raft ──────────────────────────────────────────────
@@ -207,6 +209,13 @@ export interface RaftReplicationLayerConfig {
   useInMemoryTransport?: boolean;
   /** Pre-existing ItemStore to use. If not provided, creates a new one. */
   store?: ItemStore;
+  /** Raft/gossip TLS material (mutual TLS). Required with peers unless `insecureTransport`. */
+  tls?: ClusterTlsOptions;
+  /**
+   * Allow plaintext, unauthenticated Raft traffic between nodes (dev only).
+   * Default: false. The host sets it from INSECURE_DEV_MODE=true.
+   */
+  insecureTransport?: boolean;
 }
 
 /**
@@ -225,6 +234,8 @@ export class RaftReplicationLayer {
   private readonly heartbeatIntervalMs: number;
   private readonly useInMemoryTransport: boolean;
   private readonly externalStore: ItemStore | undefined;
+  private readonly tls: ClusterTlsOptions | undefined;
+  private readonly insecureTransport: boolean;
 
   private cluster: Cluster | null = null;
   private stateMachine: DynamoRaftStateMachine | null = null;
@@ -238,6 +249,8 @@ export class RaftReplicationLayer {
     this.electionTimeoutMaxMs = config.electionTimeoutMaxMs ?? 600;
     this.heartbeatIntervalMs = config.heartbeatIntervalMs ?? 100;
     this.useInMemoryTransport = config.useInMemoryTransport ?? false;
+    this.tls = config.tls;
+    this.insecureTransport = config.insecureTransport ?? false;
     this.externalStore = config.store;
   }
 
@@ -257,13 +270,13 @@ export class RaftReplicationLayer {
     // Build transport config
     const transportConfig: ClusterConfig['transport'] = this.useInMemoryTransport
       ? { type: 'in-memory', seedNodes: this.peers }
-      : {
-          type: 'tcp',
+      : buildTcpTransportConfig({
           port: 9000,
-          address: '0.0.0.0',
           announceAddress: '127.0.0.1',
           seedNodes: this.peers.map(() => `127.0.0.1:9000`),
-        };
+          tls: this.tls,
+          insecure: this.insecureTransport,
+        });
 
     // Build Raft config
     const raftConfig: Partial<RaftConfig> & { dataDir: string } = {

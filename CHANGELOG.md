@@ -9,6 +9,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+---
+
+## [0.13.2] - 2026-11-07
+
+One-flag dev convention: `INSECURE_DEV_MODE=true` (with `NODE_ENV` set and not `production`; unset counts as production) is the only environment variable that opens a security default, and only `src/main.ts` reads it. Library classes take plain options and never read the environment.
+
+- `MNS_INSECURE_CLUSTER` is retired: setting it (to any value) refuses to start, with a message pointing at `INSECURE_DEV_MODE`. `insecureClusterFromEnv` is removed; `DistributedRaftNode.insecureTransport` defaults to false.
+- `HttpServer` takes `adminToken`, `authorize` (data API hook) and `insecure`. `/replication/inbound` and `/audit/tail` answer 401 without the admin token (`/audit/tail` was 400). A non-loopback `host` without a token and hook throws at construction unless `insecure`. `Access-Control-Allow-Origin: *` is gone from the dashboard routes.
+- `HttpAntiEntropyServer.listen` defaults to `127.0.0.1` and refuses a non-loopback host without `authorize` unless `insecure`.
+- `RaftReplicationLayer` TCP transport goes through `buildTcpTransportConfig` (new `tls` / `insecureTransport` options); it was plaintext on `0.0.0.0:9000`.
+- `makeHttpReplicationTransport` no longer defaults its token from `MNS_ADMIN_TOKEN`; pass `authToken`.
+- Host: `MNS_ENCRYPTION_KEY` is required for clustered or non-loopback runs unless `INSECURE_DEV_MODE`; new `MNS_DATA_TOKEN` guards the data API on an exposed bind. Single-node loopback with nothing set still starts.
+- Compose examples use `INSECURE_DEV_MODE` plus `NODE_ENV: development` (the image sets production).
+
+---
+
+## [0.13.1] - 2026-11-07
+
+
 - Bump distributed-core to 0.51.2 (0.13.1) and `@opentelemetry/exporter-trace-otlp-http` to ^0.219.0. Fix the flaky follower-knows-leader assertion in `test/raft-cluster-server.test.ts` by waiting for the first heartbeat.
 - Start the Raft server before obtaining its state-machine store for backups;
   clustered container startup previously threw `DistributedRaftNode not started`.

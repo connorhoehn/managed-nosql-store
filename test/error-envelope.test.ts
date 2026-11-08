@@ -143,11 +143,8 @@ describe('ddbErrorEnvelope unit tests', () => {
 describe('HttpServer auth gate (integration)', () => {
   let server: HttpServer;
   let baseUrl: string;
-  const originalToken = process.env['MNS_ADMIN_TOKEN'];
-
   beforeAll(async () => {
-    process.env['MNS_ADMIN_TOKEN'] = 'test-secret';
-    server = new HttpServer(undefined, { port: 0 });
+    server = new HttpServer(undefined, { port: 0, adminToken: 'test-secret' });
     await server.start();
     const addr = (server as unknown as { server: { address(): { port: number } } }).server.address();
     baseUrl = `http://127.0.0.1:${addr.port}`;
@@ -155,23 +152,18 @@ describe('HttpServer auth gate (integration)', () => {
 
   afterAll(async () => {
     await server.stop();
-    if (originalToken === undefined) {
-      delete process.env['MNS_ADMIN_TOKEN'];
-    } else {
-      process.env['MNS_ADMIN_TOKEN'] = originalToken;
-    }
   });
 
-  // Bug 1: audit/tail without token must return 400 (not 401)
-  it('GET /audit/tail without token → HTTP 400, __type: AccessDeniedException', async () => {
+  // audit/tail without a valid token answers 401
+  it('GET /audit/tail without token → HTTP 401, __type: AccessDeniedException', async () => {
     const res = await getRequest(baseUrl, '/audit/tail');
-    expect(res.status).toBe(400);
+    expect(res.status).toBe(401);
     expect(res.data['__type']).toBe('AccessDeniedException');
   });
 
-  it('GET /audit/tail with wrong token → HTTP 400, __type: AccessDeniedException', async () => {
+  it('GET /audit/tail with wrong token → HTTP 401, __type: AccessDeniedException', async () => {
     const res = await getRequest(baseUrl, '/audit/tail', { Authorization: 'Bearer wrong-token' });
-    expect(res.status).toBe(400);
+    expect(res.status).toBe(401);
     expect(res.data['__type']).toBe('AccessDeniedException');
   });
 });

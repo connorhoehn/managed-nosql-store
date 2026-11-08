@@ -37,8 +37,8 @@
  *
  * Every node also sets the same MNS_ADMIN_TOKEN and its own
  * CLUSTER_TLS_CERT / CLUSTER_TLS_KEY plus the shared CLUSTER_TLS_CA. A dev
- * cluster on a trusted network can set MNS_INSECURE_CLUSTER=true instead
- * of the TLS variables.
+ * cluster on a trusted network can start the host with INSECURE_DEV_MODE=true
+ * (which passes `insecureTransport: true`) instead of the TLS variables.
  */
 
 import { readFileSync } from 'fs';
@@ -60,7 +60,7 @@ export interface ClusterTlsOptions {
   /**
    * Reject peers presenting no/invalid certs. Default: true. Map env var
    * `CLUSTER_TLS_REQUIRE_CLIENT_AUTH=false` here to allow non-mTLS peers
-   * during incremental rollout (only accepted with MNS_INSECURE_CLUSTER=true).
+   * during incremental rollout (only accepted together with `insecure: true`).
    */
   rejectUnauthorized?: boolean;
 }
@@ -86,7 +86,7 @@ export interface NetworkTransportOptions {
   tls?: ClusterTlsOptions;
   /**
    * Allow plaintext, unauthenticated Raft traffic between nodes. For dev
-   * clusters on a trusted network only. Maps from `MNS_INSECURE_CLUSTER=true`.
+   * clusters on a trusted network only. The host (`src/main.ts`) sets it from INSECURE_DEV_MODE=true; this module never reads the environment for it.
    */
   insecure?: boolean;
 }
@@ -95,13 +95,7 @@ export interface NetworkTransportOptions {
 export const INSECURE_CLUSTER_HINT =
   'Set CLUSTER_TLS_CERT, CLUSTER_TLS_KEY and CLUSTER_TLS_CA (PEM paths; every node\'s ' +
   'certificate signed by that CA, with the node\'s announce address in its SAN), or set ' +
-  'MNS_INSECURE_CLUSTER=true for a plaintext dev cluster on a trusted network.';
-
-/** True when `MNS_INSECURE_CLUSTER` opts into plaintext Raft traffic. */
-export function insecureClusterFromEnv(env: NodeJS.ProcessEnv = process.env): boolean {
-  const v = (env.MNS_INSECURE_CLUSTER ?? '').trim().toLowerCase();
-  return v === 'true' || v === '1';
-}
+  'INSECURE_DEV_MODE=true (with NODE_ENV set to something other than production) for a plaintext dev cluster on a trusted network.';
 
 /**
  * Build a TCP transport configuration for the distributed-core Cluster facade.
@@ -131,7 +125,7 @@ export function buildTcpTransportConfig(opts: NetworkTransportOptions): ClusterT
     if (opts.tls.rejectUnauthorized === false) {
       throw new Error(
         'CLUSTER_TLS_REQUIRE_CLIENT_AUTH=false turns off peer verification, which leaves Raft ' +
-        'traffic unauthenticated; it is only allowed together with MNS_INSECURE_CLUSTER=true.',
+        'traffic unauthenticated; it is only allowed together with `insecure: true` (INSECURE_DEV_MODE=true in the host).',
       );
     }
   }
@@ -149,7 +143,7 @@ export function buildTcpTransportConfig(opts: NetworkTransportOptions): ClusterT
 /**
  * Build a `ClusterTlsOptions` from the `CLUSTER_TLS_*` environment variables.
  * Returns `undefined` when no TLS env vars are set; `buildTcpTransportConfig`
- * then refuses a multi-node cluster unless MNS_INSECURE_CLUSTER=true.
+ * then refuses a multi-node cluster unless `insecure` is set.
  *
  * Recognized env vars:
  *   - `CLUSTER_TLS_CERT` — path to server/client cert (PEM)

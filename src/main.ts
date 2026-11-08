@@ -16,14 +16,24 @@
  *   MNS_ADMIN_TOKEN — shared admin/replication secret; required, start fails without it
  *   CLUSTER_TLS_CERT / CLUSTER_TLS_KEY / CLUSTER_TLS_CA — Raft mutual TLS; required
  *                     when the node has peers or seeds, unless
- *   MNS_INSECURE_CLUSTER=true — plaintext Raft for a dev cluster on a trusted network
+ *   INSECURE_DEV_MODE=true (with NODE_ENV set, not 'production') — plaintext Raft
+ *                     for a dev cluster on a trusted network. The retired
+ *                     MNS_INSECURE_CLUSTER now refuses to start.
  *   PORT            — HTTP API port (default: 8000)
+
+ *   MNS_DATA_TOKEN  — shared secret for the data API (header `x-mns-token`, or
+ *                     `Authorization: Bearer`); required on a non-loopback HOST
+ *   MNS_ENCRYPTION_KEY — required for clustered or non-loopback runs
+ *   INSECURE_DEV_MODE=true — the one flag that opens security defaults (plain
+ *                     Raft, no tokens/key on an exposed bind); read only here.
  *   HOST            — HTTP bind address (default: 127.0.0.1). Containers set
  *                     0.0.0.0 and control exposure where the port is published.
  */
 
 import { HttpServer } from './server/HttpServer';
 import { initTracing } from './observability/tracing';
+import { announceInsecureDevMode, assertRetiredInsecureClusterUnset, isLoopbackHost } from './config/insecureDevMode';
+import { safeCompare } from './cluster/raft/safeCompare';
 import { createEncryptionProvider, parseEnvNumber } from 'distributed-core';
 import type { EncryptionProvider } from 'distributed-core';
 
@@ -66,17 +76,8 @@ const port = parseEnvNumber('PORT', 8000);
 const host = process.env['HOST'] ?? '127.0.0.1';
 const nodeId = process.env['NODE_ID'];
 
-// Loopback is the default so `npm start` on a laptop is not reachable from
-// the network. Binding every interface is an explicit opt-in (HOST=0.0.0.0,
-// which the Dockerfile sets because a container must listen on its own
-// interface for a published port to work). The data API never checks
-// credentials, so say so loudly when the admin token is missing as well.
-if ((host === '0.0.0.0' || host === '::') && !process.env['MNS_ADMIN_TOKEN']) {
-  process.stderr.write(
-    `WARN: HTTP API bound to all interfaces (HOST=${host}) and MNS_ADMIN_TOKEN is not set. ` +
-    `The DynamoDB API has no authentication and the admin and replication endpoints are open. ` +
-    `Keep the port on a private network, or set HOST=127.0.0.1 for local-only access.\n`
-  );
+function headerValue(v: string | string[] | undefined): string {
+  return Array.isArray(v) ? (v[0] ?? '') : (v ?? '');
 }
 
 async function main() {
@@ -84,6 +85,19 @@ async function main() {
   // OTEL_TRACING_ENABLED=1 — defaults to no-op so prod deployments that
   // haven't set up a collector yet are unaffected.
   initTracing();
+
+  // The one place the dev flag is read. Everything below receives plain
+  // options (`insecure`, `insecureTransport`); the library never reads it.
+  assertRetiredInsecureClusterUnset();
+  const insecure = announceInsecureDevMode();
+  const adminToken = process.env['MNS_ADMIN_TOKEN'] || undefined;
+  const dataToken = process.env['MNS_DATA_TOKEN'] || undefined;
+  const exposed = !isLoopbackHost(host);
+  if (nodeId && !adminToken) {
+    throw new Error(
+      'MNS_ADMIN_TOKEN is required in cluster mode (NODE_ID is set). Set it to a long random shared secret.',
+    );
+  }
 
   // ─── Encryption-at-rest ────────────────────────────────────────────────
   // MNS_ENCRYPTION_KEY set → AES-256-GCM encrypted snapshots/backups.
@@ -94,6 +108,12 @@ async function main() {
   if (encryptionKey) {
     encryptionProvider = createEncryptionProvider({ key: encryptionKey, keyId: 'mns-v1' });
   } else {
+    if ((exposed || nodeId) && !insecure) {
+      throw new Error(
+        'MNS_ENCRYPTION_KEY is required for a clustered or network-exposed node ' +
+        '(or set INSECURE_DEV_MODE=true with NODE_ENV not production for local development).',
+      );
+    }
     process.stderr.write(
       'WARN: MNS_ENCRYPTION_KEY is not set — snapshots and backups are stored unencrypted. ' +
       'Set MNS_ENCRYPTION_KEY to enable encryption-at-rest.\n',
@@ -125,6 +145,7 @@ async function main() {
         seedNodes,
         dataDir,
         announceAddress,
+        insecureTransport: insecure,
       },
     });
 
@@ -156,7 +177,17 @@ async function main() {
     const { SnapshotManager } = await import('./backup/SnapshotManager.js');
     const { BackupsRegistry } = await import('./backup/BackupsRegistry.js');
 
-    const server = new HttpServer(undefined, { port, host });
+    const server = new HttpServer(undefined, {
+      port,
+      host,
+      adminToken,
+      insecure,
+      authorize: dataToken
+        ? (req) =>
+            safeCompare(headerValue(req.headers['x-mns-token']), dataToken) ||
+            safeCompare(headerValue(req.headers['authorization']), `Bearer ${dataToken}`)
+        : undefined,
+    });
 
     // Wire BackupsRegistry for standalone mode with encryption provider.
     const backupDir = process.env['BACKUP_DIR'] ?? './data/backups';

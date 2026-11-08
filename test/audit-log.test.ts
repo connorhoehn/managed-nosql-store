@@ -63,6 +63,9 @@ function ddbPost(
   });
 }
 
+const ADMIN_TOKEN = 'audit-test-admin-token';
+const AUTH = { Authorization: `Bearer ${ADMIN_TOKEN}` };
+
 function getJson(
   port: number,
   urlPath: string,
@@ -105,6 +108,7 @@ function makeServer(auditPath?: string): HttpServer {
   return new HttpServer(undefined, {
     port: 0,
     host: '127.0.0.1',
+    adminToken: ADMIN_TOKEN,
     throttle: { enabled: false },
     ttlSweepIntervalSeconds: 0,
   });
@@ -491,18 +495,18 @@ describe('AuditLog HTTP server integration', () => {
     }
 
     // Default tail
-    const r1 = await getJson(port, '/audit/tail');
+    const r1 = await getJson(port, '/audit/tail', AUTH);
     expect(r1.status).toBe(200);
     expect(Array.isArray(r1.data.events)).toBe(true);
     expect(r1.data.events.length).toBeGreaterThanOrEqual(1);
 
     // lines=2 cap
-    const r2 = await getJson(port, '/audit/tail?lines=2');
+    const r2 = await getJson(port, '/audit/tail?lines=2', AUTH);
     expect(r2.status).toBe(200);
     expect(r2.data.events.length).toBeLessThanOrEqual(2);
 
     // since= filter: request only events from t0 onward
-    const r3 = await getJson(port, `/audit/tail?since=${t0}&lines=100`);
+    const r3 = await getJson(port, `/audit/tail?since=${t0}&lines=100`, AUTH);
     expect(r3.status).toBe(200);
     for (const evt of r3.data.events as AuditEvent[]) {
       expect(evt.t).toBeGreaterThanOrEqual(t0);
@@ -544,7 +548,7 @@ describe('CLI audit tail smoke test', () => {
 
   it('mns-admin audit tail exits 0 and prints JSON lines', async () => {
     const result = await runCli(
-      [`--endpoint=http://127.0.0.1:${port}`, 'audit', 'tail', '--lines=10'],
+      [`--endpoint=http://127.0.0.1:${port}`, `--admin-token=${ADMIN_TOKEN}`, 'audit', 'tail', '--lines=10'],
       { MNS_AUDIT_LOG_PATH: auditPath },
     );
 

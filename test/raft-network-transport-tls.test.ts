@@ -16,7 +16,6 @@ import * as os from 'os';
 import * as path from 'path';
 import {
   buildTcpTransportConfig,
-  insecureClusterFromEnv,
   loadTlsOptionsFromEnv,
 } from '../src/cluster/raft/RaftNetworkTransport';
 import { RaftClusterServer } from '../src/cluster/raft/RaftClusterServer';
@@ -121,7 +120,7 @@ describe('buildTcpTransportConfig TLS forwarding', () => {
       port: 9000,
       announceAddress: '10.0.0.1',
       seedNodes: ['10.0.0.2:9000'],
-    })).toThrow(/must use TLS.*MNS_INSECURE_CLUSTER=true/);
+    })).toThrow(/must use TLS.*INSECURE_DEV_MODE=true/);
 
     const cfg = buildTcpTransportConfig({
       port: 9000,
@@ -141,7 +140,7 @@ describe('buildTcpTransportConfig TLS forwarding', () => {
     expect(() => buildTcpTransportConfig({
       ...base,
       tls: { cert: FAKE_CERT, key: FAKE_KEY, ca: FAKE_CA, rejectUnauthorized: false },
-    })).toThrow(/only allowed together with MNS_INSECURE_CLUSTER=true/);
+    })).toThrow(/only allowed together with `insecure: true`/);
     // The insecure flag permits the relaxed forms.
     expect(buildTcpTransportConfig({
       ...base,
@@ -156,16 +155,10 @@ describe('buildTcpTransportConfig TLS forwarding', () => {
     expect(cfg.address).toBe('127.0.0.1');
   });
 
-  it('reads MNS_INSECURE_CLUSTER as an explicit opt-in', () => {
-    expect(insecureClusterFromEnv({})).toBe(false);
-    expect(insecureClusterFromEnv({ MNS_INSECURE_CLUSTER: 'false' })).toBe(false);
-    expect(insecureClusterFromEnv({ MNS_INSECURE_CLUSTER: 'true' })).toBe(true);
-    expect(insecureClusterFromEnv({ MNS_INSECURE_CLUSTER: '1' })).toBe(true);
-  });
-
   it('a cluster node with peers and no TLS refuses to start before binding', async () => {
+    // The library never reads the retired env var: setting it changes nothing.
     const saved = process.env['MNS_INSECURE_CLUSTER'];
-    delete process.env['MNS_INSECURE_CLUSTER'];
+    process.env['MNS_INSECURE_CLUSTER'] = 'true';
     try {
       const server = new RaftClusterServer({
         httpPort: 0,
@@ -183,6 +176,7 @@ describe('buildTcpTransportConfig TLS forwarding', () => {
       expect(server.httpServer).toBeFalsy();
     } finally {
       if (saved !== undefined) process.env['MNS_INSECURE_CLUSTER'] = saved;
+      else delete process.env['MNS_INSECURE_CLUSTER'];
     }
   });
 

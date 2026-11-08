@@ -31,14 +31,15 @@ export function makeHttpReplicationTransport(
     timeoutMs?: number;
     /**
      * Shared token sent as `Authorization: Bearer <token>`. The receiving
-     * cluster checks it on /replication/inbound. Defaults to MNS_ADMIN_TOKEN,
-     * so every region in a global table must share that value.
+     * cluster checks it on /replication/inbound. The host passes its
+     * admin token; this module never reads the environment. Every region in
+     * a global table must share that value.
      */
     authToken?: string;
   },
 ): ReplicationTransport {
   const timeoutMs = options?.timeoutMs ?? 10_000;
-  const authToken = options?.authToken ?? process.env['MNS_ADMIN_TOKEN'] ?? '';
+  const authToken = options?.authToken ?? '';
   return async function send(_target: string, event: ReplicationEvent): Promise<void> {
     if (!endpoint) {
       // Endpoint not configured (e.g., a test or partially-wired replica).

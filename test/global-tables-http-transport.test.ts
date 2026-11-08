@@ -24,13 +24,16 @@ interface Region {
   close: () => Promise<void>;
 }
 
+const TOKEN = 'gt-test-admin-token';
+const AUTH_JSON = { 'Content-Type': 'application/json', Authorization: `Bearer ${TOKEN}` };
+
 async function startRegion(regionId: string): Promise<Region> {
   const store = new ItemStore();
   store.streams.defaultInitialShards = 1;
   const registry = new GlobalTablesRegistry(store, regionId, (_, endpoint) =>
-    makeHttpReplicationTransport(_, endpoint, { timeoutMs: 5_000 }),
+    makeHttpReplicationTransport(_, endpoint, { timeoutMs: 5_000, authToken: TOKEN }),
   );
-  const server = new HttpServer(store, { port: 0, globalTablesRegistry: registry });
+  const server = new HttpServer(store, { port: 0, globalTablesRegistry: registry, adminToken: TOKEN });
   await server.start();
   const addr = server.server.address();
   if (!addr || typeof addr === 'string') throw new Error('failed to bind server');
@@ -102,7 +105,7 @@ describe('Global Tables HTTP transport', () => {
   it('inbound endpoint rejects malformed payloads', async () => {
     const res = await fetch(`${regionA.baseUrl}/replication/inbound`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: AUTH_JSON,
       body: 'not-json',
     });
     expect(res.status).toBe(400);
@@ -112,14 +115,14 @@ describe('Global Tables HTTP transport', () => {
 
   it('inbound endpoint returns 404 when global tables are not enabled', async () => {
     const noGtStore = new ItemStore();
-    const noGtServer = new HttpServer(noGtStore, { port: 0 });
+    const noGtServer = new HttpServer(noGtStore, { port: 0, adminToken: TOKEN });
     await noGtServer.start();
     const addr = noGtServer.server.address();
     if (!addr || typeof addr === 'string') throw new Error('failed to bind');
     try {
       const res = await fetch(`http://127.0.0.1:${addr.port}/replication/inbound`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: AUTH_JSON,
         body: JSON.stringify({ tableName: 'x', mutation: { type: 'put' }, hlcTimestamp: { l: 0, c: 0, nodeId: 'x' }, originRegion: 'x' }),
       });
       expect(res.status).toBe(404);

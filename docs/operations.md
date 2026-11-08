@@ -336,7 +336,8 @@ each side checks the other's certificate, which is how a node proves it
 belongs to the cluster. distributed-core has no hook for a shared token on
 Raft frames, so mutual TLS is the peer authentication.
 
-For a dev cluster on a trusted network, `MNS_INSECURE_CLUSTER=true` allows
+For a dev cluster on a trusted network, `INSECURE_DEV_MODE=true` (with `NODE_ENV`
+set to something other than `production`) allows
 plaintext, unauthenticated Raft traffic and logs a warning at startup. A
 single voter with no peers or seeds needs neither; its Raft listener binds
 `127.0.0.1`.
@@ -365,11 +366,13 @@ All configuration is via environment variables.
 | `CLUSTER_SEEDS` | — | Comma-separated `host:port` peer seeds |
 | `ANNOUNCE_ADDRESS` | `127.0.0.1` | Address advertised to peers |
 | `DATA_DIR` | `./data/raft` | Raft log + snapshot directory |
-| `CLUSTER_TLS_CERT` | — | PEM cert for Raft TLS. Required with peers unless `MNS_INSECURE_CLUSTER=true` |
+| `CLUSTER_TLS_CERT` | — | PEM cert for Raft TLS. Required with peers unless `INSECURE_DEV_MODE=true` |
 | `CLUSTER_TLS_KEY` | — | PEM private key |
 | `CLUSTER_TLS_CA` | — | PEM CA bundle that signs every node's cert (mutual TLS). Required with peers |
-| `CLUSTER_TLS_REQUIRE_CLIENT_AUTH` | `true` | `false` turns off peer verification; only accepted with `MNS_INSECURE_CLUSTER=true` |
-| `MNS_INSECURE_CLUSTER` | `false` | `true` allows plaintext, unauthenticated Raft traffic. Dev clusters on a trusted network only |
+| `CLUSTER_TLS_REQUIRE_CLIENT_AUTH` | `true` | `false` turns off peer verification; only accepted with `INSECURE_DEV_MODE=true` |
+| `INSECURE_DEV_MODE` | unset | `true` (with `NODE_ENV` set and not `production`) allows plaintext Raft, an exposed bind with no tokens, and no encryption key. Read only by `src/main.ts`; dev only |
+| `MNS_DATA_TOKEN` | — | Data API secret (`x-mns-token` or `Authorization: Bearer`); required on a non-loopback `HOST` unless `INSECURE_DEV_MODE` |
+| `MNS_INSECURE_CLUSTER` | — | Retired. Setting it refuses to start; use `INSECURE_DEV_MODE` |
 
 ### Admission control and limits
 

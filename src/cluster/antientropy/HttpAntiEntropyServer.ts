@@ -28,6 +28,7 @@ import {
 } from 'distributed-core/cluster';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'http';
 import type { ItemStore } from '../../store/ItemStore';
+import { isLoopbackHost } from '../../config/insecureDevMode';
 import type { Item } from '../../types';
 import { ItemStoreKVAdapter } from './ItemStoreKVAdapter';
 
@@ -55,6 +56,11 @@ export interface HttpAntiEntropyServerConfig {
    * bearer-token auth or to bridge a sidecar's mTLS check.
    */
   authorize?: (req: IncomingMessage) => boolean;
+  /**
+   * Allow `listen()` on a non-loopback host without `authorize` (dev only).
+   * Default: false. The host sets it from INSECURE_DEV_MODE=true.
+   */
+  insecure?: boolean;
 }
 
 const compareString = (a: string, b: string) =>
@@ -68,6 +74,7 @@ export class HttpAntiEntropyServer {
     'localStore' | 'compare' | 'subtreePath' | 'valuesPath'
   >;
   private readonly authorize?: (req: IncomingMessage) => boolean;
+  private readonly insecure: boolean;
   private readonly perTable = new Map<string, HttpMerkleServer<string, Item>>();
   private httpServer: Server | null = null;
   private listeningPort: number | null = null;
@@ -77,13 +84,20 @@ export class HttpAntiEntropyServer {
     this.pathPrefix = (config.pathPrefix ?? DEFAULT_PATH_PREFIX).replace(/\/$/, '');
     this.merkleOptions = config.merkleServerOptions ?? {};
     this.authorize = config.authorize;
+    this.insecure = config.insecure ?? false;
   }
 
   /**
    * Start a standalone listener on the given port. Resolves once
    * `server.listen` fires its 'listening' event.
    */
-  async listen(port: number, host = '0.0.0.0'): Promise<number> {
+  async listen(port: number, host = '127.0.0.1'): Promise<number> {
+    if (!this.authorize && !this.insecure && !isLoopbackHost(host)) {
+      throw new Error(
+        `HttpAntiEntropyServer refuses to listen on ${host} without an authorize hook. ` +
+        'Pass `authorize`, listen on 127.0.0.1, or pass `insecure: true` (the host sets it from INSECURE_DEV_MODE=true).',
+      );
+    }
     if (this.httpServer) {
       throw new Error('HttpAntiEntropyServer already listening');
     }

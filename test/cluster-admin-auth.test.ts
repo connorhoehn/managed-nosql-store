@@ -148,9 +148,7 @@ describe('safeCompare', () => {
 
 describe('HttpReplicationTransport sends the shared token', () => {
   it('a standalone server with MNS_ADMIN_TOKEN accepts the transport and rejects a bare POST', async () => {
-    const saved = process.env['MNS_ADMIN_TOKEN'];
-    process.env['MNS_ADMIN_TOKEN'] = TOKEN;
-    const server = new HttpServer(new ItemStore(), { port: 0 });
+    const server = new HttpServer(new ItemStore(), { port: 0, adminToken: TOKEN });
     await server.start();
     try {
       const addr = server.server.address();
@@ -162,12 +160,10 @@ describe('HttpReplicationTransport sends the shared token', () => {
 
       // The transport authenticates; the server then answers 404 (no
       // registry), which the transport surfaces as a non-2xx rejection.
-      const send = makeHttpReplicationTransport('peer', endpoint, { timeoutMs: 5_000 });
+      const send = makeHttpReplicationTransport('peer', endpoint, { timeoutMs: 5_000, authToken: TOKEN });
       await expect(send('peer', {} as never)).rejects.toThrow(/returned 404/);
     } finally {
       await server.stop();
-      if (saved === undefined) delete process.env['MNS_ADMIN_TOKEN'];
-      else process.env['MNS_ADMIN_TOKEN'] = saved;
     }
   }, 20_000);
 });

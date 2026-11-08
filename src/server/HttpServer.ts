@@ -68,6 +68,7 @@ import { AuditLog } from '../audit/AuditLog';
 import { readAuditTail } from '../audit/auditTail';
 import { SchemaPersistence } from '../store/SchemaPersistence';
 import { safeCompare } from '../cluster/raft/safeCompare';
+import { isLoopbackHost } from '../config/insecureDevMode';
 
 /** First value of a possibly-repeated header, or '' when absent. */
 function firstHeader(value: string | string[] | undefined): string {
@@ -118,6 +119,23 @@ export interface HttpServerOptions {
    * to explicitly disable persistence.
    */
   dataDir?: string;
+  /**
+   * Shared admin/replication secret (`Authorization: Bearer <token>`).
+   * `/replication/inbound` and `/audit/tail` answer 401 without it. The
+   * host passes it from MNS_ADMIN_TOKEN; this class never reads the env.
+   */
+  adminToken?: string;
+  /**
+   * Auth hook for the data API (POST DynamoDB requests). Return false to
+   * answer 401. Required when listening on a non-loopback host unless
+   * `insecure` is set.
+   */
+  authorize?: (req: AdmissionRequest) => boolean;
+  /**
+   * Allow a non-loopback bind with no admin token / data auth hook (dev
+   * only). Default: false. The host sets it from INSECURE_DEV_MODE=true.
+   */
+  insecure?: boolean;
 }
 
 // Map X-Amz-Target action names to OperationName enum values. Keep this in
@@ -215,6 +233,23 @@ export class HttpServer {
   private _draining = false;
 
   constructor(store?: ItemStore, private options: HttpServerOptions = {}) {
+    // Fail closed: an exposed bind needs credentials unless the host opted
+    // into insecure mode. Loopback (the default) needs nothing.
+    const bindHost = options.host ?? '127.0.0.1';
+    if (!isLoopbackHost(bindHost) && !options.insecure) {
+      if (!options.adminToken) {
+        throw new Error(
+          `HttpServer refuses to bind ${bindHost} without an adminToken (MNS_ADMIN_TOKEN). ` +
+          'Set it, bind 127.0.0.1, or pass `insecure: true` (the host sets it from INSECURE_DEV_MODE=true).',
+        );
+      }
+      if (!options.authorize) {
+        throw new Error(
+          `HttpServer refuses to bind ${bindHost} without a data API \`authorize\` hook. ` +
+          'Pass one, bind 127.0.0.1, or pass `insecure: true` (the host sets it from INSECURE_DEV_MODE=true).',
+        );
+      }
+    }
     // Resolve dataDir: explicit option > DATA_DIR env > undefined (disabled).
     // An empty string or undefined opts out of persistence (legacy behavior).
     const rawDataDir = options.dataDir !== undefined
@@ -580,7 +615,7 @@ export class HttpServer {
         return this.serveMetrics(res);
       }
       // Audit tail endpoint: returns last N events, optionally filtered by
-      // a `since` timestamp. Gated by MNS_ADMIN_TOKEN when set.
+      // a `since` timestamp. Requires the admin token (401 without it).
       if (req.url?.startsWith('/audit/tail')) {
         return this.serveAuditTail(req, res);
       }
@@ -593,10 +628,10 @@ export class HttpServer {
     // `ReplicationEvent` from `src/cluster/GlobalTables.ts`. We accept,
     // route to the GlobalTablesRegistry (which routes to the right
     // table's GlobalTableReplicator.applyRemoteMutation), and ack 200.
-    // Gated by MNS_ADMIN_TOKEN when set (401, as in cluster mode).
+    // Requires the admin token (401 without it, as in cluster mode).
     if (req.method === 'POST' && req.url === '/replication/inbound') {
-      const inboundToken = process.env['MNS_ADMIN_TOKEN'] ?? '';
-      if (inboundToken && !safeCompare(firstHeader(req.headers['authorization']), `Bearer ${inboundToken}`)) {
+      const inboundToken = this.options.adminToken ?? '';
+      if (!inboundToken || !safeCompare(firstHeader(req.headers['authorization']), `Bearer ${inboundToken}`)) {
         res.json(401, { __type: 'AccessDeniedException', message: 'Unauthorized' });
         return;
       }
@@ -627,6 +662,11 @@ export class HttpServer {
       res.json(405, { __type: 'MethodNotAllowedException', message: 'Only POST is supported' }, {
         'Content-Type': DDB_CT,
       });
+      return;
+    }
+
+    if (this.options.authorize && !this.options.authorize(req)) {
+      res.json(401, { __type: 'AccessDeniedException', message: 'Unauthorized' }, { 'Content-Type': DDB_CT });
       return;
     }
 
@@ -783,18 +823,16 @@ export class HttpServer {
 
   private serveMetrics(res: AdmissionResponse): void {
     const snap = this.metrics.dashboardSnapshot();
-    res.json(200, snap, { 'Access-Control-Allow-Origin': '*' });
+    res.json(200, snap);
   }
 
   /** GET /audit/tail?lines=N&since=<ms> — return recent audit events. */
   private serveAuditTail(req: AdmissionRequest, res: AdmissionResponse): void {
-    // Gate with admin token when configured (mirrors cluster server auth pattern).
-    const adminToken = process.env['MNS_ADMIN_TOKEN'] ?? '';
-    if (adminToken) {
-      if (!safeCompare(firstHeader(req.headers['authorization']), `Bearer ${adminToken}`)) {
-        res.json(400, { __type: 'AccessDeniedException', message: 'Unauthorized' });
-        return;
-      }
+    // Requires the admin token; without one configured nobody can read it.
+    const adminToken = this.options.adminToken ?? '';
+    if (!adminToken || !safeCompare(firstHeader(req.headers['authorization']), `Bearer ${adminToken}`)) {
+      res.json(401, { __type: 'AccessDeniedException', message: 'Unauthorized' });
+      return;
     }
 
     const filePath = process.env['MNS_AUDIT_LOG_PATH'];
@@ -811,7 +849,7 @@ export class HttpServer {
 
     try {
       const events = readAuditTail(filePath, { lines, since });
-      res.json(200, { events }, { 'Access-Control-Allow-Origin': '*' });
+      res.json(200, { events });
     } catch (err) {
       res.json(500, { error: 'audit-tail-error', message: err instanceof Error ? err.message : String(err) });
     }

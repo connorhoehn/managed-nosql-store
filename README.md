@@ -44,7 +44,8 @@ so an OS crash or power loss can drop up to the last second of acknowledged writ
 [the replication design](docs/cluster-replication-design.md#write-durability).
 
 Cluster mode refuses to start without `MNS_ADMIN_TOKEN`, and refuses plaintext Raft
-traffic between nodes unless `CLUSTER_TLS_*` is set or `MNS_INSECURE_CLUSTER=true`;
+traffic between nodes unless `CLUSTER_TLS_*` is set or the host runs with `INSECURE_DEV_MODE=true` (and
+`NODE_ENV` set to something other than `production`; `MNS_INSECURE_CLUSTER` is retired and refuses to start);
 see the operations guide's configuration reference.
 
 ### Run it in a container

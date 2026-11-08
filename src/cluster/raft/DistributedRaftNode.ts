@@ -36,7 +36,7 @@ import type { Item, Key, AttributeValue } from '../../types';
 import type { CreateTableInput } from '../../operations/create-table';
 import type { UpdateItemOutput } from '../../operations/update-item';
 import type { TransactWriteRequest } from '../../operations/transact';
-import { buildTcpTransportConfig, insecureClusterFromEnv, loadTlsOptionsFromEnv } from './RaftNetworkTransport';
+import { buildTcpTransportConfig, loadTlsOptionsFromEnv } from './RaftNetworkTransport';
 import type { ClusterTlsOptions } from './RaftNetworkTransport';
 
 export interface DistributedRaftNodeConfig {
@@ -68,8 +68,9 @@ export interface DistributedRaftNodeConfig {
   /** Raft TLS material. Default: read from CLUSTER_TLS_* env at start(). */
   tls?: ClusterTlsOptions;
   /**
-   * Allow plaintext Raft traffic between nodes. Default: MNS_INSECURE_CLUSTER
-   * env at start(). Without TLS or this flag a multi-node TCP start throws.
+   * Allow plaintext Raft traffic between nodes. Default: false (the library never reads
+   * the environment for this). The host sets it from INSECURE_DEV_MODE=true.
+   * Without TLS or this flag a multi-node TCP start throws.
    */
   insecureTransport?: boolean;
 }
@@ -142,7 +143,7 @@ export class DistributedRaftNode {
     //
     // TCP goes through buildTcpTransportConfig, which refuses plaintext Raft
     // traffic between nodes unless TLS (with a CA) is configured or the
-    // operator set MNS_INSECURE_CLUSTER=true. This runs before anything
+    // host passed `insecureTransport: true`. This runs before anything
     // binds, so a misconfigured node fails at startup.
     let transportConfig: ClusterConfig['transport'];
     if (this.config.useInMemoryTransport) {
@@ -151,7 +152,7 @@ export class DistributedRaftNode {
       const seedNodes = this.config.seedNodes.length > 0
         ? this.config.seedNodes
         : this.config.peers.map(p => `${this.config.announceAddress}:${this.config.clusterPort}`);
-      const insecure = this.config.insecureTransport ?? insecureClusterFromEnv();
+      const insecure = this.config.insecureTransport ?? false;
       const tls = this.config.tls ?? loadTlsOptionsFromEnv();
       transportConfig = buildTcpTransportConfig({
         port: this.config.clusterPort,
@@ -163,7 +164,7 @@ export class DistributedRaftNode {
       });
       if (seedNodes.length > 0 && insecure && !tls) {
         process.stderr.write(
-          '[RaftCluster] WARNING: MNS_INSECURE_CLUSTER=true — Raft traffic between nodes is ' +
+          '[RaftCluster] WARNING: insecureTransport (INSECURE_DEV_MODE) — Raft traffic between nodes is ' +
           'plaintext and unauthenticated. Use only on a trusted dev network.\n',
         );
       }
