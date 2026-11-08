@@ -99,7 +99,7 @@ authentication, so keep it on a private network.
 ## Related repositories
 
 - [`connorhoehn/distributed-core`](https://github.com/connorhoehn/distributed-core) - the Raft, clustering and backpressure library this store is built on.
-- [`connorhoehnslalom/aws-agentcore`](https://github.com/connorhoehnslalom/aws-agentcore) and [`connorhoehnslalom/message-queue`](https://github.com/connorhoehnslalom/message-queue) use it as their local DynamoDB, along with other projects that need DynamoDB-shaped storage without AWS.
+- [`connorhoehn/aws-agentcore`](https://github.com/connorhoehn/aws-agentcore) and [`connorhoehn/message-queue`](https://github.com/connorhoehn/message-queue) use it as their local DynamoDB, along with other projects that need DynamoDB-shaped storage without AWS.
 
 ## Documentation
 
