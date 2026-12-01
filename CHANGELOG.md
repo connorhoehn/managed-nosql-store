@@ -11,6 +11,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.13.3] - 2026-12-01
+
+- `insecureDevMode` follows service-runtime's rule: `NODE_ENV=production` vetoes `INSECURE_DEV_MODE=true`, but an unset `NODE_ENV` no longer does. The explicit flag is the opt-in; with it unset nothing opens.
+- The Docker end-to-end suite is opt-in (`MNS_E2E_DOCKER=1`).
+- The distributed-core pin moves from 0.51.2 to 0.52.0 (db7d7299).
+
+---
+
 ## [0.13.2] - 2026-11-07
 
 One-flag dev convention: `INSECURE_DEV_MODE=true` (with `NODE_ENV` set and not `production`; unset counts as production) is the only environment variable that opens a security default, and only `src/main.ts` reads it. Library classes take plain options and never read the environment.
