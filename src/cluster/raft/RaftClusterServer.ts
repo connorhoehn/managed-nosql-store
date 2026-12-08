@@ -1223,7 +1223,8 @@ export class RaftClusterServer {
         // on every replica, so fast-fail is safe in that case too.
         if (b.ConditionExpression) {
           const existing = store.get(tableName, key);
-          const base = existing ? { ...existing } : { ...key };
+          // Evaluate against the existing item only (none -> {}), as DynamoDB does.
+          const base: Item = existing ?? {};
           const ctx = {
             expressionAttributeNames: b.ExpressionAttributeNames as Record<string, string> | undefined,
             expressionAttributeValues: b.ExpressionAttributeValues as Record<string, import('../../types').AttributeValue> | undefined,

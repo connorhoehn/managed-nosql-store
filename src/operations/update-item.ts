@@ -36,7 +36,10 @@ export function updateItem(store: ItemStore, input: UpdateItemInput): UpdateItem
   const base: Item = existing ? { ...existing } : { ...key };
 
   if (conditionExpression) {
-    if (!evaluateCondition(conditionExpression, base, ctx)) {
+    // DynamoDB evaluates the condition against the item as it exists now. A
+    // missing item has no attributes — not even its key — so
+    // attribute_exists(<key>) fails and attribute_not_exists(<key>) passes.
+    if (!evaluateCondition(conditionExpression, existing ?? {}, ctx)) {
       const preImage = returnValuesOnConditionCheckFailure === 'ALL_OLD' ? existing : undefined;
       throw new ConditionalCheckFailedException(preImage as Record<string, unknown> | undefined);
     }

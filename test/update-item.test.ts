@@ -344,3 +344,27 @@ describe('ADD BS (binary set) union', () => {
     ).rejects.toThrow(ValidationException);
   });
 });
+
+describe('UpdateItem condition on a missing item (DynamoDB semantics)', () => {
+  const missing = { roomId: { S: 'r1' }, postId: { S: 'nope' } };
+  it('attribute_exists(<key>) fails and creates nothing', async () => {
+    expect(() => updateItem(store, {
+      tableName: 'posts', key: missing, updateExpression: 'SET body = :b',
+      conditionExpression: 'attribute_exists(roomId)', expressionAttributeValues: { ':b': { S: 'x' } },
+    })).toThrow(ConditionalCheckFailedException);
+    expect((await getItem(store, { tableName: 'posts', key: missing })).item).toBeUndefined();
+  });
+  it('attribute_not_exists(<key>) passes and creates the item', async () => {
+    await updateItem(store, {
+      tableName: 'posts', key: missing, updateExpression: 'SET body = :b',
+      conditionExpression: 'attribute_not_exists(postId)', expressionAttributeValues: { ':b': { S: 'x' } },
+    });
+    expect((await getItem(store, { tableName: 'posts', key: missing })).item).toEqual({ ...missing, body: { S: 'x' } });
+  });
+  it('key equality fails on a missing item', async () => {
+    expect(() => updateItem(store, {
+      tableName: 'posts', key: missing, updateExpression: 'SET body = :b',
+      conditionExpression: 'roomId = :r', expressionAttributeValues: { ':b': { S: 'x' }, ':r': { S: 'r1' } },
+    })).toThrow(ConditionalCheckFailedException);
+  });
+});

@@ -5,6 +5,36 @@ import { compareDecimalStrings } from './decimal';
 
 type Token = { type: 'NAME' | 'PLACEHOLDER' | 'OP' | 'LPAREN' | 'RPAREN' | 'COMMA'; value: string };
 
+function readWord(expr: string, i: number): number {
+  while (i < expr.length && /[\w]/.test(expr[i])) i++;
+  return i;
+}
+
+/**
+ * A document path continues past its first segment with `.member`
+ * (`.name` or `.#placeholder`) and `[index]` dereferences, e.g. `#d.x`,
+ * `a.b.c`, `list[0].#n`. Returns the index just past the whole path so the
+ * path becomes one NAME token; getAttrByPath splits it back into segments.
+ */
+function readPathTail(expr: string, j: number): number {
+  for (;;) {
+    if (expr[j] === '.' && /[#A-Za-z_]/.test(expr[j + 1] ?? '')) {
+      j = readWord(expr, j + (expr[j + 1] === '#' ? 2 : 1));
+      continue;
+    }
+    if (expr[j] === '[') {
+      const close = readDigits(expr, j + 1);
+      if (close > j + 1 && expr[close] === ']') { j = close + 1; continue; }
+    }
+    return j;
+  }
+}
+
+function readDigits(expr: string, i: number): number {
+  while (i < expr.length && /[0-9]/.test(expr[i])) i++;
+  return i;
+}
+
 function tokenize(expr: string): Token[] {
   const tokens: Token[] = [];
   let i = 0;
@@ -20,8 +50,7 @@ function tokenize(expr: string): Token[] {
       i = j; continue;
     }
     if (expr[i] === '#') {
-      let j = i + 1;
-      while (j < expr.length && /[\w]/.test(expr[j])) j++;
+      const j = readPathTail(expr, readWord(expr, i + 1));
       tokens.push({ type: 'NAME', value: expr.slice(i, j) });
       i = j; continue;
     }
@@ -35,8 +64,7 @@ function tokenize(expr: string): Token[] {
     }
     if (expr[i] === '=') { tokens.push({ type: 'OP', value: '=' }); i++; continue; }
     if (/[A-Za-z_]/.test(expr[i])) {
-      let j = i;
-      while (j < expr.length && /[\w]/.test(expr[j])) j++;
+      const j = readPathTail(expr, readWord(expr, i));
       tokens.push({ type: 'NAME', value: expr.slice(i, j) });
       i = j; continue;
     }
@@ -72,12 +100,41 @@ function resolveValue(placeholder: string, ctx: ExpressionContext): AttributeVal
   return v;
 }
 
+type PathSegment = { name: string } | { index: number };
+
+/**
+ * Split a tokenized path (`#d.x`, `steps[1].#n`) into segments. Names are
+ * resolved one segment at a time, so a placeholder whose value contains a
+ * dot (`#dn` -> `dot.name`) stays a single top-level attribute name.
+ */
+function parsePath(path: string, ctx: ExpressionContext): PathSegment[] {
+  const segments: PathSegment[] = [];
+  const re = /\[(\d+)\]|\.?([^.[\]]+)/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(path)) !== null) {
+    if (m[1] !== undefined) segments.push({ index: Number(m[1]) });
+    else segments.push({ name: resolveName(m[2], ctx) });
+  }
+  if (segments.length === 0 || !('name' in segments[0])) {
+    throw new ValidationException(`Invalid document path: ${path}`);
+  }
+  return segments;
+}
+
 function getAttrByPath(item: Item, path: string, ctx: ExpressionContext): AttributeValue | undefined {
-  const parts = path.split('.').map(p => resolveName(p, ctx));
-  let cur: AttributeValue | undefined = item[parts[0]];
-  for (let i = 1; i < parts.length; i++) {
-    if (!cur || !('M' in cur)) return undefined;
-    cur = cur.M[parts[i]];
+  const [first, ...rest] = parsePath(path, ctx);
+  let cur: AttributeValue | undefined = Object.prototype.hasOwnProperty.call(item, (first as { name: string }).name)
+    ? item[(first as { name: string }).name]
+    : undefined;
+  for (const seg of rest) {
+    if (!cur) return undefined;
+    if ('index' in seg) {
+      if (!('L' in cur)) return undefined;
+      cur = cur.L[seg.index];
+    } else {
+      if (!('M' in cur) || !Object.prototype.hasOwnProperty.call(cur.M, seg.name)) return undefined;
+      cur = cur.M[seg.name];
+    }
   }
   return cur;
 }
@@ -140,6 +197,8 @@ class ConditionParser {
 
   parse(): boolean {
     const result = this.parseOr();
+    const rest = this.peek();
+    if (rest) throw new ValidationException(`Invalid ConditionExpression: unexpected token '${rest.value}'`);
     return result;
   }
 
@@ -155,13 +214,15 @@ class ConditionParser {
 
   private parseOr(): boolean {
     let left = this.parseAnd();
-    while (this.peek()?.value === 'OR') { this.consume(); left = left || this.parseAnd(); }
+    // Evaluation may short-circuit, parsing must not: always read the right
+    // operand so the rest of the expression is consumed and validated.
+    while (this.peek()?.value === 'OR') { this.consume(); const right = this.parseAnd(); left = left || right; }
     return left;
   }
 
   private parseAnd(): boolean {
     let left = this.parseNot();
-    while (this.peek()?.value === 'AND') { this.consume(); left = left && this.parseNot(); }
+    while (this.peek()?.value === 'AND') { this.consume(); const right = this.parseNot(); left = left && right; }
     return left;
   }
 
@@ -287,6 +348,7 @@ class ConditionParser {
       this.expect('AND');
       const hi = resolveValue(this.consumePlaceholder(), this.ctx);
       if (lhVal === undefined) return false;
+      if (attrType(lhVal) !== attrType(lo) || attrType(lhVal) !== attrType(hi)) return false;
       return compareAttrs(lhVal, lo) >= 0 && compareAttrs(lhVal, hi) <= 0;
     }
     if (opStr === 'IN') {
@@ -305,6 +367,10 @@ class ConditionParser {
 
     const rhVal = this.parseOperand();
     if (lhVal === undefined || rhVal === undefined) return false;
+    // DynamoDB: operands of different types are never equal and never
+    // ordered — the comparison evaluates false (`<>` true), it is not an error.
+    // This matters now that both sides of AND/OR are always evaluated.
+    if (attrType(lhVal) !== attrType(rhVal)) return opStr === '<>';
     const cmp = compareAttrs(lhVal, rhVal);
     switch (opStr) {
       case '=': return cmp === 0;

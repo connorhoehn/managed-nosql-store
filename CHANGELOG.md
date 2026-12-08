@@ -11,6 +11,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.13.4] - 2026-12-08
+
+- Condition expressions accept document paths: `#d.x`, `a.b.c`, `list[0]`, `#l[1].#n`. A name placeholder whose value contains a dot still names one top-level attribute.
+- `AND`/`OR` always parse their right operand. Evaluation still short-circuits, but a decided left side no longer leaves the rest of the expression unread (which rejected `(a OR b) AND c` and skipped validation of the right side). Leftover tokens after a complete expression are now a `ValidationException`.
+- Comparing operands of different types evaluates false (`<>` true), as in DynamoDB, instead of throwing.
+- A conditional UpdateItem on a missing item evaluates the condition against no item, not against the key alone: `attribute_exists(<key>)` fails with `ConditionalCheckFailedException` and creates nothing; `attribute_not_exists(<key>)` passes. The cluster leader's fast-fail check matches.
+
+---
+
 ## [0.13.3] - 2026-12-01
 
 - `insecureDevMode` follows service-runtime's rule: `NODE_ENV=production` vetoes `INSECURE_DEV_MODE=true`, but an unset `NODE_ENV` no longer does. The explicit flag is the opt-in; with it unset nothing opens.
