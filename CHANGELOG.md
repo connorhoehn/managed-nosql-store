@@ -18,6 +18,7 @@ Stop every node of a cluster before upgrading. Conditions of PutItem and DeleteI
 - Query and Scan treat `ExclusiveStartKey` as a position. Items that tie on an index sort value are returned once, and paging continues when the named item was deleted. The `LastEvaluatedKey` of an LSI query includes the index sort attribute. A start key without the table key is a `ValidationException`.
 - Parallel scan assigns segments by a hash of the key. Do not continue a parallel scan across the upgrade.
 - Numbers follow DynamoDB's rules: they are stored and returned in one spelling (`1.0` becomes `1`, `1e-7` becomes `0.0000001`), `1` and `1.0` are the same key, and strings that are not numbers, more than 38 significant digits, or out of range are a `ValidationException`. Items stored earlier under another spelling are still found, and are respelled when next written. `DurableItemStore` keys are unchanged.
+- `DurableItemStore` fills its secondary indexes again after a restart, and replays `updateTable`: an index added later came back missing, and a removed one came back. `createTable`, `updateTable` and `deleteTable` wait for writes in progress and hold back new ones.
 - `DurableItemStore` logs a write before applying it, so a write that failed to log is not readable.
 - `npm install github:connorhoehn/managed-nosql-store` builds `dist` (`prepare`); the package contains only `dist` and the README.
 
