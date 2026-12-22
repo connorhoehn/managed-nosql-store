@@ -316,7 +316,7 @@ describe('DurableItemStore killed while compacting', () => {
         expect(Number((row?.n as { N: string }).N), `write ${n}`).toBeGreaterThanOrEqual(n);
       }
       await store.stop();
-      next = last + 2; // one more write may have been logged but not acknowledged
+      next = last + 1;
     }
     expect((await readdir(root)).sort().at(-1)).toBe(SNAPSHOT);
   }, 60_000);

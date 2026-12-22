@@ -1,7 +1,8 @@
 import { randomUUID } from 'crypto';
-import { MemoryKVStore } from 'distributed-core/persistence';
-import { AttributeValue, Item, Key, TableSchema, GSISchema, BillingMode, ProvisionedThroughput } from '../types';
+import { AttributeValue, Item, Key, TableSchema, GSISchema, LSISchema, BillingMode, ProvisionedThroughput } from '../types';
 import { attributesEqual, canonicalAttribute, usingLegacyNumbers, withLegacyNumbers } from '../expressions/decimal';
+import { RowIndex, type RangeOptions } from './RowIndex';
+import { SortedList } from './SortedList';
 import { ResourceNotFoundException, ResourceInUseException, ValidationException, TableAlreadyExistsException } from '../errors';
 import { StreamManager } from '../streams/StreamManager';
 import { TTL_USER_IDENTITY } from '../streams/projections';
@@ -55,59 +56,46 @@ function extractKey(schema: TableSchema, item: Item): Key {
   return key;
 }
 
-/**
- * Sync facade over distributed-core's `MemoryKVStore<string, V>`.
- *
- * `MemoryKVStore` is the canonical ordered KV from distributed-core; its
- * `KVStore` interface methods return Promises but the in-memory impl never
- * actually awaits. `ItemStore`'s public API is synchronous and pervasive
- * across `src/operations/*`, so we adopt the synchronous read API
- * (`peek`/`peekRange`/`peekEntries`/`peekSize`) added in distributed-core to
- * close the consumer reach-around (see hub#346). Mutations still flow
- * through the Promise-returning methods (their bodies execute synchronously,
- * so state is updated before the fulfilled promise is returned).
- */
+/** Ordered key-value map. Iteration follows the keys. */
 class SyncKV<V> {
-  private readonly kv: MemoryKVStore<string, V>;
-
-  constructor() {
-    this.kv = new MemoryKVStore<string, V>({ compare: (a, b) => (a < b ? -1 : a > b ? 1 : 0) });
-  }
+  private readonly map = new Map<string, V>();
+  /** The keys of `map`. */
+  private readonly keys = new SortedList<string>();
 
   get(key: string): V | undefined {
-    return this.kv.peek(key);
+    return this.map.get(key);
   }
 
   has(key: string): boolean {
-    return this.kv.peek(key) !== undefined;
+    return this.map.has(key);
   }
 
   put(key: string, value: V): void {
-    void this.kv.put(key, value);
+    if (!this.map.has(key)) {
+      const last = this.keys.last();
+      // Keys often arrive in order; skip the search then.
+      const at = last === undefined || last < key ? this.keys.end : this.keys.find(k => k >= key);
+      this.keys.insert(at, key);
+    }
+    this.map.set(key, value);
   }
 
   delete(key: string): void {
-    void this.kv.delete(key);
+    if (this.map.delete(key)) this.keys.remove(this.keys.find(k => k >= key));
   }
 
   size(): number {
-    return this.kv.peekSize();
+    return this.map.size;
   }
 
   *values(): IterableIterator<V> {
-    for (const [, v] of this.kv.peekEntries()) yield v;
+    for (const [, v] of this.entries()) yield v;
   }
 
-  entries(): IterableIterator<[string, V]> {
-    return this.kv.peekEntries();
-  }
-
-  /**
-   * Range scan: returns all live entries with `lo <= key < hi`.
-   * Backed by `MemoryKVStore.peekRange` — O(log n + k).
-   */
-  range(lo: string, hi: string): Array<{ key: string; value: V }> {
-    return this.kv.peekRange(lo, hi).map(([key, value]) => ({ key, value }));
+  /** Entries in key order; with `after`, those whose key is greater. */
+  *entries(after?: string): IterableIterator<[string, V]> {
+    const start = after === undefined ? 0 : this.keys.find(k => k > after);
+    for (const key of this.keys.forward(start)) yield [key, this.map.get(key)!];
   }
 }
 
@@ -119,18 +107,12 @@ interface TableData {
    * numbers were normalised): canonical key string -> stored key strings.
    */
   respelledKeys: Map<string, Set<string>>;
-  gsiStores: Map<string, SyncKV<Item>>;
+  /** `items` by hash value, in sort-key order. */
+  rows: RowIndex;
+  gsis: Map<string, RowIndex>;
   /**
-   * One sorted store per Local Secondary Index. Mirrors the GSI store
-   * pattern: keys are `JSON.stringify([basePK, lsiSortKey, basePK])` so the
-   * KVStore yields items in (basePK, lsiSortKey) order and Query/Scan can
-   * do an O(log n) range scan instead of a full base-partition scan.
-   *
-   * LSIs share the partition key with the base table (no separate hash
-   * key), so the index entry's hash component is always the base table's
-   * partition key. The trailing `basePK` suffix guarantees uniqueness
-   * when two items in the same partition share an LSI sort key (rare
-   * but legal in DDB).
+   * One index per Local Secondary Index. LSIs share the partition key with
+   * the base table and hold only items that have the LSI sort attribute.
    *
    * The LSI index stores the projected image only — items evicted to the
    * cold tier still have their LSI entry retained here (the index is a
@@ -140,7 +122,7 @@ interface TableData {
    * does NOT need to fault the entire base partition — a regression
    * over the previous partition-scan approach that surfaced in audit.
    */
-  lsiStores: Map<string, SyncKV<Item>>;
+  lsis: Map<string, RowIndex>;
   /**
    * Optional async cold tier for evicted items. When set, `prefetch` faults
    * from here on hot-tier miss. Sync hot-path operations (`get`, `put`,
@@ -333,22 +315,7 @@ export class ItemStore {
   loadSchemaState(state: PersistedSchemaState): void {
     for (const schema of state.tables) {
       if (this.tables.has(schema.tableName)) continue;
-      const gsiStores = new Map<string, SyncKV<Item>>();
-      for (const gsi of schema.gsis ?? []) {
-        gsiStores.set(gsi.indexName, new SyncKV<Item>());
-      }
-      const lsiStores = new Map<string, SyncKV<Item>>();
-      for (const lsi of schema.lsis ?? []) {
-        lsiStores.set(lsi.indexName, new SyncKV<Item>());
-      }
-      this.tables.set(schema.tableName, {
-        schema,
-        items: new SyncKV<Item>(),
-        respelledKeys: new Map(),
-        gsiStores,
-        lsiStores,
-        coldFaultsTotal: 0,
-      });
+      this.tables.set(schema.tableName, newTable(schema));
       if (schema.streamEnabled) {
         this.streams.enableStream(schema.tableName, schema);
       }
@@ -405,24 +372,7 @@ export class ItemStore {
       tableId: schema.tableId ?? randomUUID(),
       createdAt: schema.createdAt ?? Date.now() / 1000,
     };
-    // One MemoryKVStore-backed sorted store per GSI for O(log n) range scans
-    const gsiStores = new Map<string, SyncKV<Item>>();
-    for (const gsi of schemaWithTimestamp.gsis ?? []) {
-      gsiStores.set(gsi.indexName, new SyncKV<Item>());
-    }
-    // One store per LSI (see TableData.lsiStores doc).
-    const lsiStores = new Map<string, SyncKV<Item>>();
-    for (const lsi of schemaWithTimestamp.lsis ?? []) {
-      lsiStores.set(lsi.indexName, new SyncKV<Item>());
-    }
-    this.tables.set(schemaWithTimestamp.tableName, {
-      schema: schemaWithTimestamp,
-      items: new SyncKV<Item>(),
-      respelledKeys: new Map(),
-      gsiStores,
-      lsiStores,
-      coldFaultsTotal: 0,
-    });
+    this.tables.set(schemaWithTimestamp.tableName, newTable(schemaWithTimestamp));
     if (schemaWithTimestamp.streamEnabled) {
       this.streams.enableStream(schemaWithTimestamp.tableName, schemaWithTimestamp);
     }
@@ -521,32 +471,21 @@ export class ItemStore {
   /** Returns the number of items in a GSI. */
   getGSIItemCount(tableName: string, indexName: string): number {
     const td = this.getTable(tableName);
-    const gsiStore = td.gsiStores.get(indexName);
-    if (!gsiStore) return 0;
-    return gsiStore.size();
+    return td.gsis.get(indexName)?.size ?? 0;
   }
 
   /** Returns the approximate byte size of all items in a GSI. */
   getGSIIndexSizeBytes(tableName: string, indexName: string): number {
     const td = this.getTable(tableName);
-    const gsiStore = td.gsiStores.get(indexName);
-    if (!gsiStore) return 0;
-    let size = 0;
-    for (const item of gsiStore.values()) {
-      size += JSON.stringify(item).length;
-    }
-    return size;
+    return approximateBytes(td.gsis.get(indexName));
   }
 
   /** Returns all items with a given hash key value (for item collection size checks). */
   getItemsByHashKey(tableName: string, hashKeyValue: AttributeValue): Item[] {
     const td = this.getTable(tableName);
     const hashKeyName = td.schema.hashKey.name;
-    const results: Item[] = [];
-    for (const item of td.items.values()) {
-      if (attrEquals(item[hashKeyName], hashKeyValue)) results.push(item);
-    }
-    return results;
+    // The filter only matters while an old log entry is applied: 1 and 1.0 were two keys then.
+    return [...td.rows.range(hashKeyValue)].filter(item => attrEquals(item[hashKeyName], hashKeyValue));
   }
 
   /**
@@ -567,54 +506,16 @@ export class ItemStore {
       this.removeRow(td, existing, old);
       for (const obs of this.writeObservers) obs.onDelete?.(tableName, existing, old, opts?.originRegion);
     }
-    td.items.put(k, { ...item });
+    this.putHot(td, k, { ...item });
     const canonical = hasNumberKey(td.schema, item) ? canonicalKeyString(td.schema, item) : k;
     if (canonical !== k) {
       const spellings = td.respelledKeys.get(canonical) ?? new Set<string>();
       td.respelledKeys.set(canonical, spellings.add(k));
     }
 
-    // Maintain GSI stores
-    for (const gsi of td.schema.gsis ?? []) {
-      const gsiStore = td.gsiStores.get(gsi.indexName)!;
-
-      // Remove old GSI entry if the item existed before
-      if (old) {
-        const oldGsiKey = buildGSIKey(gsi, old, k);
-        if (oldGsiKey !== null) {
-          const newGsiKey = buildGSIKey(gsi, item, k);
-          if (oldGsiKey !== newGsiKey) {
-            gsiStore.delete(oldGsiKey);
-          }
-        }
-      }
-
-      // Insert new GSI entry
-      const newGsiKey = buildGSIKey(gsi, item, k);
-      if (newGsiKey !== null) {
-        gsiStore.put(newGsiKey, projectForGSI(td.schema, gsi, item));
-      }
-    }
-
-    // Maintain LSI stores (mirrors the GSI loop above; see TableData.lsiStores).
-    // LSIs are sparse on the LSI sort key — an item without the LSI sort
-    // attribute is NOT indexed (matches AWS DynamoDB semantics).
-    for (const lsi of td.schema.lsis ?? []) {
-      const lsiStore = td.lsiStores.get(lsi.indexName)!;
-      if (old) {
-        const oldLsiKey = buildLSIKey(td.schema, lsi, old, k);
-        if (oldLsiKey !== null) {
-          const newLsiKey = buildLSIKey(td.schema, lsi, item, k);
-          if (oldLsiKey !== newLsiKey) {
-            lsiStore.delete(oldLsiKey);
-          }
-        }
-      }
-      const newLsiKey = buildLSIKey(td.schema, lsi, item, k);
-      if (newLsiKey !== null) {
-        lsiStore.put(newLsiKey, projectForLSI(td.schema, lsi, item));
-      }
-    }
+    // A row that moved to another spelling has left the indexes in removeRow.
+    const replaced = existing === k ? old : undefined;
+    for (const index of [...td.gsis.values(), ...td.lsis.values()]) index.update(k, replaced, item);
 
     if (td.schema.streamEnabled) {
       this.streams.addRecord(tableName, td.schema, old ? 'MODIFY' : 'INSERT', { ...item }, old ? { ...old } : undefined);
@@ -711,7 +612,7 @@ export class ItemStore {
     if (!td.coldPromotion?.onFault(keyStr)) return;
     // Write through to hot. Track in the eviction policy so the next
     // sweep can pick a different victim if budget is tight.
-    td.items.put(keyStr, { ...item });
+    this.putHot(td, keyStr, { ...item });
     td.coldEviction?.onPut(keyStr, JSON.stringify(item).length);
     // Best-effort: drop the cold copy. Failures don't break correctness
     // (the hot copy now authoritatively shadows it) — just leaves a
@@ -878,7 +779,7 @@ export class ItemStore {
         }
         try {
           await td.coldStore.put(ks, item);
-          td.items.delete(ks);
+          this.deleteHot(td, ks);
           td.coldEviction.onDelete(ks);
           evicted++;
         } catch {
@@ -941,9 +842,19 @@ export class ItemStore {
     return old;
   }
 
+  private putHot(td: TableData, k: string, item: Item): void {
+    td.rows.update(k, td.items.get(k), item);
+    td.items.put(k, item);
+  }
+
+  private deleteHot(td: TableData, k: string): void {
+    td.rows.update(k, td.items.get(k), undefined);
+    td.items.delete(k);
+  }
+
   /** Drop the row stored under `k` (its content is `old`) from every tier and index. */
   private removeRow(td: TableData, k: string, old: Item | undefined): void {
-    td.items.delete(k);
+    this.deleteHot(td, k);
     if (td.respelledKeys.size > 0) {
       const canonical = canonicalKeyString(td.schema, keyFromString(td.schema, k));
       const spellings = td.respelledKeys.get(canonical);
@@ -951,24 +862,8 @@ export class ItemStore {
       if (spellings?.size === 0) td.respelledKeys.delete(canonical);
     }
 
-    // Remove from all GSI stores
     if (old) {
-      for (const gsi of td.schema.gsis ?? []) {
-        const gsiKey = buildGSIKey(gsi, old, k);
-        if (gsiKey !== null) {
-          const gsiStore = td.gsiStores.get(gsi.indexName)!;
-          gsiStore.delete(gsiKey);
-        }
-      }
-      // Also clean up LSI entries — sparse-LSI semantics mean we only have
-      // an entry for items that had the LSI sort key.
-      for (const lsi of td.schema.lsis ?? []) {
-        const lsiKey = buildLSIKey(td.schema, lsi, old, k);
-        if (lsiKey !== null) {
-          const lsiStore = td.lsiStores.get(lsi.indexName)!;
-          lsiStore.delete(lsiKey);
-        }
-      }
+      for (const index of [...td.gsis.values(), ...td.lsis.values()]) index.update(k, old, undefined);
     }
 
     // Cold-tier delete-through: fire-and-forget. We don't await because
@@ -992,6 +887,31 @@ export class ItemStore {
     const out: Item[] = [];
     for (const v of td.items.values()) out.push({ ...v });
     return out;
+  }
+
+  /**
+   * Hot items in key order, one at a time, each with its key string. Starts
+   * after the key string `after` if given. Do not write while iterating.
+   */
+  *scanRows(tableName: string, after?: string): IterableIterator<{ item: Item; row: string }> {
+    for (const [row, item] of this.getTable(tableName).items.entries(after)) yield { item: { ...item }, row };
+  }
+
+  /**
+   * Items with one hash value, in sort-key order, one at a time: reading the
+   * first n costs about n. Reads the hot items of the table, or the LSI or GSI
+   * named. Do not write while iterating.
+   */
+  *queryRows(
+    tableName: string,
+    indexName: string | undefined,
+    hashValue: AttributeValue,
+    options?: RangeOptions,
+  ): IterableIterator<Item> {
+    const td = this.getTable(tableName);
+    const index = indexName === undefined ? td.rows : td.lsis.get(indexName) ?? td.gsis.get(indexName);
+    if (!index) throw new ValidationException(`Index not found: ${indexName}`);
+    for (const item of index.range(hashValue, options)) yield { ...item };
   }
 
   /**
@@ -1025,14 +945,21 @@ export class ItemStore {
     return out;
   }
 
-  /** Returns all items with matching hash key, sorted by sort key string. */
+  /** Returns all items with matching hash key, sorted by key string. */
   queryByHashKey(tableName: string, hashKeyName: string, hashKeyValue: AttributeValue): Item[] {
     const td = this.getTable(tableName);
     const results: Item[] = [];
-    for (const item of td.items.values()) {
+    if (hashKeyName !== td.schema.hashKey.name) {
+      for (const item of td.items.values()) {
+        if (attrEquals(item[hashKeyName], hashKeyValue)) results.push({ ...item });
+      }
+      return results;
+    }
+    for (const item of td.rows.range(hashKeyValue)) {
       if (attrEquals(item[hashKeyName], hashKeyValue)) results.push({ ...item });
     }
-    return results;
+    const keyed = results.map(item => ({ item, k: keyString(td.schema, item) }));
+    return keyed.sort((a, b) => (a.k < b.k ? -1 : 1)).map(({ item }) => item);
   }
 
   /**
@@ -1073,86 +1000,38 @@ export class ItemStore {
     return results;
   }
 
-  /**
-   * Query a GSI using O(log n) range scan on the GSI's KVStore.
-   * Returns items matching the GSI hash key, with projection applied.
-   */
+  /** Items of a GSI with this hash value, projected, in sort-key order. */
   queryGSI(tableName: string, indexName: string, gsiHashKeyValue: AttributeValue): Item[] {
-    const td = this.getTable(tableName);
-    const gsi = td.schema.gsis?.find(g => g.indexName === indexName);
-    if (!gsi) {
+    if (!this.getTable(tableName).gsis.has(indexName)) {
       throw new ValidationException(`GSI not found: ${indexName}`);
     }
-    const gsiStore = td.gsiStores.get(indexName);
-    if (!gsiStore) {
-      throw new ValidationException(`GSI store not found: ${indexName}`);
-    }
-
-    // Build range bounds: keys start with [gsiHashKeyValue, ...]
-    // We want all keys that start with [gsiHashKeyValue,
-    const prefix = JSON.stringify([canonicalAttribute(gsiHashKeyValue)]);
-    const prefixWithoutClose = prefix.slice(0, -1); // Remove trailing ']'
-    const lo = prefixWithoutClose + ','; // Start: [hashValue, ...  (after the hash key)
-    const hi = prefixWithoutClose + '}'; // End: before next possible hash key (} > all JSON chars for values)
-
-    const entries = gsiStore.range(lo, hi);
-    return entries.map(e => ({ ...e.value }));
+    return [...this.queryRows(tableName, indexName, gsiHashKeyValue)];
   }
 
   /**
-   * Query an LSI by partition-key value. Returns items in (basePK,
-   * lsiSortKey) order via O(log n) range scan on the LSI's KVStore.
+   * Items of an LSI with this partition key, projected, in sort-key order.
+   * Items without the LSI sort attribute are not in the index.
    *
-   * LSIs share the partition key with the base table, so the LSI store's
-   * hash component is always the base table's partition key. Sparse-LSI
-   * semantics: only items that had the LSI sort attribute are present;
-   * items missing the LSI sort attribute are silently excluded
-   * (DynamoDB-compatible).
-   *
-   * Unlike `queryByHashKey`, this path does NOT consult the cold tier
-   * because the LSI store retains every indexed item's projected image
-   * in hot memory regardless of base-table eviction. That's an explicit
-   * tradeoff: LSI Query never blocks on async cold faults.
+   * Does not consult the cold tier: the index keeps the projected image of
+   * every indexed item in memory regardless of base-table eviction.
    */
   queryLSI(tableName: string, indexName: string, basePartitionKeyValue: AttributeValue): Item[] {
-    const td = this.getTable(tableName);
-    const lsi = td.schema.lsis?.find(l => l.indexName === indexName);
-    if (!lsi) {
+    if (!this.getTable(tableName).lsis.has(indexName)) {
       throw new ValidationException(`LSI not found: ${indexName}`);
     }
-    const lsiStore = td.lsiStores.get(indexName);
-    if (!lsiStore) {
-      throw new ValidationException(`LSI store not found: ${indexName}`);
-    }
-    // Mirrors the GSI range computation. Keys are
-    // `JSON.stringify([basePK, lsiSortKey, basePK])`; we want every key
-    // that starts with `[basePK,` (after the hash key).
-    const prefix = JSON.stringify([canonicalAttribute(basePartitionKeyValue)]);
-    const prefixWithoutClose = prefix.slice(0, -1);
-    const lo = prefixWithoutClose + ',';
-    const hi = prefixWithoutClose + '}';
-    const entries = lsiStore.range(lo, hi);
-    return entries.map(e => ({ ...e.value }));
+    return [...this.queryRows(tableName, indexName, basePartitionKeyValue)];
   }
 
   /** Number of items in an LSI. */
   getLSIItemCount(tableName: string, indexName: string): number {
     const td = this.getTable(tableName);
-    const lsiStore = td.lsiStores.get(indexName);
-    if (!lsiStore) return 0;
-    return lsiStore.size();
+    return td.lsis.get(indexName)?.size ?? 0;
   }
 
   /** Approximate byte size of the LSI's projected images. */
   getLSIIndexSizeBytes(tableName: string, indexName: string): number {
     const td = this.getTable(tableName);
-    const lsiStore = td.lsiStores.get(indexName);
-    if (!lsiStore) return 0;
-    let total = 0;
-    for (const [, item] of lsiStore.entries()) {
-      total += JSON.stringify(item).length;
-    }
-    return total;
+    return approximateBytes(td.lsis.get(indexName));
   }
 
   /** Key string a stored item has; rows are ordered by it. */
@@ -1255,14 +1134,9 @@ export class ItemStore {
     if (existing.some(g => g.indexName === gsi.indexName)) {
       throw new ResourceInUseException(`GSI ${gsi.indexName} already exists`);
     }
-    const gsiStore = new SyncKV<Item>();
-    for (const [k, item] of td.items.entries()) {
-      const gsiKey = buildGSIKey(gsi, item, k);
-      if (gsiKey !== null) {
-        gsiStore.put(gsiKey, projectForGSI(td.schema, gsi, item));
-      }
-    }
-    td.gsiStores.set(gsi.indexName, gsiStore);
+    const index = newGSI(td.schema, gsi);
+    for (const [k, item] of td.items.entries()) index.update(k, undefined, item);
+    td.gsis.set(gsi.indexName, index);
     td.schema = { ...td.schema, gsis: [...existing, gsi] };
     this.persistSchema();
   }
@@ -1274,7 +1148,7 @@ export class ItemStore {
     if (!existing.some(g => g.indexName === indexName)) {
       throw new ResourceNotFoundException(`GSI ${indexName}`);
     }
-    td.gsiStores.delete(indexName);
+    td.gsis.delete(indexName);
     td.schema = { ...td.schema, gsis: existing.filter(g => g.indexName !== indexName) };
     this.persistSchema();
   }
@@ -1323,31 +1197,33 @@ function attrEquals(a: AttributeValue | undefined, b: AttributeValue): boolean {
   return a !== undefined && attributesEqual(a, b);
 }
 
-/**
- * Build a GSI key from an item. Format: JSON.stringify([gsiHashKey, gsiSortKey?, basePK])
- * basePK suffix ensures uniqueness (GSI keys aren't unique in DynamoDB).
- * Returns null if the item doesn't have the GSI hash key attribute (sparse index).
- */
-function buildGSIKey(gsi: GSISchema, item: Item, basePK: string): string | null {
-  const gsiHashKeyValue = item[gsi.hashKey.name];
-  if (!gsiHashKeyValue) return null; // Sparse GSI: item without hash key is not indexed
+function newTable(schema: TableSchema): TableData {
+  return {
+    schema,
+    items: new SyncKV<Item>(),
+    respelledKeys: new Map(),
+    rows: new RowIndex(schema.hashKey.name, schema.sortKey?.name, item => item),
+    gsis: new Map((schema.gsis ?? []).map(gsi => [gsi.indexName, newGSI(schema, gsi)])),
+    lsis: new Map((schema.lsis ?? []).map(lsi => [lsi.indexName, newLSI(schema, lsi)])),
+    coldFaultsTotal: 0,
+  };
+}
 
-  const parts: AttributeValue[] = [canonicalAttribute(gsiHashKeyValue)];
+/** Holds items that have the index's hash attribute; those without its sort attribute come first. */
+function newGSI(schema: TableSchema, gsi: GSISchema): RowIndex {
+  return new RowIndex(gsi.hashKey.name, gsi.sortKey?.name, item => projectForGSI(schema, gsi, item));
+}
 
-  if (gsi.sortKey) {
-    const gsiSortKeyValue = item[gsi.sortKey.name];
-    if (gsiSortKeyValue) {
-      parts.push(canonicalAttribute(gsiSortKeyValue));
-    } else {
-      // Sort key is defined but item doesn't have it - use a placeholder to ensure ordering
-      parts.push({ S: '' });
-    }
-  }
+/** Holds items that have the index's sort attribute. */
+function newLSI(schema: TableSchema, lsi: LSISchema): RowIndex {
+  return new RowIndex(schema.hashKey.name, lsi.sortKey.name, item =>
+    item[lsi.sortKey.name] ? projectForLSI(schema, lsi, item) : undefined);
+}
 
-  // Append basePK for uniqueness
-  parts.push({ S: basePK });
-
-  return JSON.stringify(parts);
+function approximateBytes(index: RowIndex | undefined): number {
+  let total = 0;
+  for (const item of index?.items() ?? []) total += JSON.stringify(item).length;
+  return total;
 }
 
 /**
@@ -1388,33 +1264,11 @@ export function projectForGSI(schema: TableSchema, gsi: GSISchema, item: Item): 
 }
 
 /**
- * Build an LSI key. Format: JSON.stringify([basePK, lsiSortKey, basePK]).
- * Hash component is the base table's partition key (LSIs share partition
- * with the base table). The trailing `basePK` suffix is for uniqueness
- * when two items in the same partition share an LSI sort-key value.
- *
- * Returns null for sparse-LSI items — i.e. items that have the base
- * partition key but lack the LSI sort attribute. (DynamoDB silently
- * omits such items from the index.)
- */
-function buildLSIKey(schema: TableSchema, lsi: import('../types').LSISchema, item: Item, basePK: string): string | null {
-  const basePartitionKeyValue = item[schema.hashKey.name];
-  const lsiSortKeyValue = item[lsi.sortKey.name];
-  if (!basePartitionKeyValue || !lsiSortKeyValue) return null; // sparse
-  // [basePK, lsiSortKey, basePK-encoded-as-uniqueness-suffix]
-  return JSON.stringify([
-    canonicalAttribute(basePartitionKeyValue),
-    canonicalAttribute(lsiSortKeyValue),
-    { S: basePK },
-  ]);
-}
-
-/**
  * Project an item for storage in an LSI per the LSI's projection spec.
  * Follows the GSI projection rules: ALL = full item; KEYS_ONLY = base
  * keys + LSI sort key; INCLUDE = keys + listed non-key attrs.
  */
-export function projectForLSI(schema: TableSchema, lsi: import('../types').LSISchema, item: Item): Item {
+export function projectForLSI(schema: TableSchema, lsi: LSISchema, item: Item): Item {
   if (lsi.projection.type === 'ALL') return { ...item };
 
   const projected: Item = {};

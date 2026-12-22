@@ -6,6 +6,7 @@ import {
   validateExpressionAttributeNames,
 } from '../expressions/attribute-name-validator';
 import { projectItem } from '../expressions/projection';
+import { takePage } from './page';
 import {
   Select,
   ReturnConsumedCapacity,
@@ -46,9 +47,9 @@ export interface ScanOutput {
  * Scan operation.
  *
  * Async because tables with cold storage enabled need to merge hot + cold
- * tiers via `store.scanAllTiers`. Tables without a cold tier still go
- * through the fast sync `store.scan` path internally; the async signature
- * is just the unified entry point so callers don't have to feature-detect.
+ * tiers via `store.scanAllTiers`, which reads the whole table. Without a
+ * cold tier rows are read in key order from the start key until the page is
+ * full, so a page costs about its own size.
  */
 export async function scan(store: ItemStore, input: ScanInput): Promise<ScanOutput> {
   const {
@@ -78,71 +79,40 @@ export async function scan(store: ItemStore, input: ScanInput): Promise<ScanOutp
     throw new ValidationException(`Segment must be between 0 and ${totalSegments - 1}`);
   }
 
-  // Cold-tier-aware: if the table has a cold store, merge hot + cold;
-  // otherwise the fast sync path. Either way the rest of this function
-  // operates on a materialized `Item[]`.
-  let candidates = store.hasColdStorage?.(tableName)
-    ? await store.scanAllTiers(tableName)
-    : store.scan(tableName);
-
-  // Rows are ordered by key string. The cold tier is appended after the hot
-  // rows, so restore the order there: a page resumes by position.
-  let positioned = candidates.map(item => ({ item, row: store.rowPosition(tableName, item) }));
-  if (store.hasColdStorage?.(tableName)) {
-    positioned.sort((a, b) => (a.row < b.row ? -1 : a.row > b.row ? 1 : 0));
-  }
-
-  // Parallel scan: an item's segment depends on its key alone, so writes to
-  // other items between two pages cannot move it to another segment.
-  if (totalSegments !== undefined && totalSegments > 1) {
-    positioned = positioned.filter(p => segmentOf(p.row, totalSegments) === segment);
-  }
-
   // Resume after ExclusiveStartKey. It is a position: its item may be gone.
+  let after: string | undefined;
   if (exclusiveStartKey) {
     const { hashKey, sortKey } = store.getSchema(tableName);
     if (!exclusiveStartKey[hashKey.name] || (sortKey && !exclusiveStartKey[sortKey.name])) {
       throw new ValidationException('The provided starting key is invalid');
     }
-    const start = store.keyPosition(tableName, exclusiveStartKey);
-    positioned = positioned.filter(p => p.row > start);
-  }
-  candidates = positioned.map(p => p.item);
-
-  // DynamoDB semantics: Limit applies to scanned items BEFORE FilterExpression
-  const totalCandidates = candidates.length;
-  let limited = false;
-  if (limit !== undefined && totalCandidates > limit) {
-    candidates = candidates.slice(0, limit);
-    limited = true;
+    after = store.keyPosition(tableName, exclusiveStartKey);
   }
 
-  // DynamoDB 1MB response page limit: stop accumulating items once cumulative
-  // size exceeds 1MB. This applies to the scanned items before filtering.
-  const ONE_MB = 1024 * 1024;
-  let cumulativeBytes = 0;
-  let sizeLimited = false;
-  for (let i = 0; i < candidates.length; i++) {
-    cumulativeBytes += JSON.stringify(candidates[i]).length;
-    if (cumulativeBytes > ONE_MB) {
-      candidates = candidates.slice(0, i > 0 ? i : 1);
-      sizeLimited = true;
-      break;
-    }
+  // Rows are ordered by key string.
+  let rows: Iterable<{ item: Item; row: string }>;
+  if (store.hasColdStorage?.(tableName)) {
+    // The cold tier is appended after the hot rows, so restore the order.
+    rows = (await store.scanAllTiers(tableName))
+      .map(item => ({ item, row: store.rowPosition(tableName, item) }))
+      .filter(r => after === undefined || r.row > after)
+      .sort((a, b) => (a.row < b.row ? -1 : a.row > b.row ? 1 : 0));
+  } else {
+    rows = store.scanRows(tableName, after);
   }
 
-  const scannedCount = candidates.length;
+  // DynamoDB semantics: the page is cut at Limit or 1 MB of examined items,
+  // BEFORE FilterExpression is applied.
+  const { items: page, isCut } = takePage(segmentRows(rows, segment, totalSegments), limit);
+  let candidates = page;
+  const scannedCount = page.length;
 
   let lastEvaluatedKey: Key | undefined;
-  const hitLimit = limit !== undefined && limit > 0 && scannedCount === limit;
-  if (limited || hitLimit || sizeLimited) {
-    const last = candidates[candidates.length - 1];
-    if (last) lastEvaluatedKey = store.extractKey(tableName, last);
-  }
+  if (isCut && page.length > 0) lastEvaluatedKey = store.extractKey(tableName, page[page.length - 1]);
 
   // Pre-FilterExpression slice for capacity accounting. DDB charges RCU on
   // bytes scanned BEFORE the filter is applied.
-  const preFilterCandidates = candidates.slice();
+  const preFilterCandidates = page;
 
   if (filterExpression) {
     candidates = candidates.filter(item => evaluateCondition(filterExpression, item, ctx));
@@ -175,6 +145,20 @@ export async function scan(store: ItemStore, input: ScanInput): Promise<ScanOutp
     lastEvaluatedKey,
     ...(consumedCapacity ? { consumedCapacity } : {}),
   };
+}
+
+/**
+ * Items of one parallel-scan segment. The segment depends on the key alone, so
+ * writes to other items between two pages cannot move an item to another one.
+ */
+function* segmentRows(
+  rows: Iterable<{ item: Item; row: string }>,
+  segment: number | undefined,
+  totalSegments = 1,
+): IterableIterator<Item> {
+  for (const { item, row } of rows) {
+    if (totalSegments === 1 || segmentOf(row, totalSegments) === segment) yield item;
+  }
 }
 
 /** Stable segment of a row: FNV-1a over the key string, with a final mix. */

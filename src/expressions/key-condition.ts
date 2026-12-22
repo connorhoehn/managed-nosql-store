@@ -45,6 +45,15 @@ export interface KeyConditionResult {
   hashKeyName: string;
   hashKeyValue: AttributeValue;
   sortKeyFilter?: (item: Item) => boolean;
+  /** What `sortKeyFilter` tests, for a reader that can seek. */
+  sortCondition?: SortCondition;
+}
+
+export interface SortCondition {
+  attrName: string;
+  op: string;
+  value?: AttributeValue;
+  value2?: AttributeValue;
 }
 
 /**
@@ -64,6 +73,7 @@ export function parseKeyCondition(
 
   let hashResult: KeyConditionResult | undefined;
   let sortFilter: ((item: Item) => boolean) | undefined;
+  let sortCondition: SortCondition | undefined;
 
   for (const part of parts) {
     const parsed = parseOnePredicate(part.trim(), ctx);
@@ -74,23 +84,18 @@ export function parseKeyCondition(
       }
       hashResult = { hashKeyName: parsed.attrName, hashKeyValue: parsed.value!, sortKeyFilter: undefined };
     } else {
+      sortCondition = parsed;
       sortFilter = buildSortFilter(parsed.attrName, parsed.op, parsed.value, parsed.value2, ctx);
     }
   }
 
   if (!hashResult) throw new ValidationException('No hash key condition found');
   hashResult.sortKeyFilter = sortFilter;
+  hashResult.sortCondition = sortCondition;
   return hashResult;
 }
 
-interface Predicate {
-  attrName: string;
-  op: string;
-  value?: AttributeValue;
-  value2?: AttributeValue;
-}
-
-function parseOnePredicate(part: string, ctx: ExpressionContext): Predicate {
+function parseOnePredicate(part: string, ctx: ExpressionContext): SortCondition {
   const bwMatch = part.match(/^begins_with\s*\(\s*([^,]+?)\s*,\s*(:[\w]+)\s*\)$/i);
   if (bwMatch) {
     return {
