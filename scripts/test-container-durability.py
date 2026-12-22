@@ -27,6 +27,7 @@ def start():
                   '-v', volume + ':/var/lib/ddb',
                   '-e', 'NODE_ID=durability-probe', '-e', 'CLUSTER_NODES=',
                   '-e', 'MNS_ADMIN_TOKEN=durability-probe-token',
+                  '-e', 'INSECURE_DEV_MODE=true', '-e', 'NODE_ENV=development',
                   '-e', 'ANNOUNCE_ADDRESS=127.0.0.1', args.image)
 
 

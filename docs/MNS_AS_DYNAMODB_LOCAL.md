@@ -1,7 +1,7 @@
 # MNS as a drop-in replacement for `amazon/dynamodb-local`
 
 MNS (`managed-nosql-store`) is a drop-in replacement for `amazon/dynamodb-local`
-that adds: durability, multi-pod Raft replication, a live dashboard, ACLs,
+that adds: a durable Raft mode with one or more nodes, a live dashboard,
 per-table capacity tracking, backups/PITR, and a straight path to self-hosted
 production.
 
@@ -37,12 +37,15 @@ services:
 # After
 services:
   dynamodb-local:
-    image: ghcr.io/connorhoehn/managed-nosql-store:latest
+    image: managed-nosql-store:local
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     environment:
       PORT: "8000"
       HOST: "0.0.0.0"
+      # Dev only. Otherwise set MNS_DATA_TOKEN and MNS_ENCRYPTION_KEY.
+      INSECURE_DEV_MODE: "true"
+      NODE_ENV: development
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://localhost:8000/ --post-data '{}' --header 'X-Amz-Target: DynamoDB_20120810.ListTables' --header 'Content-Type: application/x-amz-json-1.0' || exit 1"]
       interval: 5s
@@ -87,11 +90,14 @@ spec:
     spec:
       containers:
         - name: dynamodb-local
-          image: ghcr.io/connorhoehn/managed-nosql-store:latest
+          image: managed-nosql-store:local
           ports: [{ containerPort: 8000 }]
           env:
             - { name: PORT, value: "8000" }
             - { name: HOST, value: "0.0.0.0" }
+            # Dev only. Otherwise set MNS_DATA_TOKEN and MNS_ENCRYPTION_KEY.
+            - { name: INSECURE_DEV_MODE, value: "true" }
+            - { name: NODE_ENV, value: "development" }
           readinessProbe:
             httpGet: { path: /, port: 8000 }
             periodSeconds: 5
@@ -123,7 +129,7 @@ const ddb = new DynamoDBClient({
 AWS CLI works too:
 
 ```bash
-aws dynamodb list-tables \
+AWS_ACCESS_KEY_ID=local AWS_SECRET_ACCESS_KEY=local aws dynamodb list-tables \
   --endpoint-url http://localhost:8000 \
   --region local
 ```
@@ -135,9 +141,9 @@ aws dynamodb list-tables \
 | Feature | `amazon/dynamodb-local` | MNS |
 |---|---|---|
 | DDB-wire-compatible | yes | yes |
-| Persists to disk | optional (`-sharedDb` flag) | yes — WAL + snapshots by default |
+| Persists to disk | optional (`-sharedDb` flag) | Raft mode only (set `NODE_ID`; one node is enough) |
 | Multi-pod replication | no | yes — Raft (opt-in, set `NODE_ID`) |
-| Auth / ACLs | no | yes |
+| Auth | no | one shared token (`MNS_DATA_TOKEN`); AWS credentials are not checked |
 | Live dashboard | no | yes — `http://localhost:8000/dashboard` |
 | Per-table capacity tracking | no | yes |
 | DDB Streams | partial | full — all `StreamViewType`s, signed stateless shard tokens |
@@ -156,24 +162,10 @@ aws dynamodb list-tables \
 
 ### Single-node with durability
 
-Set `COLD_STORAGE_DATA_DIR` to spill overflow items to disk via an LSM store.
-The WAL keeps writes durable across process restarts even without cold storage.
-
-```yaml
-services:
-  mns:
-    image: ghcr.io/connorhoehn/managed-nosql-store:latest
-    ports: ["8000:8000"]
-    environment:
-      PORT: "8000"
-      HOST: "0.0.0.0"
-      COLD_STORAGE_DATA_DIR: /var/lib/mns/cold
-    volumes:
-      - mns-data:/var/lib/mns
-
-volumes:
-  mns-data:
-```
+Without `NODE_ID` the store keeps items in memory only. Run it as a Raft cluster
+of one node to keep them: see "Persistent single-voter container" in
+`operations.md`. `COLD_STORAGE_DATA_DIR` moves items that do not fit in memory to
+disk; it does not make a store without `NODE_ID` durable.
 
 ### 3-node Raft cluster
 
@@ -214,8 +206,8 @@ npx mns-admin --endpoint=http://localhost:8000 backups restore <backup-arn> --ta
 
 - **Local dev (single node):** equivalent startup latency to `dynamodb-local`
   without the JVM cold-start. Data lives in memory at runtime.
-- **Single-node with WAL:** comparable to `dynamodb-local -sharedDb`, with
-  durability across process restarts at no throughput cost.
+- **Single Raft node:** durable across restarts; every write waits for an fsync
+  of the log.
 - **Cluster mode:** Raft adds one RTT to write latency (leader → follower ACK).
   `ConsistentRead=true` reads go through `readIndex` and add one more RTT.
   Tune `BACKPRESSURE_MAX_INFLIGHT` to match your write volume.
@@ -234,7 +226,7 @@ npx mns-admin --endpoint=http://localhost:8000 backups restore <backup-arn> --ta
   ```
 - [ ] Run your app's smoke tests against the new endpoint
 - [ ] (Optional) Open the dashboard: `http://localhost:8000/dashboard`
-- [ ] (Optional) Enable disk persistence with `COLD_STORAGE_DATA_DIR`
+- [ ] (Optional) Keep data across restarts by running one Raft node (`NODE_ID`)
 - [ ] (Optional) Migrate existing data if you were using `dynamodb-local`'s
   `-sharedDb` file — export from DDB Local, reimport via `BatchWriteItem`
 - [ ] (Optional) Set up Raft cluster for shared-dev or production durability
@@ -263,11 +255,11 @@ npx mns-admin --endpoint=http://localhost:8000 backups restore <backup-arn> --ta
 - **Kinesis Data Streams export is stubbed.** `Enable`/`Disable`/`Update` calls
   succeed and return `UPDATING`/`DISABLED` status; no Kinesis delivery occurs.
 
-- **Data does not persist across container restarts by default** (same as
-  `amazon/dynamodb-local` without `-sharedDb`). Set `COLD_STORAGE_DATA_DIR` or
-  mount `DATA_DIR` to a volume for persistence.
+- **Data does not persist across restarts by default** (same as
+  `amazon/dynamodb-local` without `-sharedDb`). With `DATA_DIR` set, the tables
+  come back but are empty. Set `NODE_ID` as well to keep the items.
 
-- **Image is not published to a public registry by default.** Build locally:
+- **The image is not published.** Build locally:
   ```bash
   docker build -t managed-nosql-store:local .
   ```

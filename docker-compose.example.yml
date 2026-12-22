@@ -3,9 +3,9 @@
 #   image: amazon/dynamodb-local
 #   command: ["-jar", "DynamoDBLocal.jar", "-inMemory", "-port", "8000"]
 #
+# The first `docker compose -f docker-compose.example.yml up -d` builds the image.
 # Usage: set AWS_ENDPOINT_URL=http://localhost:8000 (or endpoint option in SDK)
 
-version: "3.9"
 # Ports are published on 127.0.0.1 only, so nothing outside this machine can
 # reach the API (it has no authentication). To expose a port to your network,
 # drop the `127.0.0.1:` prefix (e.g. "8000:8000") and put the store behind a
@@ -13,13 +13,19 @@ version: "3.9"
 
 services:
   dynamodb-local:
-    image: ghcr.io/connorhoehn/managed-nosql-store:latest
+    build: .
+    image: managed-nosql-store:local
     container_name: managed-nosql-store
     ports:
       - "127.0.0.1:8000:8000"
     environment:
       PORT: "8000"
       HOST: "0.0.0.0"
+      # Inside a container the server listens on every interface, and then it
+      # refuses to start without MNS_DATA_TOKEN and MNS_ENCRYPTION_KEY. These two
+      # lines switch that off for local development.
+      INSECURE_DEV_MODE: "true"
+      NODE_ENV: development
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://localhost:8000/ --post-data '{}' --header 'X-Amz-Target: DynamoDB_20120810.ListTables' --header 'Content-Type: application/x-amz-json-1.0' || exit 1"]
       interval: 5s

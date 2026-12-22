@@ -1,14 +1,12 @@
 # syntax=docker/dockerfile:1
-# Build with --ssh default for the locked private distributed-core dependency.
 # Install Linux dependencies inside the image; never copy host node_modules.
 FROM node:22-alpine AS dependencies
-RUN apk add --no-cache git openssh-client python3 make g++ \
-    && mkdir -p -m 0700 /root/.ssh \
-    && ssh-keyscan github.com >> /root/.ssh/known_hosts
-ENV GIT_SSH_COMMAND="ssh -o ControlMaster=auto -o ControlPath=/tmp/gh-%r@%h:%p -o ControlPersist=600"
+# git fetches distributed-core over https; npm writes its lockfile URL as ssh.
+RUN apk add --no-cache git python3 make g++ \
+    && git config --system url."https://github.com/".insteadOf "ssh://git@github.com/"
 WORKDIR /app
 COPY package.json package-lock.json ./
-RUN --mount=type=ssh npm ci --no-audit --no-fund
+RUN npm ci --no-audit --no-fund
 
 FROM dependencies AS builder
 COPY tsconfig.json ./
@@ -16,7 +14,7 @@ COPY src/ ./src/
 RUN npm run build
 
 FROM dependencies AS production-dependencies
-RUN --mount=type=ssh npm prune --omit=dev --ignore-scripts --no-audit --no-fund
+RUN npm prune --omit=dev --ignore-scripts --no-audit --no-fund
 
 # Stage 3: Minimal production runtime
 FROM node:22-alpine

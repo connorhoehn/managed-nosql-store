@@ -40,8 +40,7 @@ function isDockerAvailable(): boolean {
   }
 }
 
-// Opt-in: the image build needs the SSH key for the github: dependencies, which CI
-// runners and most laptops do not have. Set MNS_E2E_DOCKER=1 to run this suite.
+// Opt-in, because building the image takes minutes. Set MNS_E2E_DOCKER=1 to run this suite.
 const DOCKER_AVAILABLE = process.env['MNS_E2E_DOCKER'] === '1' && isDockerAvailable();
 if (!DOCKER_AVAILABLE) {
   // eslint-disable-next-line no-console
@@ -57,7 +56,7 @@ beforeAll(async () => {
   execSync('docker build -t managed-nosql-store:e2e-test .', { stdio: 'inherit' });
 
   console.log('Starting container...');
-  execSync(`docker run -d -p ${HOST_PORT}:8000 --name ${CONTAINER_NAME} managed-nosql-store:e2e-test`, {
+  execSync(`docker run -d -p 127.0.0.1:${HOST_PORT}:8000 -e INSECURE_DEV_MODE=true -e NODE_ENV=development --name ${CONTAINER_NAME} managed-nosql-store:e2e-test`, {
     stdio: 'inherit',
   });
 

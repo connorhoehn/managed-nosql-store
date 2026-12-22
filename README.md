@@ -1,120 +1,73 @@
 # managed-nosql-store
 
-A DynamoDB-compatible NoSQL store that speaks the DynamoDB JSON wire protocol. It
-exists so that applications written for DynamoDB can run locally, in tests and in
-CI without an AWS account: point any AWS SDK client or the AWS CLI at it and the
-code does not change. It supports tables, global and local secondary indexes,
-streams, TTL, transactions, backups and point-in-time restore, and it can run
-as a single process or as a Raft-replicated cluster.
+A server that speaks the DynamoDB HTTP API. Run it on your machine or in CI and point any AWS SDK or the AWS CLI at it: code written for DynamoDB works against it unchanged, without an AWS account. It covers tables, secondary indexes, conditions, transactions, streams, TTL, backups and PartiQL, and it has a dashboard.
 
-## What's in the repo
+It is for people who develop against DynamoDB and want a local stand-in, as with Amazon's DynamoDB Local. It is not a replacement for the AWS service in production. By default everything is in memory and gone when the process stops.
 
-- `src/` - the server, DynamoDB operations, expression engine, storage, streams, clustering and the `mns-admin` CLI
-- `test/` - the test suite, including cluster, failure and AWS SDK compatibility tests
-- `test/shadow/` - a harness that replays consumer workloads against this store and DynamoDB Local and compares the results
-- `bench/` - throughput, latency, contention and memory benchmarks
-- `examples/` - small runnable programs for streams, backups, metrics and the dashboard
-- `ops/` - the embedded dashboard page and a Grafana dashboard
-- `scripts/` - shadow-test sweep and the container durability check
-- `docs/` - guides, design documents and architecture decision records
-- `Dockerfile` and `docker-compose*.example.yml` - the container image and single-node and cluster examples
+## Paste this into Claude or Codex
 
-## Getting started
+```text
+Set up managed-nosql-store as the local DynamoDB for this project.
 
-Prerequisites: Node.js 20 or newer, and Git access to `connorhoehn/distributed-core`,
-which is installed as a Git dependency. Docker is only needed for the container.
+Check first: Node.js 20 or newer and git are installed, and nothing listens on port 8000. If the port
+is taken, choose another one, start with PORT=<port>, and use it everywhere below.
 
-```bash
-npm install
-npm run build        # compile TypeScript to dist/
-npm start            # run the server from dist/ on http://127.0.0.1:8000
-npm run dev          # or run from source with tsx, no build step
-npm test             # run the test suite (vitest)
-npm run typecheck    # type-check without emitting
+1. Outside this project, run: git clone https://github.com/connorhoehn/managed-nosql-store.git
+2. In that folder run: npm ci
+   This also compiles the server. It needs no account or token and can take a few minutes.
+3. Start it in the background with: npm start
+   It listens on http://127.0.0.1:8000.
+4. Verify it from this project, with the AWS SDK it already uses or with the AWS CLI. Endpoint
+   http://127.0.0.1:8000, region "local", access key "local", secret "local". Create a table named
+   setup-check, put an item, read it back, and delete the table.
+5. Find where this project creates its DynamoDB clients. Make the endpoint configurable by an environment
+   variable (AWS_ENDPOINT_URL_DYNAMODB works without code changes in current AWS SDKs) and leave the
+   default as it is, so that deployed code still talks to AWS.
+6. Create the tables this project needs in the local store, from its own table definitions.
+
+Report back: the port, what the check in step 4 returned, which files you changed, how to start and stop
+the server, and any call this project makes that the store answered with an error.
+Don't deploy anything or create cloud resources.
 ```
 
-CI: `.github/workflows/ci.yml` runs typecheck and tests on push; it has not run yet (no GitHub access from the machine that wrote it).
-
-There is no separate lint script; `npm run typecheck` is the static check.
-
-By default data is held in memory. To keep data across restarts, run the store as a
-Raft node (one voter is enough); see the operations guide. A Raft node fsyncs its log
-before it acknowledges a write. The library's `DurableItemStore` does the same by
-default (`syncOnCommit: true`); with `syncOnCommit: false` it fsyncs once a second,
-so an OS crash or power loss can drop up to the last second of acknowledged writes
-(a process crash alone loses nothing). Details are in
-[the replication design](docs/cluster-replication-design.md#write-durability).
-
-Cluster mode refuses to start without `MNS_ADMIN_TOKEN`, and refuses plaintext Raft
-traffic between nodes unless `CLUSTER_TLS_*` is set or the host runs with `INSECURE_DEV_MODE=true` (and
-`NODE_ENV` set to something other than `production`; `MNS_INSECURE_CLUSTER` is retired and refuses to start);
-see the operations guide's configuration reference.
-
-### Run it in a container
-
-The image installs the Git dependency over SSH, so build it with SSH forwarding:
+## By hand
 
 ```bash
-docker build --ssh default -t managed-nosql-store:local .
-docker run --rm -p 127.0.0.1:8000:8000 managed-nosql-store:local
+git clone https://github.com/connorhoehn/managed-nosql-store.git
+cd managed-nosql-store
+npm ci        # also compiles
+npm start     # http://127.0.0.1:8000, dashboard at /dashboard
 ```
 
-The server binds `127.0.0.1` unless `HOST` is set; the image sets `HOST=0.0.0.0`
-so a published port works, and the examples publish on `127.0.0.1` so only this
-machine can reach it. Drop the `127.0.0.1:` prefix to expose the port to your network.
+Or in a container: `docker compose -f docker-compose.example.yml up -d`.
 
-For multi-node setups use the compose examples:
+## Example
 
 ```bash
-docker compose -f docker-compose.example.yml up -d                 # one node
-docker compose -f docker-compose-cluster.example.yml up -d         # three-node Raft cluster
-docker compose -f docker-compose-cluster-5node.example.yml up -d   # five-node Raft cluster
-```
+export AWS_ACCESS_KEY_ID=local AWS_SECRET_ACCESS_KEY=local AWS_REGION=local
+export AWS_ENDPOINT_URL_DYNAMODB=http://127.0.0.1:8000
 
-The examples name a registry image that is not published. After building, set
-`MNS_IMAGE=managed-nosql-store:local` for the cluster files, or edit `image:` in the
-single-node file.
-
-### Point an AWS client at it
-
-Use the local endpoint, any region and any credentials; they are accepted but not checked.
-
-```bash
-aws dynamodb list-tables --endpoint-url http://localhost:8000 --region local
+aws dynamodb create-table --table-name notes --billing-mode PAY_PER_REQUEST \
+  --attribute-definitions AttributeName=id,AttributeType=S --key-schema AttributeName=id,KeyType=HASH
+aws dynamodb put-item --table-name notes --item '{"id":{"S":"1"},"text":{"S":"hello"}}'
+aws dynamodb get-item --table-name notes --key '{"id":{"S":"1"}}'
 ```
 
 ```typescript
-import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
+import { DynamoDBClient, GetItemCommand } from '@aws-sdk/client-dynamodb';
 
-const ddb = new DynamoDBClient({
-  endpoint: 'http://localhost:8000',
+const db = new DynamoDBClient({
+  endpoint: 'http://127.0.0.1:8000',
   region: 'local',
-  credentials: { accessKeyId: 'test', secretAccessKey: 'test' },
+  credentials: { accessKeyId: 'local', secretAccessKey: 'local' },
 });
+console.log((await db.send(new GetItemCommand({ TableName: 'notes', Key: { id: { S: '1' } } }))).Item);
 ```
 
-The live dashboard is at `http://localhost:8000/dashboard`. The API has no
-authentication, so keep it on a private network.
+## Good to know
 
-## Related repositories
+- AWS credentials are accepted but not checked. The server listens on this machine only; on any other address it refuses to start without `MNS_DATA_TOKEN` and `MNS_ENCRYPTION_KEY`.
+- To keep data across restarts, run it as a cluster of one: `NODE_ID=local MNS_ADMIN_TOKEN=local INSECURE_DEV_MODE=true NODE_ENV=development npm start`. The [operations guide](docs/operations.md) has containers, real clusters and all settings.
+- What differs from DynamoDB Local is listed in [the migration guide](docs/MNS_AS_DYNAMODB_LOCAL.md#known-differences-from-amazondynamodb-local).
 
-- [`connorhoehn/distributed-core`](https://github.com/connorhoehn/distributed-core) - the Raft, clustering and backpressure library this store is built on.
-- [`connorhoehn/aws-agentcore`](https://github.com/connorhoehn/aws-agentcore) and [`connorhoehn/message-queue`](https://github.com/connorhoehn/message-queue) use it as their local DynamoDB, along with other projects that need DynamoDB-shaped storage without AWS.
-
-## Documentation
-
-- [Operations guide](docs/operations.md) - containers, clusters, Kubernetes, configuration reference, `mns-admin`, API coverage
-- [Replacing DynamoDB Local](docs/MNS_AS_DYNAMODB_LOCAL.md) - migration recipes and known differences
-- [API reference](docs/api-reference.md) - supported operations with request and response shapes
-- [Streams consumer guide](docs/streams-consumer-guide.md) - reading streams with at-least-once delivery
-- [Dashboard guide](docs/dashboard-guide.md) and [metrics guide](docs/metrics-guide.md)
-- [Backup and point-in-time restore design](docs/backup-pitr-design.md)
-- [Cluster replication design](docs/cluster-replication-design.md) and [cluster module notes](src/cluster/README.md)
-- [Shadow test harness](test/shadow/README.md)
-- [Changelog](CHANGELOG.md)
-- Architecture decisions:
-  [in-memory storage](docs/adr/ADR-001-in-memory-storage.md),
-  [synchronous GSI writes](docs/adr/ADR-002-synchronous-gsi-writes.md),
-  [DynamoDB JSON wire protocol](docs/adr/ADR-003-ddb-json-wire-protocol.md),
-  [stream sequence numbers](docs/adr/ADR-004-stream-sequence-numbers.md),
-  [in-process cluster](docs/adr/ADR-005-in-process-cluster.md)
+It is built on [distributed-core](https://github.com/connorhoehn/distributed-core), and [message-queue](https://github.com/connorhoehn/message-queue) and [agent-portal](https://github.com/connorhoehn/agent-portal) use it as their local DynamoDB.

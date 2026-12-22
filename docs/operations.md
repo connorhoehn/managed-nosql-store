@@ -15,22 +15,27 @@ alone does **not** make its items durable. For a local persistent backend,
 use the existing Raft mode with one voter and a stable node identity:
 
 ```bash
-docker build --ssh default -t managed-nosql-store:local .
+docker build -t managed-nosql-store:local .
 docker volume create mns-data
 docker run --rm -p 127.0.0.1:8000:8000 \
   -v mns-data:/var/lib/ddb \
   -e NODE_ID=local-store -e CLUSTER_NODES= \
+  -e MNS_ADMIN_TOKEN=local-admin -e INSECURE_DEV_MODE=true -e NODE_ENV=development \
   -e ANNOUNCE_ADDRESS=127.0.0.1 managed-nosql-store:local
 ```
+
+`INSECURE_DEV_MODE` is for a port that only this machine can reach. Without it,
+set `MNS_DATA_TOKEN` and `MNS_ENCRYPTION_KEY`; the server refuses to start on
+an exposed address without them.
 
 Wait for `/cluster/status` to report `role: leader` before writing. Keep
 `NODE_ID` and the volume together when replacing the container: the Raft
 state lives beneath `DATA_DIR/<NODE_ID>`. This mode is one failure domain,
-not a highly available cluster. The API has no credential validation; keep
+not a highly available cluster. AWS credentials are not checked; keep
 it on a private network.
 
-The image installs Linux dependencies from its lockfile using BuildKit SSH
-forwarding; host `node_modules` is excluded. To verify acknowledged writes,
+The image installs Linux dependencies from its lockfile; host `node_modules`
+is excluded. To verify acknowledged writes,
 conditional updates and deletes across SIGKILL and container replacement:
 
 ```bash
@@ -71,9 +76,8 @@ npx mns-admin --endpoint=http://localhost:8000 status
 
 ## Building the image
 
-This project does not ship a CI pipeline — there is no auto-published
-`ghcr.io/...` tag to pull. Build the image locally and push to whatever
-registry you operate.
+No image is published. Build it locally, and push it to a registry you operate
+if other machines need it.
 
 The Dockerfile is multi-stage, runs as a non-root `app` user, and ships with a
 built-in `HEALTHCHECK`. Single-arch (host platform):
@@ -93,9 +97,8 @@ docker buildx build \
   .
 ```
 
-The compose examples reference `ghcr.io/connorhoehn/managed-nosql-store:latest`
-for convenience — swap that for `managed-nosql-store:local` (or your private
-registry tag) after building.
+The compose examples use `managed-nosql-store:local`. For the cluster files, set
+`MNS_IMAGE` to use another tag.
 
 ---
 
@@ -216,11 +219,14 @@ spec:
     spec:
       containers:
         - name: ddb
-          image: ghcr.io/connorhoehn/managed-nosql-store:latest
+          image: managed-nosql-store:local
           ports: [{ containerPort: 8000, name: http }]
           env:
             - { name: PORT, value: "8000" }
             - { name: HOST, value: "0.0.0.0" }
+            # Dev only. Otherwise set MNS_DATA_TOKEN and MNS_ENCRYPTION_KEY.
+            - { name: INSECURE_DEV_MODE, value: "true" }
+            - { name: NODE_ENV, value: "development" }
           readinessProbe:
             httpGet: { path: /, port: http }
             periodSeconds: 5
@@ -274,7 +280,7 @@ spec:
     spec:
       containers:
         - name: ddb
-          image: ghcr.io/connorhoehn/managed-nosql-store:latest
+          image: managed-nosql-store:local
           ports:
             - { containerPort: 8000, name: http }
             - { containerPort: 9000, name: raft }

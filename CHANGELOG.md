@@ -23,6 +23,8 @@ Stop every node of a cluster before upgrading. Conditions of PutItem and DeleteI
 - `DurableItemStore` compacts its log: at 50,000 records or 64 MiB (`compactAtRecords`, `compactAtBytes`), or on `compact()`, it writes `snapshot.jsonl` and continues in a new, empty log. Writes wait while the snapshot is written. After the first compaction, 0.13.4 and earlier cannot read the directory and would start empty.
 - `DurableItemStore` repairs a log whose last record was cut off by a crash. The next write used to land on the same line, and was lost at the following restart although it had been acknowledged. A log of more than about 100,000 records can be opened again.
 - `DurableItemStore` logs a write before applying it, so a write that failed to log is not readable.
+- The container image builds without an SSH key or token, and CI needs no dependency token. The compose and `docker run` examples start again: they lacked the settings a server that listens on every interface has required since 0.13.2. The examples use the image you build, `managed-nosql-store:local`; none is published.
+- README rewritten: setup prompt, commands, example. The DynamoDB Local guide no longer says that a store without `NODE_ID` keeps items on disk.
 - `npm install github:connorhoehn/managed-nosql-store` builds `dist` (`prepare`); the package contains only `dist` and the README.
 
 ---

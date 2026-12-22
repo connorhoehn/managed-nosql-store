@@ -6,6 +6,7 @@
 # survives `docker compose restart`.
 #
 # Usage (every node must share one admin token):
+#   docker build -t managed-nosql-store:local .
 #   export MNS_ADMIN_TOKEN=$(openssl rand -hex 32)
 #   docker compose -f docker-compose-cluster.example.yml up -d
 #
@@ -40,7 +41,7 @@
 
 services:
   ddb-0:
-    image: ${MNS_IMAGE:-ghcr.io/connorhoehn/managed-nosql-store:latest}
+    image: ${MNS_IMAGE:-managed-nosql-store:local}
     container_name: ddb-0
     hostname: ddb-0
     ports:
@@ -68,7 +69,7 @@ services:
       retries: 10
 
   ddb-1:
-    image: ${MNS_IMAGE:-ghcr.io/connorhoehn/managed-nosql-store:latest}
+    image: ${MNS_IMAGE:-managed-nosql-store:local}
     container_name: ddb-1
     hostname: ddb-1
     ports:
@@ -96,7 +97,7 @@ services:
       retries: 10
 
   ddb-2:
-    image: ${MNS_IMAGE:-ghcr.io/connorhoehn/managed-nosql-store:latest}
+    image: ${MNS_IMAGE:-managed-nosql-store:local}
     container_name: ddb-2
     hostname: ddb-2
     ports:

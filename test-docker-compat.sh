@@ -9,7 +9,7 @@ docker build -t managed-nosql-store:test . > /dev/null 2>&1
 
 # Start the container
 echo "Starting container..."
-docker run -d -p 8002:8000 --name managed-nosql-compat-test managed-nosql-store:test > /dev/null
+docker run -d -p 127.0.0.1:8002:8000 -e INSECURE_DEV_MODE=true -e NODE_ENV=development --name managed-nosql-compat-test managed-nosql-store:test > /dev/null
 
 # Wait for server to be ready
 echo "Waiting for server..."

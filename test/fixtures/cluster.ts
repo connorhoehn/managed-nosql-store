@@ -206,7 +206,7 @@ export function createComposeYaml(cfg: ClusterConfig): string {
   const nodeCount = cfg.nodeCount;
   const basePort = cfg.basePort ?? 8000;
   const raftPort = cfg.raftPort ?? 9000;
-  const image = cfg.image ?? '${MNS_IMAGE:-ghcr.io/connorhoehn/managed-nosql-store:latest}';
+  const image = cfg.image ?? '${MNS_IMAGE:-managed-nosql-store:local}';
 
   const names = nodeNames(nodeCount);
   const clusterNodes = names.join(',');
