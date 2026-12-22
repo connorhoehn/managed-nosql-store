@@ -17,7 +17,7 @@
 #   AWS_ENDPOINT_URL=http://localhost:8004  # ddb-4
 #
 # Inspect cluster status:
-#   curl http://localhost:8000/cluster/status
+#   curl http://127.0.0.1:8000/cluster/status
 #
 # Tear down (keeps named volumes — use `down -v` to wipe Raft state):
 #   docker compose -f docker-compose-cluster-5node.example.yml down
@@ -58,7 +58,7 @@ services:
     networks:
       - ddb-cluster
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://localhost:8000/cluster/status || exit 1"]
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8000/cluster/status || exit 1"]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -86,7 +86,7 @@ services:
     networks:
       - ddb-cluster
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://localhost:8000/cluster/status || exit 1"]
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8000/cluster/status || exit 1"]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -114,7 +114,7 @@ services:
     networks:
       - ddb-cluster
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://localhost:8000/cluster/status || exit 1"]
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8000/cluster/status || exit 1"]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -142,7 +142,7 @@ services:
     networks:
       - ddb-cluster
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://localhost:8000/cluster/status || exit 1"]
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8000/cluster/status || exit 1"]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -170,7 +170,7 @@ services:
     networks:
       - ddb-cluster
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://localhost:8000/cluster/status || exit 1"]
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8000/cluster/status || exit 1"]
       interval: 5s
       timeout: 3s
       retries: 10

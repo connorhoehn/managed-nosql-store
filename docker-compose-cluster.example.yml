@@ -18,10 +18,10 @@
 #   AWS_ENDPOINT_URL=http://localhost:8002  # ddb-2
 #
 # Dashboard:
-#   http://localhost:8000/dashboard
+#   http://127.0.0.1:8000/dashboard
 #
 # Inspect cluster status (which node is leader):
-#   curl http://localhost:8000/cluster/status
+#   curl http://127.0.0.1:8000/cluster/status
 #
 # Tear down (removes containers; keeps named volumes — use `down -v` to
 # wipe Raft state too):
@@ -63,7 +63,7 @@ services:
     networks:
       - ddb-cluster
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://localhost:8000/cluster/status || exit 1"]
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8000/cluster/status || exit 1"]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -91,7 +91,7 @@ services:
     networks:
       - ddb-cluster
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://localhost:8000/cluster/status || exit 1"]
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8000/cluster/status || exit 1"]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -119,7 +119,7 @@ services:
     networks:
       - ddb-cluster
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://localhost:8000/cluster/status || exit 1"]
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8000/cluster/status || exit 1"]
       interval: 5s
       timeout: 3s
       retries: 10

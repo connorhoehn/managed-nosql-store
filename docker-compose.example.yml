@@ -27,7 +27,7 @@ services:
       INSECURE_DEV_MODE: "true"
       NODE_ENV: development
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://localhost:8000/ --post-data '{}' --header 'X-Amz-Target: DynamoDB_20120810.ListTables' --header 'Content-Type: application/x-amz-json-1.0' || exit 1"]
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8000/ --post-data '{}' --header 'X-Amz-Target: DynamoDB_20120810.ListTables' --header 'Content-Type: application/x-amz-json-1.0' || exit 1"]
       interval: 5s
       timeout: 3s
       retries: 5
