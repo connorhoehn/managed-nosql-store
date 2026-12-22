@@ -11,6 +11,9 @@ import { rmSync } from 'fs';
 const TEST_DATA_DIR = './test-data/durability-test';
 
 describe('DurableItemStore crash recovery', () => {
+  /** Stores left open to simulate a crash; closed after the test, since Node 25 throws when one is collected. */
+  let crashed: DurableItemStore[] = [];
+
   beforeEach(() => {
     // Clean slate for each test
     try {
@@ -20,7 +23,9 @@ describe('DurableItemStore crash recovery', () => {
     }
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    for (const store of crashed) await store.stop();
+    crashed = [];
     // Cleanup
     try {
       rmSync(TEST_DATA_DIR, { recursive: true, force: true });
@@ -56,6 +61,7 @@ describe('DurableItemStore crash recovery', () => {
       });
 
       // Simulate crash - don't call stop()
+      crashed.push(store);
     }
 
     // Phase 2: Restart and verify data survived

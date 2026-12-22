@@ -19,6 +19,8 @@ Stop every node of a cluster before upgrading. Conditions of PutItem and DeleteI
 - Parallel scan assigns segments by a hash of the key. Do not continue a parallel scan across the upgrade.
 - Numbers follow DynamoDB's rules: they are stored and returned in one spelling (`1.0` becomes `1`, `1e-7` becomes `0.0000001`), `1` and `1.0` are the same key, and strings that are not numbers, more than 38 significant digits, or out of range are a `ValidationException`. Items stored earlier under another spelling are still found, and are respelled when next written. `DurableItemStore` keys are unchanged.
 - `DurableItemStore` fills its secondary indexes again after a restart, and replays `updateTable`: an index added later came back missing, and a removed one came back. `createTable`, `updateTable` and `deleteTable` wait for writes in progress and hold back new ones.
+- `DurableItemStore` compacts its log: at 50,000 records or 64 MiB (`compactAtRecords`, `compactAtBytes`), or on `compact()`, it writes `snapshot.jsonl` and continues in a new, empty log. Writes wait while the snapshot is written. After the first compaction, 0.13.4 and earlier cannot read the directory and would start empty.
+- `DurableItemStore` repairs a log whose last record was cut off by a crash. The next write used to land on the same line, and was lost at the following restart although it had been acknowledged. A log of more than about 100,000 records can be opened again.
 - `DurableItemStore` logs a write before applying it, so a write that failed to log is not readable.
 - `npm install github:connorhoehn/managed-nosql-store` builds `dist` (`prepare`); the package contains only `dist` and the README.
 

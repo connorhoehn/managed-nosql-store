@@ -5,7 +5,16 @@ import { WALWriterImpl } from 'distributed-core';
 import { InMemoryChangeFeed } from 'distributed-core/cluster';
 import type { KVStore } from 'distributed-core/persistence';
 import type { EntityUpdate } from 'distributed-core';
-import type { ChangeFeed, Mutation } from 'distributed-core/cluster';
+import type { ChangeFeed } from 'distributed-core/cluster';
+import { mkdir } from 'fs/promises';
+import {
+  logAfter,
+  readSnapshot,
+  removeLeftovers,
+  replayLog,
+  syncDir,
+  writeSnapshot,
+} from './durableFiles';
 
 /**
  * Durable ItemStore backed by distributed-core KVStore + WAL.
@@ -15,6 +24,9 @@ import type { ChangeFeed, Mutation } from 'distributed-core/cluster';
  * - Composite key format: `${tableName}:${hashKey}[#${sortKey}]` (string-serialized)
  * - WAL logs all mutations for crash recovery; by default each mutation is
  *   fsynced before it resolves (`syncOnCommit`, see DurableItemStoreOptions)
+ * - Once the log has grown enough it is replaced by a snapshot of the current
+ *   state and an empty log (`compact`), so disk use and start-up time follow
+ *   the data held, not the number of writes ever made. See durableFiles.ts
  * - Maintains exact ItemStore interface for drop-in replacement
  */
 
@@ -73,7 +85,23 @@ export interface DurableItemStoreOptions {
   syncOnCommit?: boolean;
   /** Background fsync interval when `syncOnCommit` is false. Default: 1000 ms. */
   syncIntervalMs?: number;
+  /**
+   * Compact once the log holds this many records or bytes, and at least as
+   * many as the last snapshot (so a large store is not rewritten for a few
+   * writes). Writes wait while the snapshot is written; reads do not.
+   * Defaults: 50,000 records, 64 MiB.
+   */
+  compactAtRecords?: number;
+  compactAtBytes?: number;
 }
+
+/** A line of the snapshot: a table, followed by its items. */
+type SnapshotRecord = { table: TableSchema } | { key: string; item: Item };
+
+/** WALWriterImpl cannot open a much longer log: it spreads it into one function call. */
+const MAX_RECORDS_TO_REOPEN = 100_000;
+/** Rough size of a log record beyond the mutation itself. */
+const RECORD_OVERHEAD = 300;
 
 export class DurableItemStore {
   private tables = new Map<string, TableData>();
@@ -81,8 +109,20 @@ export class DurableItemStore {
   private pendingWrites = new Map<string, Promise<void>>();
   /** Set while exclusively() holds back every write. */
   private exclusiveRun: Promise<void> | undefined;
-  private walWriter: WALWriterImpl;
+  private walWriter: WALWriterImpl | undefined;
+  private log = '';
+  private logSize = { records: 0, bytes: 0 };
+  private snapshotSize = { records: 0, bytes: 0 };
+  /** After a failed compaction, the log length at which to try again. */
+  private retryAtRecords = 0;
+  /**
+   * An append failed, so the log may end in half a record or hold a write that
+   * was reported as failed. It is replaced before the next write.
+   */
+  private logDamaged = false;
   private dataDir: string;
+  private readonly syncIntervalMs: number;
+  private readonly compactAt: { records: number; bytes: number };
   private started = false;
   /** See DurableItemStoreOptions.syncOnCommit. */
   readonly syncOnCommit: boolean;
@@ -90,71 +130,136 @@ export class DurableItemStore {
   constructor(dataDir: string = './data/managed-nosql-store', options: DurableItemStoreOptions = {}) {
     this.dataDir = dataDir;
     this.syncOnCommit = options.syncOnCommit ?? true;
-    this.walWriter = new WALWriterImpl({
-      filePath: `${dataDir}/mutations.wal`,
-      maxFileSize: 100 * 1024 * 1024, // 100MB
-      // With sync-on-commit every mutation fsyncs itself, so the timer is
-      // off (0 disables it). Otherwise the timer bounds the loss window.
-      syncInterval: this.syncOnCommit ? 0 : (options.syncIntervalMs ?? 1000),
-      checksumEnabled: true,
-    });
+    this.syncIntervalMs = options.syncIntervalMs ?? 1000;
+    this.compactAt = {
+      records: options.compactAtRecords ?? 50_000,
+      bytes: options.compactAtBytes ?? 64 * 1024 * 1024,
+    };
   }
 
   async start(): Promise<void> {
     if (this.started) return;
 
-    await this.walWriter.initialize();
-    if (this.syncOnCommit) await this.syncDataDir();
-    await this.replayWAL();
+    await mkdir(this.dataDir, { recursive: true });
+    this.tables.clear();
+    let table = '';
+    const { log, ...snapshotSize } = await readSnapshot<SnapshotRecord>(this.dataDir, async record => {
+      if ('table' in record) {
+        table = record.table.tableName;
+        await this.applySchema(record.table);
+      } else {
+        await this.applyPut(this.getTable(table), record.key, record.item);
+      }
+    });
+    this.log = log;
+    this.snapshotSize = snapshotSize;
+    this.logSize = await replayLog<WALEntry>(this.dataDir, log, entry => this.replay(entry));
+    this.logDamaged = false;
+    await syncDir(this.dataDir); // the snapshot just read must outlive the log it replaced
+    await removeLeftovers(this.dataDir, log);
+
+    if (this.compactionDue() || this.logSize.records > MAX_RECORDS_TO_REOPEN) {
+      await this.switchLog().catch(err => this.compactionFailed(err));
+    }
+    if (!this.walWriter) {
+      this.walWriter = await this.openLog(log);
+      if (this.syncOnCommit) await syncDir(this.dataDir);
+    }
 
     this.started = true;
   }
 
   async stop(): Promise<void> {
     if (!this.started) return;
-
-    await this.walWriter.sync();
-    await this.walWriter.close();
-
-    // Stop all table stores
-    for (const td of this.tables.values()) {
-      if (td.store.stop) await td.store.stop();
-    }
-
-    this.started = false;
+    await this.exclusively(async () => {
+      if (!this.started) return;
+      this.started = false;
+      const writer = this.walWriter;
+      this.walWriter = undefined;
+      await writer?.close(); // syncs first
+    }, false);
   }
 
-  private async replayWAL(): Promise<void> {
-    // Import WALReader dynamically to avoid circular deps
-    const { WALReaderImpl } = await import('distributed-core');
-    const reader = new WALReaderImpl(`${this.dataDir}/mutations.wal`);
+  private async openLog(log: string): Promise<WALWriterImpl> {
+    const writer = new WALWriterImpl({
+      filePath: `${this.dataDir}/${log}`,
+      maxFileSize: 100 * 1024 * 1024, // 100MB
+      // With sync-on-commit every mutation fsyncs itself, so the timer is
+      // off (0 disables it). Otherwise the timer bounds the loss window.
+      syncInterval: this.syncOnCommit ? 0 : this.syncIntervalMs,
+      checksumEnabled: true,
+    });
+    await writer.initialize();
+    return writer;
+  }
 
-    const entries = await reader.readAll();
+  private async replay(entry: WALEntry): Promise<void> {
+    const td = this.tables.get(entry.tableName);
+    switch (entry.op) {
+      case 'CREATE_TABLE':
+        if (entry.schema) await this.applySchema(entry.schema);
+        break;
+      case 'DELETE_TABLE':
+        this.tables.delete(entry.tableName);
+        break;
+      case 'PUT':
+        if (td && entry.key && entry.item) await this.applyPut(td, entry.key, entry.item);
+        break;
+      case 'DELETE':
+        if (td && entry.key) await this.applyDelete(td, entry.key);
+        break;
+    }
+  }
 
-    for (const walEntry of entries) {
-      const payload = walEntry.data.metadata as WALEntry;
-      if (!payload) continue;
+  /**
+   * Replace the log by a snapshot of the current state. Runs by itself when
+   * the log has grown enough (see DurableItemStoreOptions.compactAtRecords).
+   */
+  async compact(): Promise<void> {
+    await this.exclusively(() => this.switchLog());
+  }
 
-      switch (payload.op) {
-        case 'CREATE_TABLE':
-          if (payload.schema) await this.applySchema(payload.schema);
-          break;
-        case 'DELETE_TABLE':
-          this.tables.delete(payload.tableName);
-          break;
-        case 'PUT':
-          if (payload.key && payload.item) {
-            const td = this.tables.get(payload.tableName);
-            if (td) await this.applyPut(td, payload.key, payload.item);
-          }
-          break;
-        case 'DELETE':
-          if (payload.key) {
-            const td = this.tables.get(payload.tableName);
-            if (td) await this.applyDelete(td, payload.key);
-          }
-          break;
-      }
+  private compactionDue(): boolean {
+    const { records, bytes } = this.logSize;
+    return records >= this.retryAtRecords && (
+      records >= Math.max(this.compactAt.records, this.snapshotSize.records) ||
+      bytes >= Math.max(this.compactAt.bytes, this.snapshotSize.bytes)
+    );
+  }
+
+  private compactionFailed(err: unknown): void {
+    this.retryAtRecords = this.logSize.records + Math.ceil(this.compactAt.records / 10);
+    console.warn('[DurableItemStore] compaction failed, keeping the current log:', err);
+  }
+
+  /** Only while no write is in progress. On failure the current log stays in use. */
+  private async switchLog(): Promise<void> {
+    const nextLog = logAfter(this.log);
+    // Open the new log first: once the snapshot has its name there is no way back.
+    const next = await this.openLog(nextLog);
+    try {
+      this.snapshotSize = await writeSnapshot(this.dataDir, nextLog, this.snapshotRecords());
+    } catch (err) {
+      await next.close().catch(() => undefined);
+      throw err;
+    }
+    const previous = this.walWriter;
+    this.walWriter = next;
+    this.log = nextLog;
+    this.logSize = { records: 0, bytes: 0 };
+    this.retryAtRecords = 0;
+    this.logDamaged = false;
+
+    const switched = await syncDir(this.dataDir);
+    await previous?.close().catch(() => undefined);
+    // Best effort: start() removes what is left.
+    if (switched) await removeLeftovers(this.dataDir, nextLog).catch(() => undefined);
+  }
+
+  private async *snapshotRecords(): AsyncGenerator<SnapshotRecord> {
+    for (const td of this.tables.values()) {
+      yield { table: td.schema };
+      for await (const { key, value } of td.store.scan({})) yield { key, item: value };
     }
   }
 
@@ -168,7 +273,11 @@ export class DurableItemStore {
     key: Key,
     write: (td: TableData, rowKey: string) => Promise<T>,
   ): Promise<T> {
-    while (this.exclusiveRun) await this.exclusiveRun;
+    while (this.exclusiveRun || this.logDamaged) {
+      if (this.exclusiveRun) await this.exclusiveRun;
+      else await this.exclusively(async () => undefined); // repairs the log
+    }
+    if (!this.started) throw new Error('DurableItemStore is not started');
     // No await from here until the write is registered in pendingWrites.
     const td = this.getTable(tableName);
     const rowKey = keyString(td.schema, key);
@@ -180,13 +289,18 @@ export class DurableItemStore {
       return await current;
     } finally {
       if (this.pendingWrites.get(id) === settled) this.pendingWrites.delete(id);
+      if (this.compactionDue() && !this.exclusiveRun) this.compact().catch(err => this.compactionFailed(err));
     }
   }
 
   /** Run `work` with no other write in progress; writes that arrive meanwhile wait. */
-  private async exclusively<T>(work: () => Promise<T>): Promise<T> {
+  private async exclusively<T>(work: () => Promise<T>, needsLog = true): Promise<T> {
     while (this.exclusiveRun) await this.exclusiveRun;
-    const run = Promise.all(this.pendingWrites.values()).then(work);
+    const run = Promise.all(this.pendingWrites.values()).then(async () => {
+      if (needsLog && !this.started) throw new Error('DurableItemStore is not started');
+      if (needsLog && this.logDamaged) await this.switchLog();
+      return work();
+    });
     const done = (): void => { this.exclusiveRun = undefined; };
     this.exclusiveRun = run.then(done, done);
     return run;
@@ -200,28 +314,19 @@ export class DurableItemStore {
       operation: 'UPDATE',
       metadata: entry, // Store our WAL entry in metadata
     };
-    await this.walWriter.append(update);
-    // The append has reached the kernel; fsync it before the caller is
-    // acknowledged. One fsync covers this entry and any appended before it.
-    if (this.syncOnCommit) await this.walWriter.sync();
-  }
-
-  /**
-   * fsync the data directory so a freshly created WAL file's directory entry
-   * survives an OS crash. Best-effort: some filesystems refuse to fsync a
-   * directory.
-   */
-  private async syncDataDir(): Promise<void> {
-    const { open } = await import('fs/promises');
-    const dir = await open(this.dataDir, 'r').catch(() => null);
-    if (!dir) return;
     try {
-      await dir.sync();
-    } catch {
-      // advisory only
-    } finally {
-      await dir.close().catch(() => undefined);
+      await this.walWriter!.append(update);
+      // The append has reached the kernel; fsync it before the caller is
+      // acknowledged. One fsync covers this entry and any appended before it.
+      if (this.syncOnCommit) await this.walWriter!.sync();
+    } catch (err) {
+      this.logDamaged = true;
+      throw err;
     }
+    // Another append failed meanwhile: this record may sit on the same line as half of that one.
+    if (this.logDamaged) throw new Error('DurableItemStore log is damaged by a failed write; retry');
+    this.logSize.records++;
+    this.logSize.bytes += JSON.stringify(entry).length + RECORD_OVERHEAD;
   }
 
   /**
