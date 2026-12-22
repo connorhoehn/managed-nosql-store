@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Stop every node of a cluster before upgrading. Conditions of PutItem and DeleteItem, client request tokens and the number rules are now decided when a log entry is applied; a node still on 0.13.4 ignores them and could end up with different data.
+
+- Cluster: the condition of a PutItem or DeleteItem travels in the log entry and is evaluated when the entry is applied. Two concurrent writers could both pass the same `attribute_not_exists`. The TTL sweeper's delete carries a condition too, so an item whose TTL was just extended is kept.
+- Cluster: `ClientRequestToken` works. A repeated TransactWriteItems within 10 minutes succeeds without being applied again; the same token with other content is `IdempotentParameterMismatchException`. Tokens are part of the snapshot.
+- Cluster: `ConsistentRead` confirms leadership with a majority before it reads, and answers 503 `NotLeaderException` when it cannot. `DistributedRaftNode.get(..., true)` throws `NotLeaderError` instead of returning the local value.
+- Cluster: a put or delete on a missing table returns `ResourceNotFoundException` and no longer blocks the log; invalid input is a 400, not a 500.
+- Query and Scan treat `ExclusiveStartKey` as a position. Items that tie on an index sort value are returned once, and paging continues when the named item was deleted. The `LastEvaluatedKey` of an LSI query includes the index sort attribute. A start key without the table key is a `ValidationException`.
+- Parallel scan assigns segments by a hash of the key. Do not continue a parallel scan across the upgrade.
+- Numbers follow DynamoDB's rules: they are stored and returned in one spelling (`1.0` becomes `1`, `1e-7` becomes `0.0000001`), `1` and `1.0` are the same key, and strings that are not numbers, more than 38 significant digits, or out of range are a `ValidationException`. Items stored earlier under another spelling are still found, and are respelled when next written. `DurableItemStore` keys are unchanged.
+- `DurableItemStore` logs a write before applying it, so a write that failed to log is not readable.
+- `npm install github:connorhoehn/managed-nosql-store` builds `dist` (`prepare`); the package contains only `dist` and the README.
+
 ---
 
 ## [0.13.4] - 2026-12-08

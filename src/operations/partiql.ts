@@ -13,6 +13,7 @@ import { putItem } from './put-item';
 import { deleteItem } from './delete-item';
 import { updateItem } from './update-item';
 import { ValidationException } from '../errors';
+import { attributesEqual, canonicalAttribute, compareDecimalStrings, normalizeNumber } from '../expressions/decimal';
 import {
   ReturnConsumedCapacity,
   ConsumedCapacity,
@@ -277,7 +278,7 @@ class PartiQLParser {
 
   private consumeParam(): AttributeValue {
     if (this.params.length === 0) throw new ValidationException('Not enough parameters for statement');
-    return this.params.shift()!;
+    return canonicalAttribute(this.params.shift()!, normalizeNumber);
   }
 
   // ── Top-level statement dispatchers ────────────────────────────────────────
@@ -609,7 +610,7 @@ class PartiQLParser {
     const t = this.peek();
     if (t.kind === 'param') { this.advance(); return this.consumeParam(); }
     if (t.kind === 'string') { this.advance(); return { S: t.value }; }
-    if (t.kind === 'number') { this.advance(); return { N: t.value }; }
+    if (t.kind === 'number') { this.advance(); return { N: normalizeNumber(t.value) }; }
     if (t.kind === 'kw' && t.value === 'true') { this.advance(); return { BOOL: true }; }
     if (t.kind === 'kw' && t.value === 'false') { this.advance(); return { BOOL: false }; }
     if (t.kind === 'kw' && t.value === 'null') { this.advance(); return { NULL: true }; }
@@ -983,20 +984,20 @@ function evaluateClause(clause: WhereClause, item: Item): boolean {
 }
 
 function attrEq(a: AttributeValue, b: AttributeValue): boolean {
-  return JSON.stringify(a) === JSON.stringify(b);
+  return attributesEqual(a, b);
 }
 
 /**
  * Type-aware comparison for the 6 PartiQL comparison operators. Numeric
- * attributes compare as numbers (parseFloat); strings compare lexically;
+ * attributes compare as decimals; strings compare lexically;
  * other types compare via stringified-JSON equality with '=' / '<>' only
  * (ordering on a Map or List is not well-defined in DynamoDB).
  */
 function compareValues(a: AttributeValue, b: AttributeValue, op: ComparisonOp): boolean {
   // Numeric path
   if ('N' in a && 'N' in b) {
-    const x = parseFloat(a.N);
-    const y = parseFloat(b.N);
+    const x = compareDecimalStrings(a.N, b.N);
+    const y = 0;
     switch (op) {
       case '=': return x === y;
       case '<>': return x !== y;

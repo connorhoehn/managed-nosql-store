@@ -17,6 +17,7 @@
  * `handlers.ts` already maps that to 400 with `__type: "ValidationException"`.
  */
 import { ValidationException } from '../errors';
+import { normalizeNumber } from '../expressions/decimal';
 
 /**
  * DDB documented `TableName` regex: `[a-zA-Z0-9_.-]{3,255}`.
@@ -128,7 +129,8 @@ export function validateLimit(limit: unknown, max?: number): void {
 /**
  * Validates an AttributeValue has exactly one of the allowed type tags
  * (`S | N | B | BOOL | NULL | L | M | SS | NS | BS`) and that the inner shape
- * matches that tag. Recurses into `M` / `L`.
+ * matches that tag. Recurses into `M` / `L`. Numbers are rewritten in place to
+ * their canonical spelling (see `normalizeNumber`).
  */
 export function validateAttributeValueShape(av: unknown, path = 'value'): void {
   if (av === null || typeof av !== 'object' || Array.isArray(av)) {
@@ -153,10 +155,9 @@ export function validateAttributeValueShape(av: unknown, path = 'value'): void {
       break;
     case 'N':
       if (typeof v !== 'string') throw new ValidationException(`${path}.N must be a string`);
-      // DDB sends numbers as strings on the wire; verify it parses to a finite number.
-      if (!Number.isFinite(Number(v))) {
-        throw new ValidationException(`${path}.N "${v}" is not a valid number`);
-      }
+      // Rewritten in place: 1.0, 01 and 1e0 are the same number, so every
+      // later step (key identity above all) must see one spelling of it.
+      (av as { N: string }).N = normalizeNumber(v);
       break;
     case 'B':
       // On the wire DDB sends B as base64 string; in-process tests pass Uint8Array.
@@ -179,12 +180,13 @@ export function validateAttributeValueShape(av: unknown, path = 'value'): void {
       }
       break;
     case 'NS':
-      if (!Array.isArray(v) || !v.every(s => typeof s === 'string' && Number.isFinite(Number(s)))) {
+      if (!Array.isArray(v) || !v.every(s => typeof s === 'string')) {
         throw new ValidationException(`${path}.NS must be an array of numeric strings`);
       }
       if ((v as unknown[]).length === 0) {
         throw new ValidationException('An Number Set may not be empty');
       }
+      (av as { NS: string[] }).NS = (v as string[]).map(normalizeNumber);
       break;
     case 'BS':
       if (!Array.isArray(v)) {

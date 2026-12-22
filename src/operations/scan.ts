@@ -85,26 +85,29 @@ export async function scan(store: ItemStore, input: ScanInput): Promise<ScanOutp
     ? await store.scanAllTiers(tableName)
     : store.scan(tableName);
 
-  // Parallel scan: divide items deterministically across segments
-  if (totalSegments !== undefined && totalSegments > 1) {
-    candidates = candidates.filter((_, idx) => idx % totalSegments === segment!);
+  // Rows are ordered by key string. The cold tier is appended after the hot
+  // rows, so restore the order there: a page resumes by position.
+  let positioned = candidates.map(item => ({ item, row: store.rowPosition(tableName, item) }));
+  if (store.hasColdStorage?.(tableName)) {
+    positioned.sort((a, b) => (a.row < b.row ? -1 : a.row > b.row ? 1 : 0));
   }
 
-  // Resume from ExclusiveStartKey — skip items until we find the key then continue after it
-  if (exclusiveStartKey) {
-    const startStr = JSON.stringify(exclusiveStartKey);
-    const filtered: Item[] = [];
-    let found = false;
-    for (const item of candidates) {
-      if (found) {
-        filtered.push(item);
-      } else {
-        const itemKey = store.extractKey(tableName, item);
-        if (JSON.stringify(itemKey) === startStr) { found = true; }
-      }
-    }
-    candidates = filtered;
+  // Parallel scan: an item's segment depends on its key alone, so writes to
+  // other items between two pages cannot move it to another segment.
+  if (totalSegments !== undefined && totalSegments > 1) {
+    positioned = positioned.filter(p => segmentOf(p.row, totalSegments) === segment);
   }
+
+  // Resume after ExclusiveStartKey. It is a position: its item may be gone.
+  if (exclusiveStartKey) {
+    const { hashKey, sortKey } = store.getSchema(tableName);
+    if (!exclusiveStartKey[hashKey.name] || (sortKey && !exclusiveStartKey[sortKey.name])) {
+      throw new ValidationException('The provided starting key is invalid');
+    }
+    const start = store.keyPosition(tableName, exclusiveStartKey);
+    positioned = positioned.filter(p => p.row > start);
+  }
+  candidates = positioned.map(p => p.item);
 
   // DynamoDB semantics: Limit applies to scanned items BEFORE FilterExpression
   const totalCandidates = candidates.length;
@@ -172,4 +175,15 @@ export async function scan(store: ItemStore, input: ScanInput): Promise<ScanOutp
     lastEvaluatedKey,
     ...(consumedCapacity ? { consumedCapacity } : {}),
   };
+}
+
+/** Stable segment of a row: FNV-1a over the key string, with a final mix. */
+function segmentOf(row: string, totalSegments: number): number {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < row.length; i++) {
+    h = Math.imul(h ^ row.charCodeAt(i), 0x01000193);
+  }
+  h = Math.imul(h ^ (h >>> 16), 0x85ebca6b);
+  h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35);
+  return ((h ^ (h >>> 16)) >>> 0) % totalSegments;
 }

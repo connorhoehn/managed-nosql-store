@@ -18,7 +18,7 @@ import { updateTable, GSIUpdate } from '../operations/update-table';
 import { listStreams, describeStream, getShardIterator, getRecords, updateTimeToLive } from '../operations/streams';
 import { tagResource, untagResource, listTagsOfResource } from '../operations/tags';
 import { Item, Key } from '../types';
-import { ConditionalCheckFailedException, ResourceNotFoundException, ResourceInUseException, ValidationException, TransactionCanceledException, ProvisionedThroughputExceededException, ItemCollectionSizeLimitExceededException, TableAlreadyExistsException, TableNotFoundException, ColdStorageUnavailableException } from '../errors';
+import { ConditionalCheckFailedException, ResourceNotFoundException, ResourceInUseException, ValidationException, TransactionCanceledException, ProvisionedThroughputExceededException, IdempotentParameterMismatchException, ItemCollectionSizeLimitExceededException, TableAlreadyExistsException, TableNotFoundException, ColdStorageUnavailableException } from '../errors';
 import {
   validateTableName,
   validateKeySchema,
@@ -65,9 +65,12 @@ const TRANSACTION_TIMEOUT_MS = 10_000;
 
 const TRANSACTION_OPERATIONS = new Set(['TransactWriteItems', 'TransactGetItems']);
 
-function mapError(err: unknown): { status: number; body: object } {
+export function mapError(err: unknown): { status: number; body: object } {
   if (err instanceof ItemCollectionSizeLimitExceededException) {
     return { status: 400, body: { __type: 'ItemCollectionSizeLimitExceededException', message: (err as Error).message } };
+  }
+  if (err instanceof IdempotentParameterMismatchException) {
+    return { status: 400, body: { __type: 'IdempotentParameterMismatchException', message: err.message } };
   }
   if (err instanceof ProvisionedThroughputExceededException) {
     return { status: 400, body: { __type: 'ProvisionedThroughputExceededException', message: (err as Error).message } };

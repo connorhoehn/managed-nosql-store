@@ -1,6 +1,7 @@
 import { randomUUID } from 'crypto';
 import { MemoryKVStore } from 'distributed-core/persistence';
 import { AttributeValue, Item, Key, TableSchema, GSISchema, BillingMode, ProvisionedThroughput } from '../types';
+import { attributesEqual, canonicalAttribute, usingLegacyNumbers, withLegacyNumbers } from '../expressions/decimal';
 import { ResourceNotFoundException, ResourceInUseException, ValidationException, TableAlreadyExistsException } from '../errors';
 import { StreamManager } from '../streams/StreamManager';
 import { TTL_USER_IDENTITY } from '../streams/projections';
@@ -16,6 +17,36 @@ function keyString(schema: TableSchema, key: Key): string {
     parts.push(sv);
   }
   return JSON.stringify(parts);
+}
+
+function hasNumberKey(schema: TableSchema, key: Key): boolean {
+  const isNumber = (name: string): boolean => (key[name] as { N?: string }).N !== undefined;
+  return isNumber(schema.hashKey.name) || (schema.sortKey !== undefined && isNumber(schema.sortKey.name));
+}
+
+/** `keyString` with the numbers of the key in canonical spelling. */
+function canonicalKeyString(schema: TableSchema, key: Key): string {
+  const canonical: Key = {};
+  for (const name of [schema.hashKey.name, schema.sortKey?.name]) {
+    if (name !== undefined && key[name]) canonical[name] = canonicalAttribute(key[name]);
+  }
+  return keyString(schema, canonical);
+}
+
+/**
+ * Key string of the row that `key` names. 1, 1.0 and 1e0 are one key, but rows
+ * written by 0.13.4 and earlier are stored under the spelling that was sent,
+ * so a number key also has to find a row stored under another spelling.
+ * If nothing matches, returns the key as given.
+ */
+function resolveKeyString(td: TableData, key: Key): string {
+  const k = keyString(td.schema, key);
+  if (!hasNumberKey(td.schema, key) || usingLegacyNumbers() || td.items.has(k)) return k;
+  const canonical = canonicalKeyString(td.schema, key);
+  if (canonical !== k && td.items.has(canonical)) return canonical;
+  const respelled = td.respelledKeys.get(canonical);
+  if (!respelled || respelled.has(k)) return k;
+  return [...respelled].sort()[0];
 }
 
 function extractKey(schema: TableSchema, item: Item): Key {
@@ -83,6 +114,11 @@ class SyncKV<V> {
 interface TableData {
   schema: TableSchema;
   items: SyncKV<Item>;
+  /**
+   * Rows whose number key is not in canonical spelling (written before
+   * numbers were normalised): canonical key string -> stored key strings.
+   */
+  respelledKeys: Map<string, Set<string>>;
   gsiStores: Map<string, SyncKV<Item>>;
   /**
    * One sorted store per Local Secondary Index. Mirrors the GSI store
@@ -308,6 +344,7 @@ export class ItemStore {
       this.tables.set(schema.tableName, {
         schema,
         items: new SyncKV<Item>(),
+        respelledKeys: new Map(),
         gsiStores,
         lsiStores,
         coldFaultsTotal: 0,
@@ -381,6 +418,7 @@ export class ItemStore {
     this.tables.set(schemaWithTimestamp.tableName, {
       schema: schemaWithTimestamp,
       items: new SyncKV<Item>(),
+      respelledKeys: new Map(),
       gsiStores,
       lsiStores,
       coldFaultsTotal: 0,
@@ -522,8 +560,19 @@ export class ItemStore {
   put(tableName: string, item: Item, opts?: { originRegion?: string }): Item | undefined {
     const td = this.getTable(tableName);
     const k = keyString(td.schema, item as Key);
-    const old = td.items.get(k);
+    // The same key may be stored under an older spelling: move that row.
+    const existing = resolveKeyString(td, item as Key);
+    const old = td.items.get(existing);
+    if (existing !== k) {
+      this.removeRow(td, existing, old);
+      for (const obs of this.writeObservers) obs.onDelete?.(tableName, existing, old, opts?.originRegion);
+    }
     td.items.put(k, { ...item });
+    const canonical = hasNumberKey(td.schema, item) ? canonicalKeyString(td.schema, item) : k;
+    if (canonical !== k) {
+      const spellings = td.respelledKeys.get(canonical) ?? new Set<string>();
+      td.respelledKeys.set(canonical, spellings.add(k));
+    }
 
     // Maintain GSI stores
     for (const gsi of td.schema.gsis ?? []) {
@@ -618,7 +667,7 @@ export class ItemStore {
 
   get(tableName: string, key: Key): Item | undefined {
     const td = this.getTable(tableName);
-    return td.items.get(keyString(td.schema, key));
+    return td.items.get(resolveKeyString(td, key));
   }
 
   /**
@@ -632,7 +681,7 @@ export class ItemStore {
   async getAllTiers(tableName: string, key: Key): Promise<Item | undefined> {
     const td = this.tables.get(tableName);
     if (!td) return undefined;
-    const ks = keyString(td.schema, key);
+    const ks = resolveKeyString(td, key);
     const hot = td.items.get(ks);
     if (hot !== undefined) {
       td.coldEviction?.onGet(ks);
@@ -695,13 +744,14 @@ export class ItemStore {
     for (const ref of refs) {
       const td = this.tables.get(ref.tableName);
       if (!td) continue;
-      const ks = keyString(td.schema, ref.key);
+      const ks = resolveKeyString(td, ref.key);
+      const viewKey = `${ref.tableName}::${keyString(td.schema, ref.key)}`;
       const item = td.items.get(ks);
       if (item) {
-        captured.set(`${ref.tableName}::${ks}`, item);
+        captured.set(viewKey, item);
         td.coldEviction?.onGet(ks);
       } else if (td.coldStore) {
-        coldMisses.push({ td, ks, viewKey: `${ref.tableName}::${ks}` });
+        coldMisses.push({ td, ks, viewKey });
       }
     }
 
@@ -878,9 +928,28 @@ export class ItemStore {
    */
   delete(tableName: string, key: Key, opts?: { deletedBy?: 'user' | 'ttl'; originRegion?: string }): Item | undefined {
     const td = this.getTable(tableName);
-    const k = keyString(td.schema, key);
+    const k = resolveKeyString(td, key);
     const old = td.items.get(k);
+    this.removeRow(td, k, old);
+
+    if (td.schema.streamEnabled && old) {
+      const userIdentity =
+        opts?.deletedBy === 'ttl' ? TTL_USER_IDENTITY : undefined;
+      this.streams.addRecord(tableName, td.schema, 'REMOVE', undefined, { ...old }, { userIdentity });
+    }
+    for (const obs of this.writeObservers) obs.onDelete?.(tableName, k, old, opts?.originRegion);
+    return old;
+  }
+
+  /** Drop the row stored under `k` (its content is `old`) from every tier and index. */
+  private removeRow(td: TableData, k: string, old: Item | undefined): void {
     td.items.delete(k);
+    if (td.respelledKeys.size > 0) {
+      const canonical = canonicalKeyString(td.schema, keyFromString(td.schema, k));
+      const spellings = td.respelledKeys.get(canonical);
+      spellings?.delete(k);
+      if (spellings?.size === 0) td.respelledKeys.delete(canonical);
+    }
 
     // Remove from all GSI stores
     if (old) {
@@ -911,14 +980,11 @@ export class ItemStore {
       td.coldStore.delete(k).catch(() => { /* surfaced in Week 4 metrics */ });
     }
     td.coldEviction?.onDelete(k);
+  }
 
-    if (td.schema.streamEnabled && old) {
-      const userIdentity =
-        opts?.deletedBy === 'ttl' ? TTL_USER_IDENTITY : undefined;
-      this.streams.addRecord(tableName, td.schema, 'REMOVE', undefined, { ...old }, { userIdentity });
-    }
-    for (const obs of this.writeObservers) obs.onDelete?.(tableName, k, old, opts?.originRegion);
-    return old;
+  /** Put an item read back from a snapshot, under exactly the key it had. */
+  restore(tableName: string, item: Item): void {
+    withLegacyNumbers(true, () => this.put(tableName, item));
   }
 
   scan(tableName: string): Item[] {
@@ -1024,7 +1090,7 @@ export class ItemStore {
 
     // Build range bounds: keys start with [gsiHashKeyValue, ...]
     // We want all keys that start with [gsiHashKeyValue,
-    const prefix = JSON.stringify([gsiHashKeyValue]);
+    const prefix = JSON.stringify([canonicalAttribute(gsiHashKeyValue)]);
     const prefixWithoutClose = prefix.slice(0, -1); // Remove trailing ']'
     const lo = prefixWithoutClose + ','; // Start: [hashValue, ...  (after the hash key)
     const hi = prefixWithoutClose + '}'; // End: before next possible hash key (} > all JSON chars for values)
@@ -1061,7 +1127,7 @@ export class ItemStore {
     // Mirrors the GSI range computation. Keys are
     // `JSON.stringify([basePK, lsiSortKey, basePK])`; we want every key
     // that starts with `[basePK,` (after the hash key).
-    const prefix = JSON.stringify([basePartitionKeyValue]);
+    const prefix = JSON.stringify([canonicalAttribute(basePartitionKeyValue)]);
     const prefixWithoutClose = prefix.slice(0, -1);
     const lo = prefixWithoutClose + ',';
     const hi = prefixWithoutClose + '}';
@@ -1087,6 +1153,19 @@ export class ItemStore {
       total += JSON.stringify(item).length;
     }
     return total;
+  }
+
+  /** Key string a stored item has; rows are ordered by it. */
+  rowPosition(tableName: string, item: Item): string {
+    return keyString(this.getTable(tableName).schema, item);
+  }
+
+  /**
+   * Position that a client-supplied key stands for in the row order. The row
+   * itself does not have to exist.
+   */
+  keyPosition(tableName: string, key: Key): string {
+    return resolveKeyString(this.getTable(tableName), key);
   }
 
   extractKey(tableName: string, item: Item): Key {
@@ -1232,9 +1311,16 @@ export class ItemStore {
   }
 }
 
+/** Inverse of `keyString`. */
+function keyFromString(schema: TableSchema, k: string): Key {
+  const [hash, sort] = JSON.parse(k) as AttributeValue[];
+  return schema.sortKey
+    ? { [schema.hashKey.name]: hash, [schema.sortKey.name]: sort }
+    : { [schema.hashKey.name]: hash };
+}
+
 function attrEquals(a: AttributeValue | undefined, b: AttributeValue): boolean {
-  if (!a) return false;
-  return JSON.stringify(a) === JSON.stringify(b);
+  return a !== undefined && attributesEqual(a, b);
 }
 
 /**
@@ -1246,12 +1332,12 @@ function buildGSIKey(gsi: GSISchema, item: Item, basePK: string): string | null 
   const gsiHashKeyValue = item[gsi.hashKey.name];
   if (!gsiHashKeyValue) return null; // Sparse GSI: item without hash key is not indexed
 
-  const parts: AttributeValue[] = [gsiHashKeyValue];
+  const parts: AttributeValue[] = [canonicalAttribute(gsiHashKeyValue)];
 
   if (gsi.sortKey) {
     const gsiSortKeyValue = item[gsi.sortKey.name];
     if (gsiSortKeyValue) {
-      parts.push(gsiSortKeyValue);
+      parts.push(canonicalAttribute(gsiSortKeyValue));
     } else {
       // Sort key is defined but item doesn't have it - use a placeholder to ensure ordering
       parts.push({ S: '' });
@@ -1316,7 +1402,11 @@ function buildLSIKey(schema: TableSchema, lsi: import('../types').LSISchema, ite
   const lsiSortKeyValue = item[lsi.sortKey.name];
   if (!basePartitionKeyValue || !lsiSortKeyValue) return null; // sparse
   // [basePK, lsiSortKey, basePK-encoded-as-uniqueness-suffix]
-  return JSON.stringify([basePartitionKeyValue, lsiSortKeyValue, { S: basePK }]);
+  return JSON.stringify([
+    canonicalAttribute(basePartitionKeyValue),
+    canonicalAttribute(lsiSortKeyValue),
+    { S: basePK },
+  ]);
 }
 
 /**

@@ -30,7 +30,8 @@ import type {
   RaftClusterConfig,
   RaftNodeRole,
 } from 'distributed-core';
-import { DynamoStateMachine, DynamoCommand, DynamoCommandResult } from './DynamoStateMachine';
+import { CURRENT_NUMBER_FORMAT, DynamoStateMachine } from './DynamoStateMachine';
+import type { DynamoCommand, DynamoCommandResult, WriteCondition } from './DynamoStateMachine';
 import { ItemStore } from '../../store/ItemStore';
 import type { Item, Key, AttributeValue } from '../../types';
 import type { CreateTableInput } from '../../operations/create-table';
@@ -302,15 +303,16 @@ export class DistributedRaftNode {
   }
 
   /**
-   * Put an item via Raft consensus (linearizable write).
+   * Put an item via Raft consensus (linearizable write). A condition travels
+   * in the log entry and is evaluated when the entry is applied; if it fails,
+   * nothing is written and ConditionalCheckFailedException is thrown.
    */
-  async put(tableName: string, item: Item): Promise<Item | undefined> {
+  async put(tableName: string, item: Item, condition?: WriteCondition): Promise<Item | undefined> {
     this.requireStarted();
-    const command: DynamoCommand = { type: 'put', tableName, item };
-    const result = await this.propose(command);
-    return (result as DynamoCommandResult | null)?.type === 'put'
-      ? (result as any).previousItem
-      : undefined;
+    const r = await this.propose({ type: 'put', tableName, item, ...condition }) as DynamoCommandResult | null;
+    if (r?.type !== 'put') return undefined;
+    if (r.error) throw r.error;
+    return r.previousItem;
   }
 
   /**
@@ -319,17 +321,18 @@ export class DistributedRaftNode {
    * `opts.deletedBy='ttl'` marks the resulting REMOVE stream event with
    * the AWS TTL `userIdentity` so consumers can distinguish background
    * TTL eviction from user-initiated DeleteItem. Currently only used by
-   * the leader-only TTL sweeper.
+   * the leader-only TTL sweeper. A condition works as in {@link put}.
    */
-  async delete(tableName: string, key: Key, opts?: { deletedBy?: 'ttl' }): Promise<Item | undefined> {
+  async delete(
+    tableName: string,
+    key: Key,
+    opts?: { deletedBy?: 'ttl' } & Partial<WriteCondition>,
+  ): Promise<Item | undefined> {
     this.requireStarted();
-    const command: DynamoCommand = opts?.deletedBy
-      ? { type: 'delete', tableName, key, deletedBy: opts.deletedBy }
-      : { type: 'delete', tableName, key };
-    const result = await this.propose(command);
-    return (result as DynamoCommandResult | null)?.type === 'delete'
-      ? (result as any).previousItem
-      : undefined;
+    const r = await this.propose({ type: 'delete', tableName, key, ...opts }) as DynamoCommandResult | null;
+    if (r?.type !== 'delete') return undefined;
+    if (r.error) throw r.error;
+    return r.previousItem;
   }
 
   /**
@@ -378,6 +381,10 @@ export class DistributedRaftNode {
    * condition checks (Phase 1) then writes (Phase 2) atomically. If any
    * condition fails, TransactionCanceledException propagates back through
    * the propose Promise and no writes are applied on any node.
+   *
+   * With a clientRequestToken, a repeat within 10 minutes succeeds without
+   * being applied again (see DynamoStateMachine). The state machine may not
+   * read a clock, so the proposal time is fixed here.
    */
   async transactWrite(input: {
     items: TransactWriteRequest[];
@@ -388,6 +395,7 @@ export class DistributedRaftNode {
       type: 'transact-write',
       items: input.items,
       clientRequestToken: input.clientRequestToken,
+      proposedAt: Date.now(),
     };
     const result = await this.propose(command);
     const r = result as DynamoCommandResult | null;
@@ -398,25 +406,14 @@ export class DistributedRaftNode {
    * Get an item with optional strong consistency.
    *
    * - consistentRead=true: uses readIndex() to ensure the read reflects
-   *   all committed writes (linearizable). If this node is not the leader,
-   *   falls back to an eventual read from the local store.
+   *   all committed writes (linearizable). Throws NotLeaderError if this node
+   *   cannot confirm that it leads a majority.
    * - consistentRead=false: reads directly from the local store (eventual).
    */
   async get(tableName: string, key: Key, consistentRead = false): Promise<Item | undefined> {
     this.requireStarted();
 
-    if (consistentRead) {
-      // readIndex() confirms leadership and ensures our state is up-to-date
-      const raftNode = this.getRaftNode();
-      if (raftNode && raftNode.isLeader()) {
-        try {
-          await raftNode.readIndex();
-        } catch (err: any) {
-          // If we lost leadership during readIndex, fall back to local read
-          if (err?.name !== 'NotLeaderError') throw err;
-        }
-      }
-    }
+    if (consistentRead) await this.awaitReadIndex();
 
     // Read from the local state machine store
     const store = this.stateMachine!.getStore();
@@ -425,8 +422,39 @@ export class DistributedRaftNode {
   }
 
   /**
-   * Delete a table via Raft consensus (linearizable).
+   * Linearizable read barrier: once this resolves, the local store holds every
+   * write acknowledged before the call. Throws NotLeaderError if this node
+   * cannot confirm with a majority that it leads.
    */
+  async awaitReadIndex(timeoutMs = 1000): Promise<void> {
+    this.requireStarted();
+    const raftNode = this.getRaftNode();
+    const deadline = Date.now() + timeoutMs;
+    try {
+      const safeIndex: number = await raftNode.readIndex();
+      // A new leader's commit index can miss entries of earlier terms until an
+      // entry of its own term is applied (Raft paper, section 8).
+      while (raftNode.isLeader() && Date.now() < deadline) {
+        if (
+          raftNode.getLastApplied() >= safeIndex &&
+          this.stateMachine!.lastAppliedTerm === raftNode.getCurrentTerm()
+        ) {
+          return;
+        }
+        await new Promise(r => setTimeout(r, 5));
+      }
+    } catch {
+      // readIndex() counts a follower whose log lags by an entry in flight as a
+      // "no", so under steady writes a healthy leader fails it. Committing an
+      // empty entry proves the same, and also waits for everything before it.
+      if (raftNode?.isLeader()) {
+        const confirmed = await raftNode.propose({ type: 'noop' }, timeoutMs).then(() => true, () => false);
+        if (confirmed) return;
+      }
+    }
+    throw new NotLeaderError(this.getLeaderId());
+  }
+
   /**
    * Set or clear a table's TTL attribute via Raft consensus. Every node
    * applies the schema change in lockstep so the TTL sweeper's expiry
@@ -641,7 +669,8 @@ export class DistributedRaftNode {
     }
 
     try {
-      const { result } = await raftNode.propose(command);
+      // Written by this version: see DynamoCommand.numberFormat.
+      const { result } = await raftNode.propose({ ...command, numberFormat: CURRENT_NUMBER_FORMAT });
       return result;
     } catch (err: any) {
       if (err?.name === 'NotLeaderError' || err?.message?.includes('not the leader')) {

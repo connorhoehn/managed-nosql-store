@@ -36,6 +36,12 @@ export class TransactionCanceledException extends DynamoDBError {
   }
 }
 
+export class IdempotentParameterMismatchException extends DynamoDBError {
+  constructor() {
+    super('IdempotentParameterMismatchException', 'The request uses the same client token as a previous, but non-identical request.');
+  }
+}
+
 export class ProvisionedThroughputExceededException extends DynamoDBError {
   constructor(message?: string) {
     super(

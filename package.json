@@ -10,8 +10,13 @@
   "bin": {
     "mns-admin": "dist/cli/mns-admin.js"
   },
+  "files": [
+    "dist",
+    "README.md"
+  ],
   "scripts": {
     "build": "tsc",
+    "prepare": "[ ! -d src ] || npm run build",
     "start": "node dist/main.js",
     "dev": "tsx src/main.ts",
     "test": "vitest run",

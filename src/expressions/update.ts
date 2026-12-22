@@ -1,6 +1,7 @@
 import { AttributeValue, Item, ExpressionContext } from '../types';
 import { ValidationException } from '../errors';
 import { assertSafeExpressionName } from './attribute-name-validator';
+import { attributesEqual, splitDecimal } from './decimal';
 
 // ---------------------------------------------------------------------------
 // Document-path tokenizer
@@ -278,17 +279,6 @@ function isNumberAttr(v: AttributeValue | undefined): v is { N: string } {
  * String-based decimal arithmetic for DynamoDB number precision (38 significant digits).
  * No floating point involved — avoids precision loss beyond 2^53.
  */
-function parseDecimal(s: string): { negative: boolean; intPart: string; fracPart: string } {
-  s = s.trim();
-  let negative = false;
-  if (s.startsWith('-')) { negative = true; s = s.slice(1); }
-  else if (s.startsWith('+')) { s = s.slice(1); }
-  let [intPart, fracPart] = s.split('.');
-  intPart = (intPart || '0').replace(/^0+/, '') || '0';
-  fracPart = (fracPart || '').replace(/0+$/, '');
-  return { negative, intPart, fracPart };
-}
-
 function normalizeDecimalStr(negative: boolean, intPart: string, fracPart: string): string {
   const isZero = intPart === '0' && fracPart === '';
   const sign = negative && !isZero ? '-' : '';
@@ -369,8 +359,8 @@ function compareMagnitude(aInt: string, aFrac: string, bInt: string, bFrac: stri
 }
 
 function decimalAdd(aStr: string, bStr: string): string {
-  const a = parseDecimal(aStr);
-  const b = parseDecimal(bStr);
+  const a = splitDecimal(aStr);
+  const b = splitDecimal(bStr);
 
   if (a.negative === b.negative) {
     // Same sign: add magnitudes, keep sign
@@ -686,7 +676,9 @@ function applyAdd(body: string, item: Item, ctx: ExpressionContext): void {
       } else if ('SS' in existing && 'SS' in delta) {
         item[attrName] = { SS: [...new Set([...existing.SS, ...delta.SS])] };
       } else if ('NS' in existing && 'NS' in delta) {
-        item[attrName] = { NS: [...new Set([...existing.NS, ...delta.NS])] };
+        item[attrName] = {
+          NS: [...existing.NS, ...delta.NS].filter((n, i, all) => all.findIndex(o => attributesEqual({ N: o }, { N: n })) === i),
+        };
       } else if ('BS' in existing && 'BS' in delta) {
         // Byte-wise deduplication: mirror the applyDelete BS pattern
         const merged: Uint8Array[] = [...existing.BS];
@@ -721,7 +713,7 @@ function applyDelete(body: string, item: Item, ctx: ExpressionContext): void {
     if ('SS' in existing && 'SS' in delta) {
       item[attrName] = { SS: existing.SS.filter(s => !delta.SS.includes(s)) };
     } else if ('NS' in existing && 'NS' in delta) {
-      item[attrName] = { NS: existing.NS.filter(n => !delta.NS.includes(n)) };
+      item[attrName] = { NS: existing.NS.filter(n => !delta.NS.some(d => attributesEqual({ N: n }, { N: d }))) };
     } else if ('BS' in existing && 'BS' in delta) {
       item[attrName] = {
         BS: existing.BS.filter(existingBuf => {

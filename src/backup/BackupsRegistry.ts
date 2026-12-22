@@ -20,6 +20,7 @@ import { SnapshotManager, type SnapshotData } from './SnapshotManager';
 import type { ItemStore } from '../store/ItemStore';
 import { createTable } from '../operations/create-table';
 import { putItem } from '../operations/put-item';
+import { withLegacyNumbers } from '../expressions/decimal';
 import { ResourceInUseException, ResourceNotFoundException, ValidationException } from '../errors';
 
 export type BackupStatus = 'CREATING' | 'AVAILABLE' | 'DELETED';
@@ -260,7 +261,8 @@ export class BackupsRegistry {
       streamViewType: sourceTable.schema.streamViewType,
     });
     for (const item of sourceTable.items) {
-      putItem(this.store, { tableName: input.targetTableName, item });
+      // Keep every item under the key spelling it was saved with.
+      withLegacyNumbers(true, () => putItem(this.store, { tableName: input.targetTableName, item }));
     }
   }
 
@@ -459,7 +461,8 @@ export class BackupsRegistry {
       ttlAttribute: sourceTable.schema.ttlAttribute,
     });
     for (const item of sourceTable.items) {
-      putItem(this.store, { tableName: input.targetTableName, item });
+      // Keep every item under the key spelling it was saved with.
+      withLegacyNumbers(true, () => putItem(this.store, { tableName: input.targetTableName, item }));
     }
   }
 

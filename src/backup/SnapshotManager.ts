@@ -5,6 +5,7 @@ import type { EncryptionProvider } from 'distributed-core';
 import { ItemStore } from '../store/ItemStore';
 import { createTable } from '../operations/create-table';
 import { putItem } from '../operations/put-item';
+import { withLegacyNumbers } from '../expressions/decimal';
 
 // Gzip magic bytes: 0x1f 0x8b
 const GZIP_MAGIC = Buffer.from([0x1f, 0x8b]);
@@ -334,7 +335,8 @@ export class SnapshotManager {
         ttlAttribute: table.schema.ttlAttribute,
       });
       for (const item of table.items) {
-        putItem(store, { tableName: table.schema.tableName, item });
+        // Keep every item under the key spelling it was saved with.
+        withLegacyNumbers(true, () => putItem(store, { tableName: table.schema.tableName, item }));
       }
     }
     return store;

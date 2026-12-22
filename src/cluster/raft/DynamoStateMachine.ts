@@ -35,6 +35,7 @@
  * chunks so the two paths can't drift.
  */
 
+import { createHash } from 'crypto';
 import { RaftStateMachineBase } from 'distributed-core';
 import type { RaftLogEntry, RaftClusterConfig } from 'distributed-core';
 import type { Item, Key, TableSchema, GSISchema, AttributeValue } from '../../types';
@@ -46,18 +47,44 @@ import { updateItem } from '../../operations/update-item';
 import type { UpdateItemOutput } from '../../operations/update-item';
 import { transactWriteItems } from '../../operations/transact';
 import type { TransactWriteRequest } from '../../operations/transact';
-import { TransactionCanceledException, ConditionalCheckFailedException } from '../../errors';
+import { evaluateCondition } from '../../expressions/condition';
+import { withLegacyNumbers } from '../../expressions/decimal';
+import { TransactionCanceledException, ConditionalCheckFailedException, IdempotentParameterMismatchException } from '../../errors';
 
 
 /** Current snapshot format version emitted by this state machine. */
 export const SNAPSHOT_FORMAT_VERSION = 2;
 
+/** Condition of a put or delete, evaluated when the entry is applied. */
+export interface WriteCondition {
+  conditionExpression: string;
+  expressionAttributeNames?: Record<string, string>;
+  expressionAttributeValues?: Record<string, AttributeValue>;
+}
+
+/**
+ * Since 2, entries carry numbers in canonical spelling and 1 and 1.0 name the
+ * same key. Entries without `numberFormat` were written by 0.13.4 or earlier.
+ */
+export const CURRENT_NUMBER_FORMAT = 2;
+
+/** How long a ClientRequestToken is remembered, as in DynamoDB. */
+const TRANSACT_TOKEN_TTL_MS = 10 * 60 * 1000;
+
+/** A transaction that was applied under a ClientRequestToken. */
+interface TransactToken {
+  /** Hash of the transaction's items. */
+  hash: string;
+  /** Proposal time (ms) carried by the entry. */
+  at: number;
+}
+
 /**
  * Commands that can be proposed through the Raft log.
  */
-export type DynamoCommand =
-  | { type: 'put'; tableName: string; item: Item; originRegion?: string }
-  | {
+export type DynamoCommand = { numberFormat?: number } & (
+  | ({ type: 'put'; tableName: string; item: Item; originRegion?: string } & Partial<WriteCondition>)
+  | ({
       type: 'delete';
       tableName: string;
       key: Key;
@@ -70,7 +97,7 @@ export type DynamoCommand =
        * TTLSweeper; never by direct user requests.
        */
       deletedBy?: 'ttl';
-    }
+    } & Partial<WriteCondition>)
   | { type: 'create-table'; input: CreateTableInput }
   | { type: 'delete-table'; tableName: string }
   /**
@@ -170,6 +197,11 @@ export type DynamoCommand =
       type: 'transact-write';
       items: TransactWriteRequest[];
       clientRequestToken?: string;
+      /**
+       * Leader's clock (ms) when the entry was proposed. Absent in entries
+       * written by 0.13.4 or earlier, whose token is ignored as it was then.
+       */
+      proposedAt?: number;
     }
   // ─── Tag mutations (Raft-coordinated so every replica converges) ─────────
   // Each tag key-value pair is applied atomically on every node. The leader
@@ -183,14 +215,15 @@ export type DynamoCommand =
       type: 'untag-resource';
       tableName: string;
       tagKeys: string[];
-    };
+    }
+);
 
 /**
  * Result of applying a command.
  */
 export type DynamoCommandResult =
-  | { type: 'put'; previousItem?: Item }
-  | { type: 'delete'; previousItem?: Item }
+  | { type: 'put'; previousItem?: Item; error?: Error }
+  | { type: 'delete'; previousItem?: Item; error?: Error }
   | { type: 'create-table' }
   | { type: 'delete-table' }
   | { type: 'set-ttl-attribute' }
@@ -227,6 +260,8 @@ export interface DynamoSnapshotState {
   version?: number;
   tables: SnapshotTable[];
   streams?: SnapshotStreamsState;
+  /** Remembered ClientRequestTokens, oldest first. Absent when there are none. */
+  transactTokens?: Array<[token: string, record: TransactToken]>;
 }
 
 /**
@@ -234,7 +269,8 @@ export interface DynamoSnapshotState {
  *   1. one 'header' chunk
  *   2. one 'table' chunk per table (with its full item set)
  *   3. one 'streams' chunk with the StreamManager state
- *   4. one 'footer' chunk
+ *   4. one 'transact-tokens' chunk, if any ClientRequestToken is remembered
+ *   5. one 'footer' chunk
  *
  * Consumers that don't need streaming can collect all chunks and pass them to
  * {@link assembleSnapshotFromChunks} to rebuild the in-memory envelope.
@@ -243,6 +279,7 @@ export type SnapshotChunk =
   | { kind: 'header'; version: number; tableCount: number }
   | { kind: 'table'; table: SnapshotTable }
   | { kind: 'streams'; streams: SnapshotStreamsState }
+  | { kind: 'transact-tokens'; tokens: Array<[token: string, record: TransactToken]> }
   | { kind: 'footer' };
 
 /**
@@ -253,6 +290,7 @@ export function assembleSnapshotFromChunks(chunks: Iterable<SnapshotChunk>): Dyn
   const tables: SnapshotTable[] = [];
   let version = SNAPSHOT_FORMAT_VERSION;
   let streams: SnapshotStreamsState | undefined;
+  let transactTokens: DynamoSnapshotState['transactTokens'];
   for (const c of chunks) {
     switch (c.kind) {
       case 'header':
@@ -264,11 +302,23 @@ export function assembleSnapshotFromChunks(chunks: Iterable<SnapshotChunk>): Dyn
       case 'streams':
         streams = c.streams;
         break;
+      case 'transact-tokens':
+        transactTokens = c.tokens;
+        break;
       case 'footer':
         break;
     }
   }
-  return { version, tables, streams };
+  return { version, tables, streams, ...(transactTokens ? { transactTokens } : {}) };
+}
+
+/** Hash of a transaction's content, independent of attribute order. */
+function hashTransactItems(items: TransactWriteRequest[]): string {
+  const json = JSON.stringify(items, (_k, v) =>
+    v && typeof v === 'object' && !Array.isArray(v)
+      ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => (a < b ? -1 : 1)))
+      : v);
+  return createHash('sha256').update(json).digest('base64');
 }
 
 /**
@@ -278,6 +328,10 @@ export function assembleSnapshotFromChunks(chunks: Iterable<SnapshotChunk>): Dyn
  */
 export class DynamoStateMachine extends RaftStateMachineBase<DynamoCommand, DynamoCommandResult> {
   private readonly store: ItemStore;
+  /** ClientRequestTokens applied in the last 10 minutes of log time, oldest first. */
+  private transactTokens = new Map<string, TransactToken>();
+  /** `at` of the last entry of `transactTokens`. */
+  private newestTokenAt = 0;
   /**
    * Optional GlobalTablesRegistry attached by the cluster harness. When
    * present, register-/add-/remove-global-table-replica commands route to
@@ -332,16 +386,65 @@ export class DynamoStateMachine extends RaftStateMachineBase<DynamoCommand, Dyna
    * when a log entry is committed. Must be deterministic.
    */
   protected applyCommand(command: DynamoCommand, _entry: RaftLogEntry<DynamoCommand>): DynamoCommandResult {
+    return withLegacyNumbers(command.numberFormat === undefined, () => this.applyDynamoCommand(command));
+  }
+
+  /** Throws unless the command has no condition, or its condition holds. */
+  private checkCondition(command: { tableName: string } & Partial<WriteCondition>, key: Key): void {
+    if (!command.conditionExpression) return;
+    const existing = this.store.get(command.tableName, key);
+    if (!evaluateCondition(command.conditionExpression, existing ?? {}, command)) {
+      throw new ConditionalCheckFailedException(existing);
+    }
+  }
+
+  /**
+   * True if this transaction was already applied under its token. The clock is
+   * the newest proposal time seen, so it never runs backwards when leadership
+   * moves to a node whose clock is behind, and is the same on every replica.
+   */
+  private isRepeatedTransaction(token: string, hash: string, proposedAt: number): boolean {
+    const seen = this.transactTokens.get(token);
+    if (!seen || seen.at + TRANSACT_TOKEN_TTL_MS <= this.tokenClock(proposedAt)) return false;
+    if (seen.hash !== hash) throw new IdempotentParameterMismatchException();
+    return true;
+  }
+
+  private rememberTransaction(token: string, hash: string, proposedAt: number): void {
+    const at = this.tokenClock(proposedAt);
+    for (const [old, record] of this.transactTokens) {
+      if (record.at + TRANSACT_TOKEN_TTL_MS > at) break;
+      this.transactTokens.delete(old);
+    }
+    this.transactTokens.set(token, { hash, at });
+    this.newestTokenAt = at;
+  }
+
+  private tokenClock(proposedAt: number): number {
+    return Math.max(this.newestTokenAt, proposedAt);
+  }
+
+  private applyDynamoCommand(command: DynamoCommand): DynamoCommandResult {
     switch (command.type) {
+      // As in update-item below, errors are returned: a throw here would leave
+      // the apply loop stuck on this entry.
       case 'put': {
-        const old = this.store.put(command.tableName, command.item);
-        return { type: 'put', previousItem: old };
+        try {
+          this.checkCondition(command, command.item);
+          return { type: 'put', previousItem: this.store.put(command.tableName, command.item) };
+        } catch (err: any) {
+          return { type: 'put', error: err };
+        }
       }
 
       case 'delete': {
-        const opts = command.deletedBy ? { deletedBy: command.deletedBy } : undefined;
-        const old = this.store.delete(command.tableName, command.key, opts);
-        return { type: 'delete', previousItem: old };
+        try {
+          this.checkCondition(command, command.key);
+          const opts = command.deletedBy ? { deletedBy: command.deletedBy } : undefined;
+          return { type: 'delete', previousItem: this.store.delete(command.tableName, command.key, opts) };
+        } catch (err: any) {
+          return { type: 'delete', error: err };
+        }
       }
 
       case 'create-table': {
@@ -567,11 +670,8 @@ export class DynamoStateMachine extends RaftStateMachineBase<DynamoCommand, Dyna
         // ConditionalCheckFailedException in the result and re-throw it in
         // DistributedRaftNode.updateItem() after the propose() resolves.
         //
-        // Note: the fast-fail check in proposeWrite already rejects impossible
-        // conditions before proposing, so this path is only reached on valid
-        // proposals (condition pre-check passed) or when the fast-fail was
-        // bypassed (e.g., ReturnValuesOnConditionCheckFailure=ALL_OLD). In both
-        // cases the condition should pass. We still guard here for safety.
+        // The fast-fail check in proposeWrite only saves a log entry. This is
+        // the check that decides: a write can be applied between the two.
         try {
           const output = updateItem(this.store, {
             tableName: command.tableName,
@@ -602,18 +702,20 @@ export class DynamoStateMachine extends RaftStateMachineBase<DynamoCommand, Dyna
         // Capture TransactionCanceledException in the result and re-throw in
         // DistributedRaftNode.transactWrite() after propose() resolves.
         try {
-          // IMPORTANT: Do NOT pass clientRequestToken to transactWriteItems here.
-          // The process-wide idempotency cache would prevent followers (sharing the
-          // same JS process in test and production same-process scenarios) from
-          // applying the same transaction, since the leader's apply would seed the
-          // cache and followers would skip the writes entirely. The Raft log itself
-          // provides idempotency — each entry is applied exactly once per replica.
-          // Idempotency for duplicate HTTP requests is handled in proposeWrite
-          // before proposing to Raft (we return early if the token is cached and
-          // was already committed to the log).
-          transactWriteItems(this.store, {
-            transactItems: command.items,
-          });
+          // A client that lost the response sends the transaction again, as a
+          // new log entry. The token record is part of this state machine (and
+          // its snapshot), so every replica skips the same entries. A cancelled
+          // transaction is not recorded: a retry evaluates it again.
+          const { clientRequestToken: token, proposedAt } = command;
+          const remember = token !== undefined && proposedAt !== undefined;
+          const hash = remember ? hashTransactItems(command.items) : '';
+          if (remember && this.isRepeatedTransaction(token, hash, proposedAt)) {
+            return { type: 'transact-write' };
+          }
+          // Do NOT pass the token on: transactWriteItems keeps tokens in a
+          // process-wide cache, which replicas in one process would share.
+          transactWriteItems(this.store, { transactItems: command.items });
+          if (remember) this.rememberTransaction(token, hash, proposedAt);
           return { type: 'transact-write' };
         } catch (err: any) {
           // IMPORTANT: applyCommand must never throw. Capture ALL errors as a
@@ -667,6 +769,9 @@ export class DynamoStateMachine extends RaftStateMachineBase<DynamoCommand, Dyna
       yield { kind: 'table', table: this.snapshotTable(tableName) };
     }
     yield { kind: 'streams', streams: this.snapshotStreams() };
+    if (this.transactTokens.size > 0) {
+      yield { kind: 'transact-tokens', tokens: [...this.transactTokens] };
+    }
     yield { kind: 'footer' };
   }
 
@@ -690,6 +795,9 @@ export class DynamoStateMachine extends RaftStateMachineBase<DynamoCommand, Dyna
   protected importUserState(state: unknown): void {
     const snap = state as DynamoSnapshotState | null | undefined;
     if (!snap || !Array.isArray(snap.tables)) return;
+
+    this.transactTokens = new Map(snap.transactTokens ?? []);
+    this.newestTokenAt = Math.max(0, ...[...this.transactTokens.values()].slice(-1).map(t => t.at));
 
     // Clear existing tables (and stream state — recreated below)
     for (const tableName of [...this.store.listTables()]) {
@@ -829,7 +937,7 @@ export class DynamoStateMachine extends RaftStateMachineBase<DynamoCommand, Dyna
 
     // Re-insert items directly so GSIs are deterministically rebuilt.
     for (const { item } of tableData.items) {
-      this.store.put(schema.tableName, item);
+      this.store.restore(schema.tableName, item);
     }
   }
 }

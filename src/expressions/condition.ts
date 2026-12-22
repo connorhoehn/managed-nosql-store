@@ -1,7 +1,7 @@
 import { AttributeValue, Item, ExpressionContext } from '../types';
 import { ValidationException } from '../errors';
 import { assertSafeExpressionName } from './attribute-name-validator';
-import { compareDecimalStrings } from './decimal';
+import { attributesEqual, compareDecimalStrings } from './decimal';
 
 type Token = { type: 'NAME' | 'PLACEHOLDER' | 'OP' | 'LPAREN' | 'RPAREN' | 'COMMA'; value: string };
 
@@ -313,9 +313,9 @@ class ConditionParser {
       const v = getAttrByPath(this.item, path, this.ctx);
       if (!v) return false;
       if ('S' in v && 'S' in operand) return v.S.includes(operand.S);
-      if ('L' in v) return v.L.some(el => JSON.stringify(el) === JSON.stringify(operand));
+      if ('L' in v) return v.L.some(el => attributesEqual(el, operand));
       if ('SS' in v && 'S' in operand) return v.SS.includes(operand.S);
-      if ('NS' in v && 'N' in operand) return v.NS.includes(operand.N);
+      if ('NS' in v && 'N' in operand) return v.NS.some(n => attributesEqual({ N: n }, operand));
       // Bug #4: Binary Set membership — compare base64 strings directly since BS elements are base64
       if ('BS' in v && 'B' in operand) {
         const opB = operand.B instanceof Uint8Array
@@ -362,7 +362,7 @@ class ConditionParser {
         throw new ValidationException('Invalid ConditionExpression: The IN operator supports up to 100 values');
       }
       if (lhVal === undefined) return false;
-      return vals.some(v => JSON.stringify(v) === JSON.stringify(lhVal));
+      return vals.some(v => attributesEqual(v, lhVal));
     }
 
     const rhVal = this.parseOperand();

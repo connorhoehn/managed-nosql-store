@@ -53,22 +53,49 @@ import {
 } from '../../server/glue';
 import { extractTraceContext, runWithTrace, currentTraceId } from '../../server/trace';
 import { assertJsonDepthAndKeys, validateTableName, validateItemShape, validateExpressionLength, validateExpressionAttributeNames, validateExpressionAttributeValues } from '../../server/validation';
-import { ValidationException, ConditionalCheckFailedException, TransactionCanceledException } from '../../errors';
+import { DynamoDBError, ValidationException, ConditionalCheckFailedException, TransactionCanceledException } from '../../errors';
 import { evaluateCondition } from '../../expressions/condition';
 import { CapacityManager, calculateItemSizeBytes } from '../../capacity/CapacityManager';
 import { buildWriteCapacityWithGSIs, buildWriteCapacity, scaleConsumedCapacity, TRANSACTION_MULTIPLIER } from '../../operations/capacity';
 import type { ConsumedCapacity } from '../../operations/capacity';
-import { extractPartitionKeyString } from '../../server/handlers';
+import { extractPartitionKeyString, mapError } from '../../server/handlers';
 import { TTLSweeper } from '../../ttl/TTLSweeper';
 import { deriveClusterIteratorSecret } from '../../streams/SignedShardIterator';
 import type { Item, Key } from '../../types';
+import { validateClientRequestToken } from '../../operations/transact';
 import type { TransactWriteRequest } from '../../operations/transact';
+import type { WriteCondition } from './DynamoStateMachine';
 import { RaftMembershipManager } from 'distributed-core/cluster';
 import { MembershipAdapter } from './MembershipAdapter';
 import { safeCompare } from './safeCompare';
 import { AuditLog } from '../../audit/AuditLog';
 import { readAuditTail } from '../../audit/auditTail';
 import { recordRaftAuditEvent } from '../../audit/raftAuditHelper';
+
+function validateConditionInputs(b: any): void {
+  validateExpressionLength(b.ConditionExpression, 'ConditionExpression');
+  validateExpressionAttributeNames(b.ExpressionAttributeNames);
+  validateExpressionAttributeValues(b.ExpressionAttributeValues);
+}
+
+/** Condition of a PutItem / DeleteItem request, as carried in the log entry. */
+function writeCondition(b: any): WriteCondition | undefined {
+  if (!b.ConditionExpression) return undefined;
+  return {
+    conditionExpression: b.ConditionExpression,
+    expressionAttributeNames: b.ExpressionAttributeNames,
+    expressionAttributeValues: b.ExpressionAttributeValues,
+  };
+}
+
+function conditionFailedResponse(b: any, existing: Item | undefined): { status: number; body: object } {
+  const body: Record<string, unknown> = {
+    __type: 'ConditionalCheckFailedException',
+    message: 'The conditional request failed',
+  };
+  if (existing && b.ReturnValuesOnConditionCheckFailure === 'ALL_OLD') body['Item'] = existing;
+  return { status: 400, body };
+}
 
 /** How often the adaptive-capacity sweeper runs. Matches HttpServer. */
 const ADAPTIVE_CAPACITY_SWEEP_INTERVAL_MS = 30_000;
@@ -501,7 +528,15 @@ export class RaftClusterServer {
         // Leader-only by the time we get here; propose through Raft so
         // the apply phase delete fires on every replica with
         // `deletedBy: 'ttl'` -> AWS TTL userIdentity on the stream record.
-        await this.raftNode.delete(tableName, key, { deletedBy: 'ttl' });
+        // The condition keeps an item whose TTL was extended meanwhile.
+        const ttlAttribute = this.raftNode.getStore().getTtlAttribute(tableName);
+        if (!ttlAttribute) return;
+        await this.raftNode.delete(tableName, key, {
+          deletedBy: 'ttl',
+          conditionExpression: '#ttl <= :now',
+          expressionAttributeNames: { '#ttl': ttlAttribute },
+          expressionAttributeValues: { ':now': { N: String(Math.floor(Date.now() / 1000)) } },
+        });
       },
     });
     this.ttlSweeper.start();
@@ -984,6 +1019,12 @@ export class RaftClusterServer {
         }, baseHeaders);
         return;
       }
+      // Bad input, including errors found while applying the entry.
+      if (err instanceof DynamoDBError) {
+        const { status, body: errorBody } = mapError(err);
+        res.json(status, errorBody, baseHeaders);
+        return;
+      }
       // L-1: log server-side, don't leak internals. Trace id tag lets
       // operators correlate with the upstream distributed trace.
       const traceId = currentTraceId();
@@ -1110,14 +1151,18 @@ export class RaftClusterServer {
 
       case 'PutItem': {
         const store = this.raftNode.getStore();
+        validateTableName(b.TableName);
+        validateItemShape(b.Item, 'Item');
+        validateConditionInputs(b);
         const item = b.Item as Item;
         // Bug 2 fix: PutItem with ConditionExpression was calling dispatch()
         // which wrote the item to the leader's store as a side-effect, then
         // raftNode.put() wrote it again through Raft (double-write on leader,
         // single-write on followers → diverged state + duplicate stream events).
         // Instead, evaluate the condition directly (read-only) and only proceed
-        // to raftNode.put() if it passes. The pre-image for ReturnValues is
-        // captured before Raft replication.
+        // to raftNode.put() if it passes. This only saves a log entry: the
+        // condition travels in the entry and is decided when that is applied,
+        // because another write can be applied in between.
         if (b.ConditionExpression) {
           const schema = store.getSchema(b.TableName);
           const key: Key = { [schema.hashKey.name]: item[schema.hashKey.name] };
@@ -1128,12 +1173,7 @@ export class RaftClusterServer {
             expressionAttributeValues: b.ExpressionAttributeValues as Record<string, import('../../types').AttributeValue> | undefined,
           };
           if (!evaluateCondition(b.ConditionExpression as string, existing, ctx)) {
-            const preImage = b.ReturnValuesOnConditionCheckFailure === 'ALL_OLD'
-              ? (store.get(b.TableName, key) ?? undefined) : undefined;
-            const err = new ConditionalCheckFailedException(preImage as Record<string, unknown> | undefined);
-            const respBody: Record<string, unknown> = { __type: 'ConditionalCheckFailedException', message: err.message };
-            if (preImage) respBody['Item'] = preImage;
-            return { status: 400, body: respBody };
+            return conditionFailedResponse(b, store.get(b.TableName, key));
           }
         }
         // Charge local capacity before the proposal so throughput shows up
@@ -1142,7 +1182,11 @@ export class RaftClusterServer {
           const pk = extractPartitionKeyString(store, b.TableName, item);
           this.capacityManager.consumeWrite(b.TableName, pk, calculateItemSizeBytes(item));
         } catch { /* schema may not be wired yet on first PutItem after a crash */ }
-        const previousItem = await this.raftNode.put(b.TableName, item);
+        const previousItem = await this.raftNode.put(b.TableName, item, writeCondition(b))
+          .catch(err => err instanceof ConditionalCheckFailedException ? err : Promise.reject(err));
+        if (previousItem instanceof ConditionalCheckFailedException) {
+          return conditionFailedResponse(b, previousItem.item as Item | undefined);
+        }
         const responseBody: Record<string, unknown> = {};
         if (b.ReturnValues === 'ALL_OLD' && previousItem) {
           responseBody['Attributes'] = previousItem;
@@ -1157,13 +1201,17 @@ export class RaftClusterServer {
 
       case 'DeleteItem': {
         const store = this.raftNode.getStore();
+        validateTableName(b.TableName);
+        validateItemShape(b.Key, 'Key');
+        validateConditionInputs(b);
         const key = b.Key as Key;
         // Bug 1 fix: DeleteItem with ConditionExpression was bypassed entirely —
         // the condition was never checked, so writes that should have been
         // rejected by a failing condition were accepted silently.
         // Mirror the corrected PutItem pattern: evaluate the condition read-only
         // against the leader's current state; only proceed to raftNode.delete()
-        // if the condition passes (or if there is no condition at all).
+        // if the condition passes (or if there is no condition at all). As for
+        // PutItem, the check that decides happens when the entry is applied.
         if (b.ConditionExpression) {
           const existing = store.get(b.TableName, key);
           const evalBase = existing ?? {} as Item;
@@ -1172,12 +1220,7 @@ export class RaftClusterServer {
             expressionAttributeValues: b.ExpressionAttributeValues as Record<string, import('../../types').AttributeValue> | undefined,
           };
           if (!evaluateCondition(b.ConditionExpression as string, evalBase, ctx)) {
-            const preImage = b.ReturnValuesOnConditionCheckFailure === 'ALL_OLD'
-              ? (existing ?? undefined) : undefined;
-            const err = new ConditionalCheckFailedException(preImage as Record<string, unknown> | undefined);
-            const respBody: Record<string, unknown> = { __type: 'ConditionalCheckFailedException', message: err.message };
-            if (preImage) respBody['Item'] = preImage;
-            return { status: 400, body: respBody };
+            return conditionFailedResponse(b, existing);
           }
         }
         try {
@@ -1185,7 +1228,11 @@ export class RaftClusterServer {
           // DeleteItem charges 1 WCU regardless of item size (matches DDB).
           this.capacityManager.consumeWrite(b.TableName, pk, 0);
         } catch { /* schema lookup may fail for missing table — DDB would 4xx downstream */ }
-        const previousItem = await this.raftNode.delete(b.TableName, key);
+        const previousItem = await this.raftNode.delete(b.TableName, key, writeCondition(b))
+          .catch(err => err instanceof ConditionalCheckFailedException ? err : Promise.reject(err));
+        if (previousItem instanceof ConditionalCheckFailedException) {
+          return conditionFailedResponse(b, previousItem.item as Item | undefined);
+        }
         const responseBody: Record<string, unknown> = {};
         if (b.ReturnValues === 'ALL_OLD' && previousItem) {
           responseBody['Attributes'] = previousItem;
@@ -1230,11 +1277,7 @@ export class RaftClusterServer {
             expressionAttributeValues: b.ExpressionAttributeValues as Record<string, import('../../types').AttributeValue> | undefined,
           };
           if (!evaluateCondition(b.ConditionExpression as string, base, ctx)) {
-            const preImage = b.ReturnValuesOnConditionCheckFailure === 'ALL_OLD'
-              ? (existing ?? undefined) : undefined;
-            const respBody: Record<string, unknown> = { __type: 'ConditionalCheckFailedException', message: 'The conditional request failed' };
-            if (preImage) respBody['Item'] = preImage;
-            return { status: 400, body: respBody };
+            return conditionFailedResponse(b, existing);
           }
         }
 
@@ -1261,11 +1304,7 @@ export class RaftClusterServer {
           // ConditionalCheckFailedException: condition was pre-checked but the item
           // changed between the leader's fast-fail read and the apply (race condition).
           if (err instanceof ConditionalCheckFailedException) {
-            const failPreImage = b.ReturnValuesOnConditionCheckFailure === 'ALL_OLD'
-              ? (store.get(tableName, key) ?? undefined) : undefined;
-            const respBody: Record<string, unknown> = { __type: 'ConditionalCheckFailedException', message: 'The conditional request failed' };
-            if (failPreImage) respBody['Item'] = failPreImage;
-            return { status: 400, body: respBody };
+            return conditionFailedResponse(b, err.item as Item | undefined);
           }
           // Other errors (ValidationException, etc.) propagate to handleWrite → 500.
           throw err;
@@ -1446,6 +1485,7 @@ export class RaftClusterServer {
         if (b.TransactItems !== undefined && !Array.isArray(b.TransactItems)) {
           return { status: 400, body: { __type: 'ValidationException', message: 'TransactItems must be an array' } };
         }
+        if (b.ClientRequestToken !== undefined) validateClientRequestToken(b.ClientRequestToken);
         const store = this.raftNode.getStore();
         const rawTransactItems: any[] = b.TransactItems ?? [];
 
@@ -2012,14 +2052,21 @@ export class RaftClusterServer {
       }
     }
 
-    if (consistentRead && !this.raftNode.isLeader()) {
-      const leaderId = this.raftNode.getLeaderId();
-      res.json(503, {
-        __type: 'NotLeaderException',
-        message: `Consistent reads must be served by the leader. Current leader: ${leaderId ?? 'unknown'}`,
-        leader: leaderId,
-      }, baseHeaders);
-      return;
+    if (consistentRead) {
+      // A node cut off from the majority still believes it leads, so isLeader()
+      // is not enough: the read index is confirmed with a majority. 503 makes
+      // the SDK retry.
+      try {
+        await this.raftNode.awaitReadIndex();
+      } catch {
+        const leaderId = this.raftNode.getLeaderId();
+        res.json(503, {
+          __type: 'NotLeaderException',
+          message: `Consistent reads must be served by the leader. Current leader: ${leaderId ?? 'unknown'}`,
+          leader: leaderId,
+        }, baseHeaders);
+        return;
+      }
     }
 
     const target = `DynamoDB_20120810.${opName}`;

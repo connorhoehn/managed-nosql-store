@@ -175,18 +175,14 @@ function splitTopLevelAnd(expr: string): string[] {
   return parts;
 }
 
-export function sortItems(
-  items: Item[],
-  sortKeyName: string,
-  ascending: boolean,
-): Item[] {
-  return [...items].sort((a, b) => {
-    const va = a[sortKeyName];
-    const vb = b[sortKeyName];
-    if (!va || !vb) return 0;
-    try {
-      const cmp = compareAttrs(va, vb);
-      return ascending ? cmp : -cmp;
-    } catch { return 0; }
-  });
+/**
+ * Order of two sort-key values. An item without the attribute (possible in a
+ * GSI here) comes first; values of different types order by type.
+ */
+export function compareSortValues(a: AttributeValue | undefined, b: AttributeValue | undefined): number {
+  if (!a || !b) return a ? 1 : b ? -1 : 0;
+  const ta = Object.keys(a)[0];
+  const tb = Object.keys(b)[0];
+  if (ta !== tb) return ta < tb ? -1 : 1;
+  return ta === 'S' || ta === 'N' || ta === 'B' ? compareAttrs(a, b) : 0;
 }

@@ -1,7 +1,8 @@
 import { AttributeValue, Item, Key, ExpressionContext, TableSchema } from '../types';
 import { ItemStore } from '../store/ItemStore';
+import { ValidationException } from '../errors';
 import { evaluateCondition } from '../expressions/condition';
-import { parseKeyCondition, sortItems } from '../expressions/key-condition';
+import { compareSortValues, parseKeyCondition } from '../expressions/key-condition';
 import {
   validateExpressionAttributeNames,
 } from '../expressions/attribute-name-validator';
@@ -107,24 +108,26 @@ export async function query(store: ItemStore, input: QueryInput): Promise<QueryO
     candidates = store.queryByHashKey(tableName, hashKeyName, hashKeyValue);
   }
 
-  if (sortKeyName) {
-    candidates = sortItems(candidates, sortKeyName, scanIndexForward);
-  }
-
   if (sortKeyFilter) {
     candidates = candidates.filter(sortKeyFilter);
   }
 
+  // Rows are ordered by (sort value, table key). The table key makes every
+  // position unique: an index can hold many items with one sort value.
+  const direction = scanIndexForward ? 1 : -1;
+  const comparePositions = (a: Position, b: Position): number =>
+    direction * (compareSortValues(a.sortValue, b.sortValue) || (a.row < b.row ? -1 : a.row > b.row ? 1 : 0));
+  let positioned = candidates.map(item => ({
+    item,
+    sortValue: item[sortKeyName] as AttributeValue | undefined,
+    row: store.rowPosition(tableName, item),
+  }));
   if (exclusiveStartKey) {
-    const startKeyStr = JSON.stringify(extractSortValue(exclusiveStartKey, sortKeyName));
-    let found = false;
-    candidates = candidates.filter(item => {
-      if (found) return true;
-      const sv = JSON.stringify(item[sortKeyName]);
-      if (sv === startKeyStr) { found = true; return false; }
-      return false;
-    });
+    // The start key is a position, not an item: its item may be gone by now.
+    const start = await startPosition(store, tableName, exclusiveStartKey, sortKeyName);
+    positioned = positioned.filter(p => comparePositions(p, start) > 0);
   }
+  candidates = positioned.sort(comparePositions).map(p => p.item);
 
   // DynamoDB semantics: Limit applies to the number of items examined
   // (scannedCount), BEFORE FilterExpression is applied.
@@ -155,7 +158,7 @@ export async function query(store: ItemStore, input: QueryInput): Promise<QueryO
   const hitLimit = limit !== undefined && limit > 0 && scannedCount === limit;
   if (limited || hitLimit || sizeLimited) {
     const last = candidates[candidates.length - 1];
-    if (last) lastEvaluatedKey = buildLastEvaluatedKey(store, tableName, schema, last, isGSI ? input.indexName : undefined);
+    if (last) lastEvaluatedKey = buildLastEvaluatedKey(store, tableName, schema, last, input.indexName);
   }
 
   // Capture the pre-FilterExpression slice for capacity accounting. DDB
@@ -222,8 +225,28 @@ export async function query(store: ItemStore, input: QueryInput): Promise<QueryO
   };
 }
 
-function extractSortValue(key: Key, sortKeyName: string): AttributeValue | undefined {
-  return key[sortKeyName];
+/** Where an item stands in a Query's order. */
+interface Position {
+  sortValue: AttributeValue | undefined;
+  /** Table key string. */
+  row: string;
+}
+
+/** @param sortKeyName sort attribute of the table or index queried, '' if none. */
+async function startPosition(store: ItemStore, tableName: string, key: Key, sortKeyName: string): Promise<Position> {
+  const { hashKey, sortKey } = store.getSchema(tableName);
+  if (!key[hashKey.name] || (sortKey && !key[sortKey.name])) {
+    throw new ValidationException('The provided starting key is invalid');
+  }
+  let sortValue = key[sortKeyName] as AttributeValue | undefined;
+  if (sortKeyName && !sortValue) {
+    // Up to 0.13.4 the key of an LSI page held only the table key; an item
+    // without the GSI's sort attribute has none to give. Ask the item.
+    const item = await store.getAllTiers(tableName, key);
+    if (!item) throw new ValidationException('The provided starting key is invalid');
+    sortValue = item[sortKeyName];
+  }
+  return { sortValue, row: store.keyPosition(tableName, key) };
 }
 
 function buildLastEvaluatedKey(
@@ -231,14 +254,14 @@ function buildLastEvaluatedKey(
   tableName: string,
   schema: TableSchema,
   item: Item,
-  gsiIndexName?: string,
+  indexName?: string,
 ): Key {
   const key = store.extractKey(tableName, item);
-  if (gsiIndexName) {
-    const gsi = schema.gsis?.find(g => g.indexName === gsiIndexName);
-    if (gsi) {
-      if (gsi.hashKey.name in item) key[gsi.hashKey.name] = item[gsi.hashKey.name];
-      if (gsi.sortKey && gsi.sortKey.name in item) key[gsi.sortKey.name] = item[gsi.sortKey.name];
+  if (indexName) {
+    const gsi = schema.gsis?.find(g => g.indexName === indexName);
+    const lsi = schema.lsis?.find(l => l.indexName === indexName);
+    for (const name of [gsi?.hashKey.name, gsi?.sortKey?.name, lsi?.sortKey.name]) {
+      if (name !== undefined && name in item) key[name] = item[name];
     }
   }
   return key;

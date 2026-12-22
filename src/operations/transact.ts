@@ -68,7 +68,7 @@ export interface TransactWriteItemsInput {
  */
 const CLIENT_REQUEST_TOKEN_PATTERN = /^[!-~]{1,36}$/;
 
-function validateClientRequestToken(token: string): void {
+export function validateClientRequestToken(token: string): void {
   if (!CLIENT_REQUEST_TOKEN_PATTERN.test(token)) {
     throw new ValidationException(
       `ClientRequestToken must be 1-36 printable ASCII characters (got ${token.length}).`

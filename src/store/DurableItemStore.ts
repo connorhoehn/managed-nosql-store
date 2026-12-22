@@ -77,6 +77,8 @@ export interface DurableItemStoreOptions {
 
 export class DurableItemStore {
   private tables = new Map<string, TableData>();
+  /** Last write in progress per row, see inOrder(). */
+  private pendingWrites = new Map<string, Promise<void>>();
   private walWriter: WALWriterImpl;
   private dataDir: string;
   private started = false;
@@ -156,6 +158,24 @@ export class DurableItemStore {
     }
   }
 
+  /**
+   * Run writes to one row (or one table's creation) one after the other. A
+   * write is logged before it is applied, so without this two writes could be
+   * applied in another order than they were logged, or miss each other's
+   * index entries.
+   */
+  private async inOrder<T>(id: string, write: () => Promise<T>): Promise<T> {
+    const previous = this.pendingWrites.get(id);
+    const current = (previous ?? Promise.resolve()).then(write);
+    const settled = current.then(() => undefined, () => undefined);
+    this.pendingWrites.set(id, settled);
+    try {
+      return await current;
+    } finally {
+      if (this.pendingWrites.get(id) === settled) this.pendingWrites.delete(id);
+    }
+  }
+
   private async logWAL(entry: WALEntry): Promise<void> {
     const update: EntityUpdate = {
       entityId: `${entry.tableName}:${entry.key ?? 'meta'}`,
@@ -212,17 +232,19 @@ export class DurableItemStore {
   }
 
   async createTable(schema: TableSchema): Promise<void> {
-    if (this.tables.has(schema.tableName)) {
-      throw new ResourceInUseException(schema.tableName);
-    }
+    await this.inOrder(schema.tableName, async () => {
+      if (this.tables.has(schema.tableName)) {
+        throw new ResourceInUseException(schema.tableName);
+      }
 
-    this.createTableInternal(schema);
+      await this.logWAL({
+        op: 'CREATE_TABLE',
+        tableName: schema.tableName,
+        schema,
+        timestamp: Date.now(),
+      });
 
-    await this.logWAL({
-      op: 'CREATE_TABLE',
-      tableName: schema.tableName,
-      schema,
-      timestamp: Date.now(),
+      this.createTableInternal(schema);
     });
   }
 
@@ -246,6 +268,14 @@ export class DurableItemStore {
     }
   ): Promise<void> {
     const td = this.getTable(tableName);
+
+    const gsis = (td.schema.gsis ?? []).filter(g => !updates.removeGSIs?.includes(g.indexName));
+    await this.logWAL({
+      op: 'CREATE_TABLE', // Reuse CREATE_TABLE op for schema updates
+      tableName,
+      schema: { ...td.schema, gsis: [...gsis, ...(updates.addGSIs ?? [])] },
+      timestamp: Date.now(),
+    });
 
     // Remove GSIs
     if (updates.removeGSIs) {
@@ -283,13 +313,6 @@ export class DurableItemStore {
         }
       }
     }
-
-    await this.logWAL({
-      op: 'CREATE_TABLE', // Reuse CREATE_TABLE op for schema updates
-      tableName,
-      schema: td.schema,
-      timestamp: Date.now(),
-    });
   }
 
   async deleteTable(tableName: string): Promise<void> {
@@ -311,52 +334,57 @@ export class DurableItemStore {
   async put(tableName: string, item: Item): Promise<Item | undefined> {
     const td = this.getTable(tableName);
     const k = keyString(td.schema, item as Key);
-    const old = await td.store.get(k);
+    return this.inOrder(`${tableName}:${k}`, async () => {
+      const old = await td.store.get(k);
+      const timestamp = Date.now();
 
-    await td.store.put(k, { ...item });
+      // Reject an item without a GSI key before anything is written.
+      for (const gsi of td.schema.gsis ?? []) buildGSIKey(td.schema, gsi, item, k);
 
-    // Update all GSIs (B1 requirement)
-    for (const gsi of td.schema.gsis ?? []) {
-      const gsiStore = td.gsiStores.get(gsi.indexName)!;
-      const newGsiKey = buildGSIKey(td.schema, gsi, item, k);
+      // Log first: a write that cannot be made durable must not be readable.
+      await this.logWAL({
+        op: 'PUT',
+        tableName,
+        key: k,
+        item: { ...item },
+        timestamp,
+      });
 
-      // If updating existing item, check for GSI key changes
-      if (old) {
-        try {
-          const oldGsiKey = buildGSIKey(td.schema, gsi, old, k);
-          if (oldGsiKey !== newGsiKey) {
-            // GSI key changed - delete old position
-            await gsiStore.delete(oldGsiKey);
+      await td.store.put(k, { ...item });
+
+      // Update all GSIs (B1 requirement)
+      for (const gsi of td.schema.gsis ?? []) {
+        const gsiStore = td.gsiStores.get(gsi.indexName)!;
+        const newGsiKey = buildGSIKey(td.schema, gsi, item, k);
+
+        // If updating existing item, check for GSI key changes
+        if (old) {
+          try {
+            const oldGsiKey = buildGSIKey(td.schema, gsi, old, k);
+            if (oldGsiKey !== newGsiKey) {
+              // GSI key changed - delete old position
+              await gsiStore.delete(oldGsiKey);
+            }
+          } catch {
+            // Old item didn't have GSI key attributes - this is a new GSI entry
           }
-        } catch {
-          // Old item didn't have GSI key attributes - this is a new GSI entry
         }
+
+        // Put to new position with projection (B2 requirement)
+        await gsiStore.put(newGsiKey, projectForGSI(td.schema, gsi, item));
       }
 
-      // Put to new position with projection (B2 requirement)
-      await gsiStore.put(newGsiKey, projectForGSI(td.schema, gsi, item));
-    }
+      // Publish to ChangeFeed for DynamoDB Streams
+      td.changeFeed.publish({
+        type: 'put',
+        key: k,
+        value: { ...item },
+        previousValue: old,
+        timestamp,
+      });
 
-    const timestamp = Date.now();
-
-    await this.logWAL({
-      op: 'PUT',
-      tableName,
-      key: k,
-      item: { ...item },
-      timestamp,
+      return old;
     });
-
-    // Publish to ChangeFeed for DynamoDB Streams
-    td.changeFeed.publish({
-      type: 'put',
-      key: k,
-      value: { ...item },
-      previousValue: old,
-      timestamp,
-    });
-
-    return old;
   }
 
   async get(tableName: string, key: Key): Promise<Item | undefined> {
@@ -367,42 +395,43 @@ export class DurableItemStore {
   async delete(tableName: string, key: Key): Promise<Item | undefined> {
     const td = this.getTable(tableName);
     const k = keyString(td.schema, key);
-    const old = await td.store.get(k);
+    return this.inOrder(`${tableName}:${k}`, async () => {
+      const old = await td.store.get(k);
+      const timestamp = Date.now();
 
-    await td.store.delete(k);
+      await this.logWAL({
+        op: 'DELETE',
+        tableName,
+        key: k,
+        timestamp,
+      });
 
-    // Delete from all GSIs (B1 requirement)
-    if (old) {
-      for (const gsi of td.schema.gsis ?? []) {
-        try {
-          const gsiKey = buildGSIKey(td.schema, gsi, old, k);
-          const gsiStore = td.gsiStores.get(gsi.indexName)!;
-          await gsiStore.delete(gsiKey);
-        } catch {
-          // Item didn't have GSI key attributes - skip
+      await td.store.delete(k);
+
+      // Delete from all GSIs (B1 requirement)
+      if (old) {
+        for (const gsi of td.schema.gsis ?? []) {
+          try {
+            const gsiKey = buildGSIKey(td.schema, gsi, old, k);
+            const gsiStore = td.gsiStores.get(gsi.indexName)!;
+            await gsiStore.delete(gsiKey);
+          } catch {
+            // Item didn't have GSI key attributes - skip
+          }
         }
       }
-    }
 
-    const timestamp = Date.now();
+      // Publish to ChangeFeed for DynamoDB Streams
+      td.changeFeed.publish({
+        type: 'delete',
+        key: k,
+        value: undefined,
+        previousValue: old,
+        timestamp,
+      });
 
-    await this.logWAL({
-      op: 'DELETE',
-      tableName,
-      key: k,
-      timestamp,
+      return old;
     });
-
-    // Publish to ChangeFeed for DynamoDB Streams
-    td.changeFeed.publish({
-      type: 'delete',
-      key: k,
-      value: undefined,
-      previousValue: old,
-      timestamp,
-    });
-
-    return old;
   }
 
   async scan(tableName: string): Promise<Item[]> {
